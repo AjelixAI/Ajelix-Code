@@ -1,0 +1,315 @@
+// useAttachments.js — chat attachment staging (extracted from stores/chat.js).
+// Attach ANY file the agent can read (images, CSV/PDF/docx/text/code…).
+//
+// Delivery: IMAGES inline as base64 (vision models need the pixels; capped at
+// 8MB → ~10.7MB JSON). EVERYTHING ELSE uploads to project storage in the
+// background and the send carries the /mnt/workspace path — the agent reads
+// the file on demand via its tools (no token blowup, no 413s, no size cliff).
+// `uploading` counts in-flight storage uploads; sendMessage awaits it so a
+// send can't outrun its own attachments.
+import { ref } from 'vue';
+import { compressImage, blobToBase64 } from '../utils/compressImage.js';
+
+export function useAttachments({ onError, scope } = {}) {
+  const pendingFiles = ref([]);
+  const uploading = ref(0);   // storage uploads in flight
+  // TWO limits, because the two kinds of attachment cost the request DIFFERENT
+  // things — one shared cap was wrong:
+  //
+  //   • IMAGES ride INLINE as base64 in the send body. They are the only thing
+  //     that can 413, so they get the tight cap and the byte budget.
+  //   • FILES upload to workspace storage and the send carries only a short
+  //     text path note ("/mnt/workspace/chat-attachments/x.csv (x.csv)") — a few
+  //     dozen bytes each. Ten was an arbitrary ceiling on something that costs
+  //     the prompt nothing; a user attaching 20 CSVs was refused for no reason.
+  //
+  // 10 images is also the practical vision limit: past that, models lose track
+  // of which image is which.
+  const MAX_IMAGES = 10;
+  const MAX_FILES = 30;   // path notes only — generous, still bounded
+  /** IMAGE cap, applied to the ORIGINAL before compression. A vision model
+   *  receives the image at ~1568px, so a larger upload is wasted bytes — but the
+   *  cap must be generous enough for a legitimate phone photo (HEIC/JPEG ~4MB,
+   *  PNG screenshots larger). Images are the only kind that ride INLINE, so this
+   *  is really a ceiling on the send body. */
+  const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+
+  /** FILE cap — uploads to storage, costs the send body nothing, and is bounded
+   *  server-side by Storage:MaxUploadBytes (512 MiB) plus the tenant quota.
+   *
+   *  This used to be the same 12 MB as images, which refused perfectly ordinary
+   *  documents (a 40 MB deck, a 200 MB video) for no reason tied to the file
+   *  (reported 2026-10-29: "why people cant upload larger files?"). The image
+   *  cap's justification — inline base64 against a send body — does not apply
+   *  to a file that is streamed to disk.
+   *
+   *  2 GiB matches the server transport ceiling (Storage:MaxUploadBytes). The
+   *  real budget is the tenant QUOTA, which the server enforces per upload; this
+   *  only prevents the browser from streaming something the server will refuse
+   *  outright. */
+  const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+
+  // TOTAL inline-image budget, enforced on the COMPRESSED bytes that will
+  // actually go on the wire.
+  //
+  // Images ship inline as base64 (x1.33), so this budget is a hard ceiling on
+  // the send body: 16MB raw → ~21.3MB base64, comfortably under Kestrel's 30MB
+  // default with room for the text and JSON envelope.
+  //
+  // Measuring AFTER compression is what makes 10 images safe: a 6MB photo
+  // becomes ~250-600KB at 1568px, so ten of them total ~3-8MB instead of 60MB.
+  // The cap is still enforced dynamically because compressed size varies with
+  // content (a noise/texture image can be 3-5x a photo at the same dimensions).
+  const MAX_INLINE_IMAGE_BYTES = 16 * 1024 * 1024;
+
+  // Scope is passed pre-encoded by the caller (chat.js attScope: 'project:<id>'
+  // or 'user'). Guard the fallback: a missing/degenerate scope must NOT hit
+  // the wire as 'project:' (empty project id = TenantFileService 400/empty
+  // listing) — degrade to the user scope instead.
+  const resolvedScope = () => {
+    const s = scope?.value || '';
+    return s && s !== 'project%3A' ? s : 'user';
+  };
+
+  // Track image decode promises so takeForSend can wait for them — an
+  // immediate send after attaching a large image previously carried
+  // data: null (the FileReader resolves AFTER the snapshot), and the send
+  // dropped the image silently (no part at all in the wire payload).
+  const imageDecodes = new Set();   // entry → Promise<void>
+
+  /**
+   * Bytes actually committed to the wire, per staged image.
+   *
+   * MUST be tracked separately from `entry.size`: while a batch is being
+   * compressed, `entry.size` still holds the ORIGINAL size (6MB), so summing it
+   * made every concurrent image see the others' pre-compression sizes and the
+   * whole batch tripped the budget. The budget can only count bytes that are
+   * already measured — an in-flight image has committed nothing yet.
+   */
+  const measuredImageBytes = new Map();   // entry -> compressed byte count
+
+  // One image measured at a time — see the call site for why concurrency
+  // breaks the budget. Failures do not poison the chain.
+  let imageQueue = Promise.resolve();
+  function enqueueImageJob(job) {
+    const run = imageQueue.then(job, job);
+    imageQueue = run.catch(() => {});
+    return run;
+  }
+
+  /** Bytes committed so far by images that finished compressing. */
+  const committedImageBytes = () =>
+    [...measuredImageBytes.values()].reduce((n, b) => n + b, 0);
+
+  function acceptFiles(fileList) {
+    // Counted, not silently dropped: picking 12 files and having 2 vanish with
+    // no message reads as a bug ("did it attach? did I miss?"). One message for
+    // the whole overage, not one per file.
+    const overCap = [];
+
+    Array.from(fileList || []).forEach((file) => {
+      // Count per KIND: images and stored files have separate ceilings.
+      const isImg = (file.type || '').startsWith('image/');
+      const cap = isImg ? MAX_IMAGES : MAX_FILES;
+      const used = pendingFiles.value.filter((f) => (f.contentType || '').startsWith('image/') === isImg).length;
+      if (used >= cap) { overCap.push({ kind: isImg ? 'image' : 'file', cap }); return; }
+      // The cap depends on the KIND: images are inlined and bounded by the send
+      // body; files are streamed to storage and bounded by the server.
+      const limit = isImg ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
+      if (file.size > limit) {
+        const mb = Math.round(limit / 1024 / 1024);
+        onError?.(`\u201c${file.name}\u201d is too large (max ${mb} MB per ${isImg ? 'image' : 'file'}).`);
+        return;
+      }
+      const isImage = isImg;
+
+      // Non-images upload to storage and cost the request body nothing, so they
+      // skip the inline budget entirely.
+      if (!isImage) {
+        stageFile(file);
+        return;
+      }
+
+      // Images are INLINE. Reserve the slot now (so MAX_FILES and the byte
+      // budget see concurrent attachments), then compress and MEASURE — the
+      // budget can only be enforced on the bytes that will really be sent.
+      // A 6MB photo becomes ~250-600KB at 1568px; enforcing on the original
+      // would refuse images that actually fit.
+      const entry = {
+        filename: file.name || 'image-' + crypto.randomUUID().slice(0, 8) + '.jpg',
+        contentType: file.type || 'application/octet-stream',
+        size: file.size,        // updated to the compressed size once known
+        data: null,             // filled by the compress+read below
+        storagePath: null,
+        uploadError: null,
+        previewUrl: URL.createObjectURL(file),
+        compressing: true,
+        busy: true,     // spinner until the decode settles (see the chip)
+      };
+      pendingFiles.value.push(entry);
+
+      // MEASURED SERIALLY, not concurrently.
+      //
+      // Compression is async, so ten images started at once all check the
+      // budget before any of them has measured — every one sees the others'
+      // placeholders, every one passes, and the batch blows the budget
+      // (reproduced: 10 × 2MB compressed = 20MB against a 16MB cap, none
+      // rejected). Serialising makes each check see the FINAL sizes of the
+      // ones before it, which is the only way the total is actually bounded.
+      //
+      // It also avoids ten concurrent canvas downscales, which jank a phone.
+      const decode = enqueueImageJob(async () => {
+        try {
+          const out = await compressImage(file);
+          const bytes = out.blob.size;
+
+          if (committedImageBytes() + bytes > MAX_INLINE_IMAGE_BYTES) {
+            const mb = Math.round(MAX_INLINE_IMAGE_BYTES / 1024 / 1024);
+            entry.uploadError = true;
+            onError?.(`Images are limited to ${mb} MB total per message — \u201c${file.name}\u201d was not added. Send it in a second message.`);
+            return;
+          }
+
+          entry.data = await blobToBase64(out.blob);
+          entry.size = bytes;
+          measuredImageBytes.set(entry, bytes);
+          if (out.compressed) {
+            entry.contentType = out.type;
+            entry.filename = entry.filename.replace(/\.[^.]+$/, '') + '.jpg';
+          }
+        } catch {
+          entry.uploadError = true;
+          onError?.(`Could not read \u201c${entry.filename}\u201d — removed from the message.`);
+        } finally {
+          entry.compressing = false;
+          entry.busy = false;
+        }
+      });
+      imageDecodes.add(entry);
+      void decode.then(() => imageDecodes.delete(entry));
+    });
+
+    if (overCap.length) {
+      // One line per kind, so the number quoted matches the limit that applied.
+      const images = overCap.filter((o) => o.kind === 'image').length;
+      const files = overCap.filter((o) => o.kind === 'file').length;
+      const bits = [];
+      if (images) bits.push(`${images} image${images === 1 ? '' : 's'} (max ${MAX_IMAGES} per message)`);
+      if (files) bits.push(`${files} file${files === 1 ? '' : 's'} (max ${MAX_FILES} per message)`);
+      onError?.(`Not added: ${bits.join(' and ')}.`);
+    }
+  }
+
+  /** Stage a NON-image: it uploads to storage and rides the send as a path. */
+  function stageFile(file) {
+    const entry = {
+      filename: file.name || ('file-' + crypto.randomUUID().slice(0, 8)),
+      contentType: file.type || 'application/octet-stream',
+      size: file.size,
+      data: null,
+      storagePath: null,
+      uploadError: null,
+      previewUrl: null,
+    };
+    // `busy` drives the chip's spinner. It must be EXPLICIT: the chip cannot
+    // infer "still working" from the absence of a storagePath, because an image
+    // never gets one (it rides inline) and so showed a spinner forever.
+    entry.busy = true;
+    pendingFiles.value.push(entry);
+    // Background storage upload → path reference for the agent.
+    uploading.value++;
+    const dfd = new FormData();
+    const dir = 'chat-attachments';
+    dfd.append('path', dir);
+    dfd.append('file', file);
+    // Scope captured ONCE before the fetch: a project switch between the
+    // upload and its listing previously put the bytes in project A and
+    // queried project B — the match missed and the fallback path pointed
+    // at a file that didn't exist in the sending chat's workspace.
+    const uploadScope = resolvedScope();
+    fetch(`/api/storage/upload?scope=${uploadScope}`, { method: 'POST', body: dfd, credentials: 'include' })
+      .then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        // Server may auto-suffix on collision; the stored file is what the
+        // agent will read. Confirm via the listing (upload returns no path).
+        // The entry's own upload path wins the name match: an existing
+        // same-named file would otherwise bind the agent to STALE content.
+        const list = await fetch(`/api/storage/list?path=${encodeURIComponent(dir)}&scope=${uploadScope}`, { credentials: 'include' }).then(x => x.json());
+        const files = list.files || list.Files || [];
+        const byUploadTime = files.filter(f => (f.name ?? f.Name) === entry.filename);
+        const match = byUploadTime.length ? byUploadTime[byUploadTime.length - 1] : {};
+        entry.storagePath = (match.path ?? match.Path) || (dir + '/' + entry.filename);
+        // The Workspace panel caches its tree and only re-reads on this event.
+        // Without it the uploaded file existed on the server but the panel kept
+        // showing the pre-upload listing until a manual refresh (reported
+        // 2026-10-29: "I added file to chat. But it appeared only when I
+        // refreshed"). Same channel FilePreview / KnowledgeBase already use.
+        // Guarded: a notify failure must never be mistaken for an UPLOAD
+        // failure. This sits inside the upload's .then(), so a throw here
+        // (no window in a worker/SSR, or a listener that throws) fell through
+        // to .catch() and marked a perfectly good upload as failed.
+        try {
+          window.dispatchEvent(new CustomEvent('aj:workspace-changed', {
+            detail: { type: 'upload', dir, name: entry.filename },
+          }));
+        } catch { /* notify is best-effort */ }
+      })
+      .catch(() => {
+        entry.uploadError = true;
+        onError?.(`Upload failed for \u201c${entry.filename}\u201d — the message will send WITHOUT it; it stays attached so you can re-send or remove it.`);
+      })
+      .finally(() => {
+        entry.busy = false;
+        uploading.value = Math.max(0, uploading.value - 1);
+      });
+  }
+
+  function removePendingFile(f) {
+    if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
+    measuredImageBytes.delete(f);
+    pendingFiles.value = pendingFiles.value.filter(x => x !== f);
+  }
+
+  async function takeForSend() {
+    // Bounded wait: a hung upload fetch must not block every send forever.
+    // 20s (well past any real upload of the size limits); after that we
+    // proceed — the still-uploading file rides the NEXT send, not this one.
+    let waitedMs = 0;
+    while (uploading.value > 0 && waitedMs < 20000) {
+      await new Promise(r => setTimeout(r, 120));
+      waitedMs += 120;
+    }
+    // Images: await compress+decode (bounded the same way) so the snapshot
+    // carries base64 data instead of null. Compression adds real CPU time per
+    // image (canvas downscale + JPEG encode), so the bound scales with the
+    // number of images still in flight rather than being a flat 5s.
+    waitedMs = 0;
+    const imageBudgetMs = Math.min(30000, 3000 + imageDecodes.size * 3000);
+    while (imageDecodes.size > 0 && waitedMs < imageBudgetMs) {
+      await new Promise(r => setTimeout(r, 100));
+      waitedMs += 100;
+    }
+    // Filter AFTER decode waits: a failed read is uploadError now.
+    const attachments = pendingFiles.value.filter(f => !f.uploadError);
+    const failed = pendingFiles.value.filter(f => f.uploadError);
+    for (const f of pendingFiles.value) if (f.previewUrl && !f.uploadError) URL.revokeObjectURL(f.previewUrl);
+    // Sent entries leave the queue; their measured bytes go with them.
+    for (const f of attachments) measuredImageBytes.delete(f);
+    pendingFiles.value = failed;
+    return attachments;
+  }
+
+  // Chat switch/new chat: staged drafts die with the chat. In-flight upload
+  // counters are RELEASED (a hung fetch previously left uploading > 0
+  // forever and burned the next chat's full 20s bounded wait on its first
+  // send); the orphaned entry is filtered out on its finally.
+  function discardAll() {
+    for (const f of pendingFiles.value) if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
+    pendingFiles.value = [];
+    uploading.value = 0;
+    imageDecodes.clear();
+    measuredImageBytes.clear();
+  }
+
+  return { pendingFiles, uploading, acceptFiles, removePendingFile, takeForSend, discardAll };
+}

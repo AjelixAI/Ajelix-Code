@@ -1,0 +1,1505 @@
+import { defineStore } from 'pinia';
+import { useQuestions } from '../composables/useQuestions.js';
+import { useAttachments } from '../composables/useAttachments.js';
+import { pick } from '../utils/format.js';
+import { ref, computed } from 'vue';
+import { api as apiFetch, ApiUnauthorized, friendlyError } from '../utils/api.js';
+import { artifactOf } from '../utils/markdown.js';
+import * as history from '../utils/history.js';
+import * as stream from '../utils/stream.js';
+import { persisted, keyedPersisted } from '../utils/persist.js';
+
+/**
+ * Chat store — the SSE consume path, ported 1:1 from the battle-tested
+ * agent.js semantics (B2C portal). The invariants that took real debugging
+ * sessions to establish MUST be preserved:
+ *
+ *  1.  Live tokens accumulate in `streamContent`/`streamReasoning` buffers —
+ *      NOT in the messages array — so per-chunk reactivity dirties only the
+ *      streaming row (history rows skip re-render).
+ *  2.  message_complete carries a per-iteration checkpoint only — the run's
+ *      content continues streaming across iterations and 'done' owns finalize.
+ *  3.  Every finalize path (complete / cancel / error / [DONE]) must flush
+ *      pending buffer text into the message first, then clear the buffers —
+ *      no stale text may leak into the NEXT turn's stream.
+ *  4.  message_start (multi-iteration turns) syncs the server id onto the
+ *      optimistic user row WITHOUT re-keying (no remount flash); it never
+ *      clears buffers mid-run.
+ *  5.  Rendering defaults: images on SENDING a user message become multipart
+ *      content immediately (bubble shows them live AND persists on reload).
+ *
+ * The state machine itself lives in utils/stream.js (pure, tested); this
+ * store wires it to the transport (EventSource, stall clock) and persistence.
+ */
+
+// ── Per-chat stream sessions (parallel runs) ──
+// Switching chats is a VIEW operation: each chat carries its own SSE
+// connection, placeholder, buffers and rows; a background run keeps
+// streaming and finalizing into ITS session regardless of what the user is
+// looking at (Gemini-style parallel conversations). The store's public refs
+// (messages / currentPlaceholder / streamContent / ...) are the ACTIVE
+// session's state — swapSessions copies a session's refs in/out on switch,
+// so every existing consumer (conversation, composer, panels) is untouched.
+// Sessions are self-cleaning: each EventSource closes on its own 'done'.
+const sessions = new Map();   // chatId → session
+
+export const useChatStore = defineStore('chat', () => {
+  // ── state ──
+  const chatId = ref(null);
+  const projectId = ref(null);
+  const activeProject = ref(null);   // { id, name, isDefault }
+  const projects = ref([]);
+  const agents = ref([]);            // custom agent definitions (agent-definitions/me)
+  const activeAgent = ref(null);     // name used at enqueue
+  // The agent a new chat starts on when the user has not chosen one, and the
+  // wire fallback when no selection resolved. ONE default: the platform's
+  // official "general-agent", which TenantResourceProvisioner copies into every
+  // tenant. (There used to be a second, internal 'workspace' agent; it was a
+  // duplicate with the same name and tools and has been removed.)
+  const DEFAULT_AGENT_KEY = 'general-agent';
+  const messages = ref([]);
+  // No hardcoded model id. 'ajelix-flash-vision' was a stale default that no
+  // catalog carries any more, so every new chat asked for a model the org does
+  // not have and the run failed with "Model 'x' is not available on any
+  // configured provider". Empty until loadModelCatalog() resolves a real one —
+  // the server then falls back to the agent's model or the org's model.fallback.
+  const model = ref('');
+  const isStreaming = ref(false);
+  const streamContent = ref('');
+  const streamReasoning = ref('');
+  const attScope = computed(() => activeProject.value?.id ? encodeURIComponent('project:' + activeProject.value.id) : 'user');
+  const attachments = useAttachments({ onError: (m) => { error.value = m; }, scope: attScope });
+  const pendingFiles = attachments.pendingFiles;
+  const error = ref(null);
+  const chats = ref([]);
+  const loadingHistory = ref(false);
+  const chatsLoading = ref(false);
+  const chatsError = ref('');
+  // Chats with an actively RUNNING agent run (server truth: AgentRuns.State
+  // == 'Running'). Set by loadHistory (per-chat isActive) + SSE open/done;
+  // consumed by the sidebar's running-spinner rows. Reactive Set swapped by
+  // value (never mutated in place) so computed consumers fire.
+  const runningChatIds = ref(new Set());
+  function setChatRunning(id, running) {
+    if (!id) return;
+    const next = new Set(runningChatIds.value);
+    if (running) next.add(id); else next.delete(id);
+    runningChatIds.value = next;
+  }
+
+  // ── Follow-up queue (typed while a run streams) ──
+  // The composer accepts messages while isStreaming and stages them here;
+  // each drains FIFO when the CURRENT run completes ('done'). Scope:
+  // conversation-session — newChat() and loadHistory() (chat switch) CLEAR
+  // it: the user typed the follow-up for the chat they were looking at, and
+  // silently re-homing it into another chat would misdirect the message.
+  // Edit-resends and question answers keep the hard isStreaming block.
+  const queuedMessages = ref([]);   // [{ id, text }]
+  const MAX_QUEUED = 10;
+  function queueFollowUp(text) {
+    const t = (text || '').trim();
+    if (!t || queuedMessages.value.length >= MAX_QUEUED) return null;
+    const item = { id: crypto.randomUUID(), text: t };
+    queuedMessages.value = [...queuedMessages.value, item];
+    return item;
+  }
+  function removeQueued(id) {
+    queuedMessages.value = queuedMessages.value.filter(q => q.id !== id);
+  }
+  async function drainQueue() {
+    if (isStreaming.value || !queuedMessages.value.length) return;
+    const next = queuedMessages.value[0];
+    queuedMessages.value = queuedMessages.value.slice(1);
+    try { await sendMessage(next.text); }
+    catch { /* sendMessage surfaced the error; the queued item is dropped (plain-send parity) */ }
+  }
+
+  // ── Message branching (B2C selectedVersions + branch walk) ──
+  // selectedVersions[userMessageId] = the version id the user picked; edits
+  // create sibling rows { parentMessageId, version } — never
+  // top-level messages. displayMessages walks branches; the version arrows
+  // in ChatMessageRow swing between siblings.
+  const branchPicks = keyedPersisted('aj.branches.');
+  const selectedVersions = branchPicks.state;   // hydrated per chat by restoreSelectedVersions
+  const restoreSelectedVersions = (cid) => branchPicks.use(cid);
+  const selectVersion = (parentId, versionId) => {
+    selectedVersions.value = { ...selectedVersions.value, [parentId]: versionId };
+  };
+  // The persistable id of a message row: the SERVER-issued id (recorded on
+  // the optimistic row as `serverId` at message_start) — the only id that
+  // survives a reload. Fork parents and version selections must use it.
+  function persistedMessageId(msg) {
+    return history.persistedMessageId(msg);
+  }
+  function goToVersion(msg, delta) {
+    const list = versionsOf(msg.id);
+    const i = history.currentVersionIndex(messages.value, selectedVersions.value, msg, versionGroups.value) + delta;
+    if (i >= 0 && i < list.length) {
+      // Key picks by the PERSISTED id (serverId once adopted): restored rows
+      // carry server ids as .id, so a local-id key would dangle after reload
+      // and the version selection would silently reset. The walk lookups
+      // (currentVersion/selectedEditOf/walkTipRow) resolve both id spaces.
+      selectVersion(persistedMessageId(msg), list[i].id);
+    }
+  }
+
+  const previewFile = ref(null);
+  // Per-run reasoning effort override (null = agent/model default). Only
+  // meaningful when the selected model's catalog row is effortSwitchable.
+  const reasoningEffort = ref(null);
+  // Proxy-tool (question card) state — B2C parity with agent.js pendingQuestions.
+  // Each entry: { requestId, questions[], selections[][], customText[], currentIdx,
+  // submitting, resumed, sendError }. Rendered by QuestionCard in the conversation.
+  const todos = ref([]);   // conversation task list (chat-scoped, survives runs)   // per-run capability toggle (B2C parity)   // workspace artifact to open in FilePreview (set by chat tool rows)
+  const activeTopic = ref('New conversation');   // current chat topic (header + row title)
+  const modelCatalog = ref([]);   // [{ id, displayName }] from /api/llm/providers — names for chips/rows
+
+  // Server-pushed topic (SSE 'topic' event after the first exchange): update the
+  // header AND the sidebar entry so neither stays on the "New conversation" stub.
+  // One implementation shared with the stream reducer (utils/stream.js).
+
+  // Star toggle (PATCH /cloud/v1/chats/{id}/star) — B2C parity: starred group
+  // pinned above the date buckets in the sidebar.
+  async function toggleStar(id) {
+    const entry = chats.value.find(c => (c.id || c.Id) === id);
+    if (!entry) return;
+    const key = entry.starred !== undefined ? 'starred' : 'Starred';
+    const next = !entry[key];
+    entry[key] = next;                                   // optimistic
+    try { await apiFetch(`/api/chats/${id}/star`, { method: 'PATCH', body: { starred: next } }); }
+    catch (e) {
+      entry[key] = !next;                                // revert on failure
+      if (!(e instanceof ApiUnauthorized)) error.value = 'Could not update star';
+    }
+  }
+
+  // Rename (PATCH topic) — sidebar row menu. Fails revert-free: the sidebar
+  // re-reads the list on next load; a silent failure keeps the old title.
+  async function renameChat(id, topic) {
+    const entry = chats.value.find(c => (c.id || c.Id) === id);
+    if (entry) {
+      const key = entry.topic !== undefined ? 'topic' : 'Topic';
+      const prev = entry[key];
+      entry[key] = topic;                       // optimistic
+      try { await apiFetch(`/api/chats/${id}/topic`, { method: 'PATCH', body: { topic } }); }
+      catch (e) { entry[key] = prev; if (!(e instanceof ApiUnauthorized)) error.value = 'Could not rename'; }
+    }
+  }
+
+
+
+  // Delete (DELETE /chats/{id}) — sidebar row menu. Removing the OPEN chat
+  // resets to the landing view.
+  async function deleteChat(id) {
+    const wasOpen = id === chatId.value;
+    try { await apiFetch(`/api/chats/${id}`, { method: 'DELETE' }); }
+    catch (e) {
+      if (!(e instanceof ApiUnauthorized)) error.value = 'Could not delete chat';
+      return;
+    }
+    chats.value = chats.value.filter(c => (c.id || c.Id) !== id);
+    branchPicks.forget(id);   // drop the deleted chat's persisted shard (memory + localStorage)
+    // Drop the session (its EventSource, if any, dies with the run's cancel).
+    const sess = sessions.get(id);
+    if (sess?.eventSource) sess.eventSource.close();
+    sessions.delete(id);
+    if (wasOpen) newChat();
+  }
+
+
+  // ── buffers (pure — utils/stream.js) ──
+  function clearBuffers() { streamContent.value = ''; streamReasoning.value = ''; }
+
+  // the placeholder message for the active stream (kept outside `messages` per inf 1 —
+  // appended only on finalize; rendered separately by the shell).
+  const currentPlaceholder = ref(null);
+
+  // The reducer's draft = the store's OWN refs — one source of truth. The
+  // ── Question cards (composable) — state + sentinel + submit/skip logic ──
+  const questions = useQuestions({ apiFetch });
+  const pendingQuestions = questions.pendingQuestions;
+  // Chat-scoped view of the cards: parallel runs push entries tagged with
+  // their chat id; only the VIEWED chat's cards render (legacy entries
+  // without a tag belong to whichever chat is open — pre-refactor data).
+  const pendingQuestionsForActive = computed(() =>
+    pendingQuestions.value.filter(q => !q.chatId || q.chatId === chatId.value));
+
+  // refs are declared above; every ref the reducer touches must be listed.
+  const streamDraft = stream.createStreamDraft({
+    chatId, messages, currentPlaceholder, streamContent, streamReasoning, error,
+    todos, chats, activeTopic, model, pendingQuestions, selectedVersions,
+  });
+
+  // ── Session lifecycle ──
+  // A session owns a chat's complete streaming state. INVARIANT: exactly one
+  // session is ACTIVE, and the active session's draft operates on the store's
+  // PUBLIC refs (messages, currentPlaceholder, ...) — every consumer reads
+  // those directly, untouched. Background sessions mutate session-local refs.
+  //
+  //   activate(id): session refs → public refs; the session becomes draft-less
+  //   stash(id):    public refs → session refs; draft → session-local refs
+  //
+  // Sessions self-clean: each EventSource closes on its own 'done', and the
+  // session's finalize writes into its OWN refs (background runs land in
+  // their chat's session.refs.messages, ready for the next activate).
+  function createSession(id) {
+    return {
+      chatId: id,
+      // Session state lives in `refs` PERMANENTLY (previously there was a
+      // second copy, `values`, that stash/activate/finalize kept in sync
+      // across 10 paths — two provably redundant, one already drifted).
+      // refs persist after finalize (they hold the finalized arrays), so
+      // reopening a chat restores its state with no snapshot step.
+      refs: {
+        messages: ref([]),
+        currentPlaceholder: ref(null),
+        streamContent: ref(''),
+        streamReasoning: ref(''),
+        error: ref(null),
+        todos: ref([]),
+      },
+      draft: null,       // ACTIVE: null (public refs own the data); background: bound to refs
+      eventSource: null,
+      stallTimer: null,
+      isStreaming: false,   // background-phase flag (active phase reads the public ref)
+    };
+  }
+
+  function buildDraft(chatIdRef, msgsRef, phRef, scRef, srRef, errRef, todosRef) {
+    return stream.createStreamDraft({
+      chatId: chatIdRef, messages: msgsRef, currentPlaceholder: phRef,
+      streamContent: scRef, streamReasoning: srRef, error: errRef,
+      todos: todosRef, chats, activeTopic: ref(null),
+      model, pendingQuestions, selectedVersions,
+    });
+  }
+
+  function activateSession(id) {
+    const s = sessions.get(id) || createSession(id);
+    sessions.set(id, s);   // register — background SSE wiring looks sessions up by id
+    // Session refs → public refs: the active session IS the public refs' data.
+    // messages ONLY when the session was actually STASHED (has rows): a
+    // fresh session (first open of a chat) must NOT clobber the currently
+    // rendered rows — loadHistory's contract keeps them visible until the
+    // fresh GET lands (anti-flicker), and a blank swap broke that.
+    if (s.refs.messages.value.length) messages.value = s.refs.messages.value;
+    currentPlaceholder.value = s.refs.currentPlaceholder.value;
+    streamContent.value = s.refs.streamContent.value;
+    streamReasoning.value = s.refs.streamReasoning.value;
+    error.value = s.refs.error.value;
+    todos.value = s.refs.todos.value;
+    // The active draft operates on the PUBLIC refs (the same shape the
+    // global streamDraft had). null = "this session IS the active one" —
+    // finalize derives the draft from targetChatId === chatId.value, never
+    // from this field.
+    s.draft = null;
+    s.isStreaming = false;   // the public ref now owns the flag
+    return s;
+  }
+
+  function stashActiveSession(id) {
+    const s = sessions.get(id) || createSession(id);
+    sessions.set(id, s);   // register — background SSE wiring looks sessions up by id
+    // Public refs → session refs: hand the live state over. The refs PERSIST
+    // after finalize (finalized rows land in them), so reopening restores
+    // everything without a snapshot step.
+    s.refs.messages.value = messages.value;
+    s.refs.currentPlaceholder.value = currentPlaceholder.value;
+    s.refs.streamContent.value = streamContent.value;
+    s.refs.streamReasoning.value = streamReasoning.value;
+    s.refs.error.value = error.value;
+    s.refs.todos.value = todos.value;
+    s.isStreaming = isStreaming.value;
+    // Background phase: session-local draft — the session's own EventSource
+    // mutates THESE, never the public refs.
+    s.draft = buildDraft(ref(id), s.refs.messages, s.refs.currentPlaceholder,
+      s.refs.streamContent, s.refs.streamReasoning, s.refs.error, s.refs.todos);
+    return s;
+  }
+
+  function startStreamPlaceholder(row) { stream.startStreamPlaceholder(streamDraft, { answerTo: row || null }); }
+
+  // Workspace files changed server-side while the user watches. ONE
+  // debounced signal (FilePanel force-refreshes on this event); a bash loop
+  // completing dozens of writes costs ONE listing, not dozens.
+  let workspaceNotifyTimer = null;
+  function notifyWorkspaceChanged(type) {
+    clearTimeout(workspaceNotifyTimer);
+    workspaceNotifyTimer = setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('aj:workspace-changed', { detail: { type } }));
+    }, 400);
+  }
+
+  function finalisePlaceholder() { stream.finalizePlaceholder(streamDraft); }
+
+  // The stall clock resets on EVERY stream event — folded directly into the
+  // handler (no alias/wrapper indirection).
+
+  // Session-scoped handler: events from ANY chat's EventSource mutate THAT
+  // chat's session draft (public refs when it's the active one). This is the
+  // core of parallel runs: a background chat's stream never touches the
+  // active session's state.
+  function handleSSEEventFor(sessionChatId, eventType, raw) {
+    const isActive = sessionChatId === chatId.value;
+    let draft, session;
+    if (isActive) {
+      draft = streamDraft;                       // public refs
+    } else {
+      session = sessions.get(sessionChatId);
+      if (!session) return;                      // session dropped (done raced a delete)
+      // Re-activated-without-stash landmine: draft === null means this
+      // session IS the active one — its events route via the isActive
+      // branch next tick. Dropping them here beats feeding a null draft
+      // into the reducer.
+      if (!session.draft) return;
+      draft = session.draft;
+    }
+    resetStallClockFor(sessionChatId, draft);
+    // Pure state machine (utils/stream.js) — the [DONE] marker routes to
+    // transport teardown; every other event mutates THAT session's draft.
+    const outcome = stream.handleStreamEvent(draft, eventType, raw, {
+      submitProxyToolResult: questions.submitProxyToolResult,
+      // A write tool just finished → the file exists in project storage NOW.
+      // Realtime panel refresh (the panel itself is collapsed-aware: it only
+      // fetches when open; when closed it still learns the change via the
+      // next open/refresh). Debounced — bash loops can complete many writes.
+      onFileWritten: () => notifyWorkspaceChanged('tool-write'),
+    });
+    // Snapshot any question card the reducer just surfaced (sessionStorage
+    // per requestId) — a reload mid-question rehydrates it instead of the
+    // agent waiting out its timeout blind. Adds only NEW keys: no storage
+    // write churn on steady events.
+    questions.trackSentinels(sessionChatId);
+    if (outcome === 'finalize') {
+      return finalizeStreamFor(sessionChatId, session);
+    }
+  }
+  // Artifact chip click → open in the shared preview dock as a virtual file
+  // (content lives client-side in the markdown artifact store, no /mnt path).
+  function openArtifact(hash) {
+    const a = artifactOf(hash);
+    if (!a) return;
+    const lang = (a.lang || 'txt').toLowerCase();
+    const extMap = { javascript: 'js', typescript: 'ts', python: 'py', sql: 'sql',
+      shell: 'sh', html: 'html', css: 'css', json: 'json', yaml: 'yaml', mermaid: 'mermaid' };
+    previewFile.value = {
+      path: null,
+      name: a.title || ('snippet.' + (extMap[lang] || 'txt')),
+      size: new Blob([a.code]).size,
+      virtualContent: a.code,
+      artifactHash: hash,   // lets FilePreview resolve the content for Save-to-workspace
+      // Type hint: chat titles have NO file extension, so the extension-based
+      // resolver would misread e.g. "[Sales Bi Dashboard]" as code and render
+      // raw text instead of the live preview. The artifact's language IS the type.
+      type: extMap[lang] || undefined,
+    };
+  }
+
+  // "Save to workspace" on an artifact chip (the Lovable loop seed): the
+  // generated code becomes a REAL file in the active project's storage —
+  // from there it's previewable, shareable, editable with AI, and versioned
+  // by the run-boundary git commits like any other workspace file.
+  const artifactSaving = ref(false);
+  async function saveArtifactToWorkspace(hash, fileName = null) {
+    const a = artifactOf(hash);
+    if (!a || artifactSaving.value) return;
+    artifactSaving.value = true;
+    try {
+      const extMap = { javascript: 'js', typescript: 'ts', python: 'py', sql: 'sql', shell: 'sh', html: 'html', css: 'css', json: 'json', yaml: 'yaml' };
+      const lang = (a.lang || 'txt').toLowerCase();
+      const ext = extMap[lang] || 'txt';
+      // A caller-supplied name (the Save dialog) wins; otherwise fall back to
+      // the artifact title, and only then to the generic 'snippet'.
+      const base = (fileName || a.title || 'snippet').replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'snippet';
+      const finalName = base.includes('.') ? base : `${base}.${ext}`;
+      const blob = new Blob([a.code], { type: 'text/plain' });
+      const dfd = new FormData();
+      dfd.append('path', '');
+      dfd.append('file', new File([blob], finalName, { type: 'text/plain' }));
+      const scope = activeProject.value?.id ? 'project:' + activeProject.value.id : 'user';
+      const r = await fetch(`/api/storage/upload?scope=${encodeURIComponent(scope)}`, { method: 'POST', body: dfd, credentials: 'include' });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      window.dispatchEvent(new CustomEvent('aj:workspace-changed', { detail: { type: 'upload', name: finalName } }));
+      return finalName;
+    } catch (e) {
+      if (!(e instanceof ApiUnauthorized)) {
+        error.value = friendlyError(e, 'Could not save the file to the workspace');
+      }
+      return null;
+    } finally { artifactSaving.value = false; }
+  }
+
+  // ── User todos (two-way) ──
+  // The agent writes todos via its tool; the USER can now add/complete their
+  // own in the Tasks panel. Everything funnels through one saveTodos PUT —
+  // the panel renders chat.todos, the PUT is the client-side source of truth,
+  // and todo_updated SSE events reconcile (agent overwrites are respected).
+  // ── Public file sharing (capability URLs) ──
+  // The link lives on the CURRENT origin: the chat BFF forwards /api/pub/**
+  // as-is, so /api/pub/files?t=… works for anyone without a session. The
+  // scope follows the active project (same contract the file dock uses).
+  async function shareFile(path, expiryDays) {
+    const scopeValue = activeProject.value?.id ? 'project:' + activeProject.value.id : 'user';
+    const r = await apiFetch(`/api/storage/share?scope=${encodeURIComponent(scopeValue)}`, {
+      method: 'POST',
+      body: { path, expiryDays: expiryDays ?? null },
+    });
+    // The API's absolute vanity URL (cloud-api.ajelix.com/v1/assets/…) —
+    // cross-origin by design: link receivers hold no session on this app.
+    const link = r.absoluteUrl;
+    return { ...r, link };
+  }
+  async function unshareFile(path) {
+    const scopeValue = activeProject.value?.id ? 'project:' + activeProject.value.id : 'user';
+    return await apiFetch(`/api/storage/unshare?scope=${encodeURIComponent(scopeValue)}`, {
+      method: 'POST',
+      body: { path },
+    });
+  }
+
+  const todosSaving = ref(false);
+  async function saveTodos() {
+    // No chat yet (fresh landing / after newChat)? Lazy-create one — the same
+    // contract sendMessage follows. Otherwise the staged task would LOOK
+    // saved while nothing was persisted (and vanish on the next chat load).
+    if (!chatId.value) {
+      try { chatId.value = await createChat(); }
+      catch (e) {
+        error.value = friendlyError(e, 'Could not create the chat. Please try again.');
+        return;
+      }
+    }
+    todosSaving.value = true;
+    try {
+      await apiFetch(`/api/chats/${chatId.value}/todos`, {
+        method: 'PUT',
+        body: { todos: todos.value.map(t => ({ id: t.id, content: t.content, status: t.status, priority: t.priority ?? 'medium' })) },
+      });
+    } catch (e) {
+      if (!(e instanceof ApiUnauthorized)) error.value = 'Could not save tasks';
+    } finally { todosSaving.value = false; }
+  }
+  function addTodo(text) {
+    const content = (text || '').trim();
+    if (!content) return false;
+    // Dedupe is deliberate: the agent seeds todos from playbook steps and the
+    // todo panel is agent-synced via todo_updated SSE — allowing same-text
+    // duplicates would corrupt that sync (every duplicate a user adds would
+    // vanish on the next todo_updated overwrite). Case-insensitive match.
+    const dupe = todos.value.some(t => t.content.toLowerCase() === content.toLowerCase());
+    if (dupe) return false;
+    todos.value.push({ id: crypto.randomUUID(), content, status: 'pending', priority: 'medium', userAdded: true });
+    saveTodos();
+    return true;
+  }
+  function toggleTodo(id) {
+    const t = todos.value.find(x => x.id === id);
+    if (!t) return;
+    // User flips pending ↔ completed; agent-owned in_progress items are left
+    // alone (the run owns that state).
+    if (t.status === 'pending') t.status = 'completed';
+    else if (t.status === 'completed') t.status = 'pending';
+    else return;
+    saveTodos();
+  }
+  function removeTodo(id) {
+    todos.value = todos.value.filter(x => x.id !== id);
+    saveTodos();
+  }
+
+  // ── run-open/teardown hooks (sidebar running indicator) ──
+  // openEventStream marks its chat running; done/cancel clears. The
+  // loadHistory isActive flag covers the cross-tab / reopen-elsewhere case.
+  function cancelStream({ serverCancel = true } = {}) {
+    // Stop acts on the VIEWED chat (the composer's Stop is its affordance).
+    // Background runs are stopped by opening their chat and stopping there.
+    const target = chatId.value;
+    // Stop must be server-enforced: flag the run (agent_runs.CancelRequested) so
+    // the worker cancels the SDK run within ~700ms even if this tab dies next.
+    // newChat/pure UI resets pass { serverCancel: false } and skip the POST.
+    if (serverCancel && target) {
+      // Stop = the run ends: drop the sidebar spinner immediately (the server
+      // flips AgentRuns.State shortly after; loadChats reconciles).
+      setChatRunning(target, false);
+      try {
+        fetch(`/api/agent/${target}/cancel`, { method: 'POST', keepalive: true })
+          .catch(() => { /* stream teardown below still finalizes the UI */ });
+      } catch { /* same — closing the stream is the guaranteed part */ }
+    }
+    const s = sessions.get(target);
+    if (s?.eventSource) { s.eventSource.close(); s.eventSource = null; }
+    finalizeStreamFor(target, s);
+    // Explicit Stop: the queued follow-up becomes the next instruction —
+    // the user replaced the current run with their queued message. UI-only
+    // resets (serverCancel: false) skip the drain.
+    if (serverCancel) void drainQueue();
+  }
+  // Finalize the ACTIVE session (public refs).
+  // Finalize ANY session: the active one through the public refs, a
+  // background one through its own refs — one code path, no state fork.
+  function finalizeStreamFor(targetChatId, sessionOrNull) {
+    const isActive = targetChatId === chatId.value;
+    // The active draft IS the public-refs draft; background sessions carry
+    // their own draft + refs.
+    const draft = isActive ? streamDraft : (sessionOrNull?.draft ?? null);
+    if (!draft) return;
+    const timer = isActive ? stallTimer : (sessionOrNull?.stallTimer ?? null);
+    if (timer) clearTimeout(timer);
+    if (isActive) stallTimer = null; else if (sessionOrNull) sessionOrNull.stallTimer = null;
+    const ph = draft.currentPlaceholder.value;
+    if (ph && ph.isStalled) ph.isStalled = false;
+    stream.finalizePlaceholder(draft);
+    // Commit semantics: for a BACKGROUND run the finalized rows are ALREADY
+    // in the session's own refs (the draft mutated s.refs.* directly) — no
+    // copy needed. For the ACTIVE run the public refs own the data, so the
+    // session's refs go null (= "active, public owns").
+    const s = sessions.get(targetChatId);
+    if (s) {
+      // Keep the session's refs meaningful in BOTH phases: for a background
+      // run they already hold the finalized state (the draft mutated them
+      // directly); for the active run the public refs own the final state,
+      // so snapshot it back into s.refs (they previously held the stashed
+      // pre-run state — stale after the run).
+      if (isActive) {
+        s.refs.messages.value = draft.messages.value;
+        s.refs.currentPlaceholder.value = draft.currentPlaceholder.value;
+        s.refs.streamContent.value = draft.streamContent.value;
+        s.refs.streamReasoning.value = draft.streamReasoning.value;
+        s.refs.error.value = draft.error.value;
+        s.refs.todos.value = draft.todos.value;
+      }
+      s.isStreaming = false;
+      s.draft = null;   // finalize detaches: next activate copies refs → public
+      s.needsReconnect = false;
+    }
+    if (isActive) {
+      isStreaming.value = false;
+      // Do NOT clear error here: the server contract sends `error` immediately
+      // followed by `done` — a clear in the same flush eats the toast (the
+      // failure would be silent). Only a NEW send clears the slot
+      // (sendMessage does error.value = null before enqueue).
+      clearBuffers();
+    }
+    // Run over → final workspace refresh signal. Catches bash-written files
+    // (no per-write event carries a path) and any write racing the last
+    // token. The panel's own debounce + fetched-cache make this cheap.
+    notifyWorkspaceChanged('run-end');
+  }
+
+  // ── actions ──
+  // One enqueue path for BOTH a fresh send and an edit-resend. The two
+  // flows used to be ~80% copies of each other; every SSE/finalize invariant
+  // had to be maintained twice and they DID drift (only one had the 401
+  // teardown). Row construction stays with the callers (the shapes differ);
+  // the transport + teardown contract lives here, once. Callers stash the
+  // request fields on the row (`enqueueContent`/`enqueueParentId`/
+  // `enqueueFiles`) — history.loadHistoryRows strips them before persist.
+  async function enqueue(text, { row, agentName } = {}) {
+    // Capture BEFORE any await: by completion time the user may have switched
+    // away — both the no-chat first send AND an existing-chat send straddling
+    // a switch. sendChatIdAtStart is the view at entry; the completion path
+    // compares it to the CURRENT view to detect any switch (not just the
+    // landing-view one, which can never observe a change by construction).
+    const sendChatIdAtStart = chatId.value;
+    // The agent-facing attachment note rides the WIRE content, never the row.
+    // A files-only send has no text at all, so the note IS the content.
+    const wireContent = row.agentFileNote
+      ? (row.enqueueContent ? row.agentFileNote + '\n\n' + row.enqueueContent : row.agentFileNote)
+      : row.enqueueContent;
+    const body = {
+      chatId: chatId.value,
+      content: wireContent,
+      // Send idempotency: the optimistic row's LOCAL uuid identifies the
+      // logical send. A retried apiFetch (flaky network, BFF retry) carries
+      // the SAME key → the server returns the existing run instead of
+      // enqueueing a second one (unique (tenant, chat, clientRequestId)).
+      clientRequestId: row.id,
+      mode: 'agent',
+      model: model.value,
+      ...(row.enqueueParentId ? { parentMessageId: row.enqueueParentId } : {}),
+      // Edit/versioning parity with the B2C portal (agent.js _buildStreamRequest):
+      // the wire carries the fork's version number so the SERVER row persists it
+      // (CloudAgentRequest.Version → RunContext → AgentMessage.Version →
+      // ChatMessageEntity.Version). The client walk classifies edit siblings by
+      // `version != null` — a fork saved without the stamp reloads as an
+      // appended continuation instead of a version slot.
+      ...(row.enqueueVersion != null ? { version: row.enqueueVersion } : {}),
+      files: row.enqueueFiles || [],
+      ...(reasoningEffort.value ? { reasoningEffort: reasoningEffort.value } : {}),
+    };
+    try {
+      let resp; try {
+        resp = await apiFetch(`/api/agent/${agentName}/messages`, { method: 'POST', body });
+      } catch (e) {
+        if (e instanceof ApiUnauthorized) {
+          // redirecting to login — but the UI must not keep a phantom
+          // 'Working…' row while the top-level navigation is in flight
+          // (or is blocked by a popup blocker). Full teardown, same as below.
+          // Route through finalizePlaceholder: it drops an EMPTY placeholder
+          // (nothing streamed yet — always true pre-Response) instead of a
+          // manual null, so the terminal helper owns every placeholder
+          // transition and the bypass paths can't leak buffers later.
+          finalisePlaceholder();
+          isStreaming.value = false;
+          clearBuffers();
+          return row;
+        }
+        throw e;
+      }
+      // VIEW-HIJACK GUARD: if the user switched to another chat while the
+      // enqueue POST was in flight, do NOT repoint the view or open the
+      // stream against the switched-away draft — stash the send's in-flight
+      // state as the target chat's background session and let it finalize
+      // there (reopening the chat shows the completed run).
+      // Covers BOTH races: (a) first-send-from-landing (created a chat,
+      // then the user opened another) and (b) existing-chat send whose POST
+      // straddles a switch — capture the originating id at enqueue ENTRY
+      // (sendChatIdAtStart) so any later view change is detected, not just
+      // the no-chat one (which can never observe a switch by construction).
+      const serverChatId = pick(resp || {}, 'chatId') || chatId.value;
+      const switchedAway = chatId.value !== null && chatId.value !== serverChatId
+        && chatId.value !== sendChatIdAtStart;
+      if (serverChatId && !switchedAway) {
+        if (serverChatId !== chatId.value) chatId.value = serverChatId;
+        openEventStream(serverChatId);
+      } else if (switchedAway) {
+        // The optimistic row + placeholder live in the PUBLIC refs, which
+        // the switch already rebound to the NEW chat's arrays — capturing
+        // them into the send's session would let the background draft
+        // mutate the VISIBLE chat's messages. The optimistic row is
+        // transient anyway: chat A renders it from SERVER truth when
+        // reopened (the user message was persisted by the enqueue).
+        const bg = createSession(serverChatId);   // refs already empty; draft next
+        bg.isStreaming = true;
+        bg.draft = buildDraft(ref(serverChatId), bg.refs.messages, bg.refs.currentPlaceholder,
+          bg.refs.streamContent, bg.refs.streamReasoning, bg.refs.error, bg.refs.todos);
+        sessions.set(serverChatId, bg);
+        openEventStream(serverChatId);
+        // The RUN is background now — the VIEW (the chat the user switched
+        // to) is not streaming.
+        isStreaming.value = false;
+      }
+    } catch (e) {
+      error.value = friendlyError(e, 'Send failed — please try again.');
+      finalisePlaceholder();   // drops the empty placeholder — one terminal path
+      isStreaming.value = false;
+      clearBuffers();
+      throw e;
+    }
+    return row;
+  }
+
+  async function sendMessage(text, opts = {}) {
+    // EDIT-RESEND (B2C saveEdit embeddings): forks a branch from the edited
+    // message instead of appending a new top-level message.
+    if (opts.editOf) return sendEdit(text, opts.editOf, opts.staged);
+    // Guard ORDER — and the invariant must hold THROUGH every await below:
+    // isStreaming flips synchronously FIRST, so a second send racing through
+    // the takeForSend await window hits the guard instead of double-enqueueing
+    // (the previous layout had a real await gap between check and set — the
+    // comment claimed otherwise; only the composer's local flag masked it).
+    // The early-return paths below reset it.
+    if (isStreaming.value) return;
+    isStreaming.value = true;
+    const staged = opts.staged ?? await attachments.takeForSend();
+    const hasText = !!text?.trim();
+    if (!hasText && staged.length === 0) {
+      isStreaming.value = false;
+      return;
+    }
+    error.value = null;
+    const parts = [];
+    if (hasText) parts.push({ type: 'text', text: text.trim() });
+    const pathNotes = [];
+    for (const f of staged) {
+      if (f.data) {
+        // image: inline base64 (vision)
+        parts.push({ type: 'image_url', image_url: { url: 'data:' + f.contentType + ';base64,' + f.data } });
+      } else if (f.storagePath) {
+        // file: uploaded to project storage (= /mnt/workspace/…) — tell the
+        // agent where it lives so it reads on demand via its tools.
+        pathNotes.push(`/mnt/workspace/${f.storagePath} (${f.filename})`);
+      }
+    }
+    // The agent needs the storage paths; the USER must not see them.
+    //
+    // These used to be pushed into `parts` as a text part — and the row renders
+    // every text part, so the user's own bubble read
+    //   "[Attached files — read them with your file tools]
+    //    /mnt/workspace/chat-attachments/doc…pdf (doc…pdf)"
+    // i.e. internal sandbox paths plus an instruction to the model, in the
+    // transcript (reported 2026-10-29).
+    //
+    // `content` is now DISPLAY ONLY. The paths are attached to the row as a
+    // separate field and prepended to the WIRE content at enqueue time, so the
+    // agent still gets them and the bubble never shows them.
+    // Branch retirement: the send NAMES its reply target explicitly — the
+    // visible tip row per walkTipRow (selection chain applied), the same
+    // helper the portal uses. The server no longer derives the tip from
+    // any branch axis.
+    // TWO id spaces, one tip: the LIVE walk (walkDisplay continuationsOf)
+    // keys parentMessageId against row .id — the tip's LOCAL id. Only the
+    // WIRE (enqueueParentId → CloudAgentRequest.ParentMessageId → the SDK
+    // save) must carry the persisted SERVER id, so the reloaded tree links
+    // identically. Conflating them (the regression behind issue 6) parented
+    // the live row to 'srv-…' while the slot root lived under its local
+    // uuid — the walk never emitted the follow-up turn (user row AND its
+    // finalized reply invisible until a reload re-normalized the ids).
+    const tipRow = history.walkTipRow(messages.value, selectedVersions.value);
+    const sendReplyTo = tipRow ? persistedMessageId(tipRow) : null;
+    const userMessage = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      ...(parts.length ? { content: parts } : { content: text }),
+      // Agent-facing only — prepended to the wire `content` in enqueue().
+      // Never part of `content`, so MessageRow/WsSidebar (which read text
+      // parts) cannot render it.
+      agentFileNote: pathNotes.length
+        ? '[Attached files — read them with your file tools]\n' + pathNotes.join('\n')
+        : null,
+      createdAt: Date.now(),
+      version: null,
+      parentMessageId: tipRow ? tipRow.id : null,
+      model: model.value,
+      files: staged.filter(f => f.storagePath).map(f => ({
+        filename: f.filename,
+        storagePath: f.storagePath,
+      })),
+      enqueueContent: text,
+      enqueueParentId: sendReplyTo,
+      enqueueVersion: null,
+      enqueueFiles: staged.filter(f => f.data).map(f => ({ filename: f.filename, data: f.data, contentType: f.contentType })),
+    };
+    messages.value.push(userMessage);
+
+    // Cloud API contract: chats must exist before enqueue — create on demand.
+    try {
+      if (!chatId.value) chatId.value = await createChat();
+    } catch (e) {
+      error.value = friendlyError(e, 'Could not create the chat. Please try again.');
+      isStreaming.value = false;
+      currentPlaceholder.value = null;
+      clearBuffers();   // same teardown as every other abort path — the
+                        // missing copy here was the audit's inconsistency find
+      // Remove the optimistic row by IDENTITY, not blind pop(): for an
+      // edit-resend the last row is the branch TIP and a selectVersion slot
+      // may already point at it — popping it strands the parent slot on a
+      // nonexistent id (blank fork). The send didn't happen; the selection
+      // it created must not survive either.
+      messages.value = messages.value.filter(m => m !== userMessage);
+      return userMessage;
+    }
+
+    startStreamPlaceholder(userMessage);
+    const agentName = opts.agentName || activeAgent.value || DEFAULT_AGENT_KEY;
+    try {
+      return await enqueue(text, { row: userMessage, agentName });
+    } catch {
+      // enqueue already surfaced the error + tore down stream state; the
+      // rethrow is only for fork-owning callers (sendEdit rolls back its
+      // optimistic branch). The plain path keeps the optimistic row — it
+      // becomes the visible "message sent but failed" bubble the user can retry from.
+      return userMessage;
+    }
+  }
+
+  // Edit resend: the new user row = TIP of a new branch (parentMessageId
+  // points at the ORIGINAL user message; version = next).
+  async function sendEdit(text, originalMsg, staged = []) {
+    if (isStreaming.value || (!text?.trim() && staged.length === 0)) return;
+    error.value = null;
+    const pathNotes = staged.filter(f => f.storagePath)
+      .map(f => `/mnt/workspace/${f.storagePath} (${f.filename})`);
+    const agentFileNote = pathNotes.length
+      ? '[Attached files — read them with your file tools]\n' + pathNotes.join('\n')
+      : null;
+    // Tree model: the edit is a new CHILD of the message the user edited.
+    // The conversation passes the selected version clone tagged with
+    // displayOf (the slot root id); fork from the ROOT, not the clone (a
+    // nested fork would be invisible to the slot's arrows).
+    const slotRootId = originalMsg.displayOf || originalMsg.id;
+    const slotRoot = messages.value.find(m => m.id === slotRootId) || originalMsg;
+    // B2C parity (agent.js startEdit/saveEdit): the edit row carries an
+    // INCREMENTED version number — the walk classifies edit siblings by
+    // `version != null` (history.js walkDisplay), so a fork without the
+    // stamp renders as an appended continuation (both turns visible, arrows
+    // swap only the slot text). Numbering follows the DISPLAYED version
+    // (currentVersion.version + 1; original = version 1), B2C exact.
+    const displayed = history.currentVersion(messages.value, selectedVersions.value, slotRoot);
+    const nextVersion = (displayed?.version ?? 0) + 1;
+    const contentParts = [];
+    if (text.trim()) contentParts.push({ type: 'text', text: text.trim() });
+    for (const f of staged.filter(f => f.data)) {
+      contentParts.push({ type: 'image_url', image_url: { url: 'data:' + f.contentType + ';base64,' + f.data } });
+    }
+    const editRow = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      content: staged.filter(f => f.data).length ? contentParts : text.trim(),
+      parentMessageId: slotRoot.id,
+      createdAt: Date.now(),
+      version: nextVersion,
+      files: staged.filter(f => f.storagePath).map(f => ({
+        filename: f.filename,
+        storagePath: f.storagePath,
+      })),
+      agentFileNote,
+      enqueueContent: text.trim(),
+      enqueueParentId: persistedMessageId(slotRoot),
+      enqueueVersion: nextVersion,
+      enqueueFiles: staged.filter(f => f.data).map(f => ({
+        filename: f.filename,
+        data: f.data,
+        contentType: f.contentType,
+      })),
+    };
+    messages.value.push(editRow);
+    selectVersion(persistedMessageId(slotRoot), editRow.id);   // persisted-id key — survives reload
+    isStreaming.value = true;
+    startStreamPlaceholder(editRow);
+
+    try {
+      return await enqueue(text, { row: editRow, agentName: activeAgent.value || DEFAULT_AGENT_KEY });
+    } catch (e) {
+      // Enqueue failure (network/API): roll back the optimistic fork — the
+      // edit row AND its selection. Leaving them strands a version-arrow slot
+      // pointing at a branch with no run (blank fork until reload).
+      messages.value = messages.value.filter(m => m !== editRow);
+      const list = versionsOf(slotRoot.id);
+      const fallback = list[0];
+      if (fallback) selectVersion(persistedMessageId(slotRoot), fallback.id); else delete selectedVersions.value[persistedMessageId(slotRoot)];
+      isStreaming.value = false;
+      finalisePlaceholder();   // drops the empty placeholder — one terminal path
+      error.value = friendlyError(e, 'Send failed — please try again.');
+    }
+  }
+
+  // Stall watchdog (B2C parity): providers can buffer reasoning silently for
+  // tens of seconds; if NO SSE activity for 12s, the live row shows 'Still
+  // working…' instead of looking frozen. ANY event resets the clock.
+  // Per-session stall clocks: each running chat has its own timer; the
+  // active one lives on the store (resetStallClock), background ones on the
+  // session (resetStallClockFor with a session draft).
+  let stallTimer = null;
+  function resetStallClock() {
+    if (!activeEventSource()) { clearTimeout(stallTimer); stallTimer = null; return; }
+    clearTimeout(stallTimer);
+    if (!currentPlaceholder.value) return;
+    if (currentPlaceholder.value.isStalled) currentPlaceholder.value.isStalled = false;
+    stallTimer = setTimeout(() => {
+      const ph = currentPlaceholder.value;
+      if (ph && isStreaming.value) ph.isStalled = true;
+    }, 12000);
+  }
+  function resetStallClockFor(sessionChatId, draft) {
+    const s = sessions.get(sessionChatId);
+    const isOwnActive = sessionChatId === chatId.value;
+    if (!isOwnActive) {
+      // background session: its own timer
+      if (s) {
+        if (s.stallTimer) clearTimeout(s.stallTimer);
+        const ph = draft.currentPlaceholder.value;
+        if (ph && ph.isStalled) ph.isStalled = false;
+        if (ph) s.stallTimer = setTimeout(() => {
+          const p2 = draft.currentPlaceholder.value;
+          if (p2 && p2.isStreaming) p2.isStalled = true;
+        }, 12000);
+      }
+      return;
+    }
+    resetStallClock();
+  }
+
+  // The ACTIVE chat's EventSource (transport bookkeeping for the stall
+  // clock + cancel-path teardown). Background sessions keep theirs on the
+  // session record — parallel runs, one connection each.
+  function activeEventSource() {
+    const s = sessions.get(chatId.value);
+    return s?.eventSource || null;
+  }
+
+  function openEventStream(chatIdForStream) {
+    // One source per chat: a re-open (reconnect path) replaces THAT chat's
+    // source; other chats' sources are untouched.
+    // A first send from the landing view has no session record yet — CREATE
+    // and register one. `if (session)` used to drop the fresh source on the
+    // floor: no stall indicator, Stop couldn't close the transport, and a
+    // switch-away-and-back mid-run attached a SECOND source whose replayed
+    // events duplicated the streamed reply.
+    const session = sessions.get(chatIdForStream) || createSession(chatIdForStream);
+    sessions.set(chatIdForStream, session);
+    if (session.eventSource) { session.eventSource.close(); session.eventSource = null; }
+    const src = new EventSource(`/api/agent/${chatIdForStream}/stream?t=${Date.now()}`);
+    session.eventSource = src;
+    setChatRunning(chatIdForStream, true);
+    // Run-identity hygiene: drop PENDING delta slots from any previous run
+    // (a chat switch mid-compose can leave them on the new placeholder) —
+    // a replayed tool_executing from the OLD run must never mutate THIS
+    // run's tool cards.
+    if (currentPlaceholder.value?.tools?.length && chatIdForStream === chatId.value) {
+      currentPlaceholder.value.tools = currentPlaceholder.value.tools.filter(t => t.status !== 'pending');
+    }
+    // RunEvents.cs contract — ALL event types the agent may emit (adding names
+    // here is required when a new run event lands; the switch tolerates extras).
+    for (const ev of ['content','reasoning','message_start','message_complete','tool_executing','tool_complete','tool_call_delta','tool_request','turn_complete','loop_complete','retrying','agent_handoff','topic','todo_updated','playbooks_changed','knowledgebases_changed','error','cancelled','run_timeout','stream_reset','heartbeat']) {
+      src.addEventListener(ev, (e) => handleSSEEventFor(chatIdForStream, ev, e.data));
+    }
+    // done: THIS session's terminal — close only its source; a BACKGROUND
+    // session finalizes into its own rows (its messages array lives in the
+    // session), so reopening that chat later shows the completed reply.
+    src.addEventListener('done', () => {
+      src.close();
+      const s2 = sessions.get(chatIdForStream);
+      if (s2) s2.eventSource = null;
+      setChatRunning(chatIdForStream, false);
+      finalizeStreamFor(chatIdForStream, s2);
+      // Queued follow-ups belong to the VIEWED chat: drain only when the
+      // finished run is the one the user is looking at.
+      if (chatIdForStream === chatId.value) void drainQueue();
+    });
+    // EventSource reconnects natively on network blips (readyState CONNECTING),
+    // but a non-200 response (401 stale session, 5xx upstream) FAILS the
+    // connection permanently — readyState CLOSED, no native retry, single
+    // onerror. So the CLOSED branch must probe immediately; the 4-strike
+    // backoff below only governs transient blips.
+    // Auth expiry redirects to login via apiFetch's 401 contract.
+    let errStreak = 0;
+    src.onerror = async () => {
+      const isActive = chatIdForStream === chatId.value;
+      const stillStreaming = isActive ? isStreaming.value : (sessions.get(chatIdForStream)?.isStreaming ?? false);
+      if (!stillStreaming && src) { src.close(); if (sessions.get(chatIdForStream)) sessions.get(chatIdForStream).eventSource = null; return; }
+      errStreak++;
+      const detach = () => {
+        src.close();
+        const s2 = sessions.get(chatIdForStream);
+        if (s2) s2.eventSource = null;
+        // Failed (non-200) sources fail PERMANENTLY — EventSource does not
+        // auto-retry. Mark the session reconnect-due; its loadHistory (now or
+        // when the user returns to it) reattaches via the isActive path.
+        if (s2) s2.needsReconnect = true;
+      };
+      if (src.readyState === EventSource.CLOSED || errStreak >= 4) {
+        // CLOSED = permanent failure (non-200); errStreak>=4 = back off hard.
+        // Both recover identically: detach, surface, probe auth, resume.
+        detach();
+        if (isActive) {
+          isStreaming.value = false;
+          finalisePlaceholder();
+          error.value = 'Connection lost — the run continues server-side. Reconnecting…';
+        }
+        try {
+          // cheap auth probe: /api/me is cookie-authed and BFF-local (no
+          // upstream call). 401 → the redirect-to-login happens inside
+          // apiFetch; 200 → it's a real outage, attempt resume.
+          // Re-check the chat AFTER the probe: the user may have switched
+          // during the await — recovering into the NEW chat under the OLD
+          // chat's error banner was the stale-guard miss.
+          await apiFetch('/api/me');
+          if (isActive && chatIdForStream === chatId.value && !isStreaming.value && chatId.value) {
+            await loadHistory(chatId.value, activeTopic.value, { clearQueue: false });
+          }
+        } catch { /* 401 already redirected; outage → user can resend */ }
+        return;
+      }
+    };
+    src.onopen = () => { errStreak = 0; };
+  }
+
+
+  // ── meta selections (project, agent) via the shared persist primitive ──
+  // Restored by loadProjects/loadAgents when their lists land; falling back
+  // to default/first when the stored id no longer exists.
+  const meta = persisted('aj.meta', { projectId: null, agentKey: null });
+
+
+  // True once /api/projects has answered for the CURRENT workspace. Lets
+  // loadChats tell "no project chosen yet" apart from "this workspace has no
+  // projects" — the two states are indistinguishable from projectId alone.
+  const projectsLoaded = ref(false);
+
+  async function loadProjects() {
+    try {
+      const prevActiveId = activeProject.value?.id ?? null;
+      projects.value = await apiFetch('/api/projects');
+      if (!projects.value) throw 0;
+      const saved = meta.value.projectId;
+      const chosen = (prevActiveId && projects.value.find(p => p.id === prevActiveId))
+        || (saved && projects.value.find(p => p.id === saved))
+        || projects.value.find(p => p.isDefault)
+        || projects.value[0] || null;
+      activeProject.value = chosen;
+      projectsLoaded.value = true;
+      if (chosen) {
+        projectId.value = chosen.id;
+      } else {
+        // This workspace has no projects. Projects are workspace-scoped, so a
+        // persisted project id from ANOTHER workspace must not survive: the
+        // boot prefetch (below) may have already fetched that project's chats,
+        // and leaving projectId null made the stale-guard accept them — the
+        // user saw the shared workspace's conversations while sitting in an
+        // empty private workspace (found live 2026-10-21).
+        projectId.value = null;
+        chats.value = [];
+        chatsError.value = '';
+      }
+    } catch { /* offline-safe */ }
+  }
+
+  async function loadAgents() {
+    try {
+      const defs = await apiFetch('/api/agent-definitions/me');
+      if (!defs) { agents.value = []; return; }
+      // Full definitions (tools included) drive the panel attach controls:
+      // activeAgentTools = the active agent's token set (mcp:*, kb:*),
+      // null while unknown. Kept on the agent row, not a separate fetch —
+      // the list endpoint already returns ToolsCsv as `tools`.
+      agents.value = (defs || []).map(d => ({ key: d.key, name: d.name || d.displayName, model: d.model || null, tools: Array.isArray(d.tools) ? d.tools : null }));
+      // Restore the persisted agent selection; otherwise prefer the platform's
+      // default agent, then the first available one (an empty selection fails
+      // every send). 'general-agent' is the single default now — the provisioner
+      // copies it into every new org and there is no second internal agent.
+      const savedAgent = meta.value.agentKey;
+      const found = savedAgent ? agents.value.find(x => x.key === savedAgent) : null;
+      const preferred = agents.value.find(x => x.key === DEFAULT_AGENT_KEY);
+      const chosen = found || preferred || agents.value[0] || null;
+      if (chosen) {
+        activeAgent.value = chosen.key;
+        if (chosen.model) model.value = chosen.model;
+      }
+    } catch { agents.value = []; }
+  }
+
+  function switchProject(p) {
+    activeProject.value = p;
+    projectId.value = p?.id ?? null;
+    meta.value.projectId = p?.id ?? null;
+    // Leave any open chat: stash it (a running run keeps streaming in its
+    // session — switching projects is a view change, not a teardown).
+    if (chatId.value) stashActiveSession(chatId.value);
+    chatId.value = null;
+    messages.value = [];
+    currentPlaceholder.value = null;
+    streamContent.value = '';
+    streamReasoning.value = '';
+    isStreaming.value = false;
+    loadChats(p?.id);
+  }
+
+  function switchAgent(a) {
+    if (isStreaming.value) return;
+    activeAgent.value = a ? a.key : null;
+    meta.value.agentKey = activeAgent.value || '';   // reload restores the exact context
+    if (a && a.model) model.value = a.model;
+  }
+
+  // Active agent's tool-token set (Set<string>), or null when no agent is
+  // active / its tools are unknown (agent list not yet loaded). Panels use
+  // this to render attach state; every mutation goes through attachTool so
+  // the set, the server and the agent row stay one truth.
+  const activeAgentTools = computed(() => {
+    const a = agents.value.find(x => x.key === activeAgent.value);
+    return a ? (a.tools ? new Set(a.tools) : null) : null;
+  });
+
+  /// Attach/detach one tool token on the ACTIVE agent (PATCH
+  /// /agent-definitions/me/{key}/tools). Returns the server's new token
+  /// list on success; throws ApiError on failure. Local row is patched
+  /// optimistically and reconciled from the response.
+  async function attachTool(token, attach) {
+    const key = activeAgent.value;
+    if (!key) throw new Error('No agent is active — select an agent first.');
+    const row = agents.value.find(x => x.key === key);
+    if (!row) throw new Error('Agent not found.');
+    // optimistic flip; rolled back on failure by the caller re-reading state
+    if (Array.isArray(row.tools)) {
+      const set = new Set(row.tools);
+      if (attach) set.add(token); else set.delete(token);
+      row.tools = [...set];
+    }
+    try {
+      const r = await apiFetch(`/api/agent-definitions/me/${encodeURIComponent(key)}/tools`, {
+        method: 'PATCH', body: { token, attach },
+      });
+      row.tools = Array.isArray(r?.tools) ? r.tools : row.tools;
+      return r?.tools ?? null;
+    } catch (e) {
+      // revert optimistic state by refetching the truth
+      loadAgents().catch(() => {});
+      throw e;
+    }
+  }
+
+  async function loadModelCatalog() {
+    try {
+      const providers = await apiFetch('/api/llm/providers');
+      // Parallel per-provider fetches — the old sequential loop paid one
+      // round-trip per provider on every sidebar mount (N+1).
+      const modelLists = await Promise.all((providers || []).map(
+        (p) => apiFetch(`/api/llm/providers/${p.id}/models`).catch(() => null)));
+      const rows = [];
+      modelLists.forEach((models) => {
+        for (const m2 of (models || [])) rows.push({ id: m2.modelId || m2.id, displayName: m2.displayName || null, effortSwitchable: !!m2.effortSwitchable });
+      });
+      // Official tier (platform-served, tenant-toggled): same picker, 🛡 marker.
+      const official = await apiFetch('/api/llm/official').catch(() => null);
+      for (const m2 of (official || [])) {
+        if (!m2.enabled) continue;   // disabled toggles are not selectable
+        rows.push({ id: m2.modelId, displayName: m2.displayName || null, effortSwitchable: false, official: true });
+      }
+      modelCatalog.value = rows;
+
+      // Adopt a real model when the caller has not chosen one. The org's
+      // catalog is the allowlist, so the first entry is by definition callable.
+      if (!model.value && rows.length > 0) model.value = rows[0].id;
+    } catch { modelCatalog.value = []; }   // optional surface
+  }
+
+  // Shared in-flight creation: a task-add on the landing view and a first
+  // send in the same round-trip window both need a chat — two concurrent
+  // POSTs would orphan one (both assign chatId, the loser dangles in the
+  // sidebar). ONE promise, shared.
+  let pendingChatCreate = null;
+  async function createChat() {
+    if (pendingChatCreate) return pendingChatCreate;
+    pendingChatCreate = (async () => {
+      try {
+        // Cloud API: POST /cloud/v1/projects/{projectId}/chats — chats must exist before enqueue.
+        if (!projectId.value) await loadProjects();
+        if (!projectId.value) {
+          // An EMPTY workspace is not an error. Projects are workspace-scoped,
+          // so a user whose session is pinned to a personal (or brand-new)
+          // workspace sees zero projects even though the org has plenty in its
+          // shared default workspace. This used to throw, and the send died
+          // with an empty reply and no explanation.
+          //
+          // Create the project the chat needs, in the CURRENT workspace: POST
+          // /projects homes it via X-Ajelix-Workspace-Id, so the new chat stays
+          // inside the workspace the user is actually looking at.
+          const created = await apiFetch('/api/projects', {
+            method: 'POST',
+            body: { name: 'Default project' },
+          });
+          if (!created?.id) throw new Error('Could not create the chat. Please try again.');
+          projectId.value = created.id;
+          activeProject.value = created;
+          projects.value = [created, ...projects.value];
+          // The workspace had no project, which also means it may have had no
+          // agent yet — the server instantiates the default one on this very
+          // send. Refresh the picker so the panel stops claiming "No agents yet"
+          // while the composer is happily using one.
+          loadAgents().catch(() => {});
+        }
+        const chat = await apiFetch(`/api/projects/${projectId.value}/chats`, {
+          method: 'POST',
+          body: { topic: 'New conversation' },
+        });
+        const id = chat.id || chat.Id;
+        // surface in sidebar immediately
+        // projectId on the optimistic row: the sidebar groups by (projectId ===
+        // active) — without it the new chat lands in the 'Today' bucket (reads
+        // as 'stays last') instead of 'This project' until the next refetch.
+        chats.value = [{ id, topic: chat.topic || 'New conversation', projectId: chat.projectId ?? activeProject.value?.id, lastMessageAt: chat.lastMessageAt ?? new Date().toISOString() }, ...chats.value.filter(c => (c.id || c.Id) !== id)];
+        return id;
+      } finally {
+        pendingChatCreate = null;
+      }
+    })();
+    return pendingChatCreate;
+  }
+  // Request-sequencing token: rapid chat switches must not let a slower
+  // earlier fetch resolve last and render chat A's rows/todos/topic under
+  // chat B's chatId.
+  let historySeq = 0;
+
+  // `clearQueue: false` for the automatic reconnect path (same chat, from
+  // onerror): the user queued follow-ups while watching the run — wiping
+  // them on a connection blip silently lost user input. Only a real chat
+  // switch (different chat) clears the queue.
+  async function loadHistory(id, topic, { clearQueue = true } = {}) {
+    if (clearQueue) {
+      // Chat switch: the queued follow-ups belonged to the chat the user was
+      // reading — carrying them into a different chat would misdirect them.
+      queuedMessages.value = [];
+    }
+    // ── Chat switch = view change ONLY ──
+    // Stash the old chat's state into its session; if it was streaming, its
+    // EventSource KEEPS RUNNING and the session's own refs/draft absorb the
+    // remaining events in the background (Gemini-style parallel runs). The
+    // switch never closes a source and never cancels a run.
+    if (chatId.value) {
+      stashActiveSession(chatId.value);
+      // The stash refs now own the background phase — the live source's
+      // listeners hand over implicitly (they already dispatch by chatId).
+    }
+    const seq = ++historySeq;
+    loadingHistory.value = true;
+    restoreSelectedVersions(id);
+    // Reconnect path (post-error reloadHistory for the SAME chat): capture
+    // the live streaming flag BEFORE activation — a fresh session's stashed
+    // values must not clobber the in-flight send state. "Streaming HERE" =
+    // isStreaming pointed at the SAME chat pre-switch (an in-flight send /
+    // reconnect on the target), or the mid-send window (no chat id yet —
+    // the flag is unattributed; treating it as NOT-here would attach a
+    // SECOND EventSource over the in-flight send once the id lands).
+    const targetId = id ?? chatId.value;
+    const wasStreamingHere = isStreaming.value
+      && (chatId.value === targetId
+        || chatId.value === null);
+    // Target session's own background flag: a chat streaming elsewhere (the
+    // stash captured isStreaming at switch-away time). Read BEFORE
+    // activateSession — activation resets s.isStreaming to false (the public
+    // ref takes ownership of the flag from here on).
+    const targetStreaming = !!sessions.get(targetId)?.isStreaming;
+    const livePlaceholder = currentPlaceholder.value;
+    const liveContent = streamContent.value;
+    const liveReasoning = streamReasoning.value;
+    chatId.value = targetId;
+    // Activate the target session BEFORE the fetch: its stashed rows render
+    // instantly (no flicker); the fetch below only refreshes them.
+    activateSession(chatId.value);
+    if (wasStreamingHere) {
+      currentPlaceholder.value = livePlaceholder;
+      streamContent.value = liveContent;
+      streamReasoning.value = liveReasoning;
+    }
+    // Re-seed unconditionally: isStreaming is the ACTIVE session's flag, and
+    // a stale true from the chat we LEFT must not leak onto this one (the
+    // live-session guard below would skip the fresh history snapshot — old
+    // rows stay, title updates, Stop button on a chat that isn't running).
+    isStreaming.value = wasStreamingHere || targetStreaming;
+    // Header switches INSTANTLY (the sidebar already knows the topic).
+    if (topic) activeTopic.value = topic;
+    // Rows from the previous chat STAY RENDERED while loading — clearing here
+    // would blank the column (flicker 1). The swap happens in one patch when
+    // the fetch lands (flicker 2 would otherwise be a blank → content bounce).
+    try {
+      const data = await apiFetch('/api/chats/' + chatId.value);   // → /cloud/v1/chats/{id}; 401 → redirect to login
+      if (seq !== historySeq) return;   // superseded by a newer chat switch
+      activeTopic.value = pick(data, 'topic') || activeTopic.value;
+      // Pure pipeline (utils/history.js): normalize wire casing + fold tool
+      // rows, then consolidate persisted per-iteration rows into display turns.
+      // MERGE, never overwrite, when the chat is streaming: a refresh must
+      // restore earlier tool rows immediately while the current placeholder
+      // and any live-only rows keep their newer state.
+      const streamingNow = isStreaming.value && chatId.value === targetId;
+      const restored = history.loadHistoryRows(data.messages || []);
+      messages.value = streamingNow
+        ? history.mergeHistoryWithLiveRows(restored, messages.value)
+        : restored;
+      hasMoreAtStart.value = data.hasMore === true;
+
+      // Persisted task list — ALWAYS hydrated, including mid-run.
+      //
+      // It used to sit inside the !streamingNow block, so opening a chat whose
+      // run was already going (or re-attaching while it streamed) skipped the
+      // hydration entirely: the panel showed "No tasks yet" while the run was
+      // visibly working and the agent had already written tasks. The list only
+      // appeared later, when a todo_updated event happened to arrive.
+      //
+      // Todos are safe to load mid-run, unlike messages: they are chat-scoped
+      // durable state (TodosJson), the server GET is the same source the
+      // sidebar badge counts, and a live todo_updated overwrites wholesale —
+      // so a stale read can never win over the stream for longer than one
+      // event.
+      //
+      // Wire shape: an ARRAY of {id, content, status, priority} (GET
+      // serializes the raw jsonb) — guard anyway.
+      if (Array.isArray(data.todos)) todos.value = data.todos;
+      // Reconnect-on-open (B2B portal parity): the server reports a live run
+      // (AgentRuns.State == 'Running') and this tab isn't already streaming
+      // it — attach SSE. The stream replays from the resume cursor, the pure
+      // reducer rebuilds the live row, and the terminal [DONE] finalizes it
+      // into history exactly like a live-attended turn. Covers both "opened
+      // a chat whose run was going elsewhere" and the post-backoff path the
+      // 'Connection lost' banner sends users to.
+      // Already-streaming check scoped to THIS chat: a live source on its
+      // session (normal reconnect), OR the active send still in flight
+      // (isStreaming with no source yet — the pre-openEventStream window).
+      // A background chat streaming elsewhere must NOT block this attach.
+      const alreadyStreaming = wasStreamingHere
+        || !!sessions.get(chatId.value)?.eventSource;
+      if ((data.isActive === true) && !alreadyStreaming && chatId.value) {
+        // Server truth: a run IS executing for this chat. isStreaming gates the
+        // composer's Stop button + Esc-to-cancel — without this a refresh
+        // mid-run left the run unstoppable from the UI (the run kept going
+        // server-side while the composer showed Send).
+        isStreaming.value = true;
+        setChatRunning(chatId.value, true);
+        openEventStream(chatId.value);
+      } else if (data.isActive === false) {
+        setChatRunning(chatId.value, false);
+        // Run over (or never started): any snapshot question card for THIS chat can no longer be answered — the agent already timed out.
+        // Prune them so rehydrate can't resurrect dead cards.
+        questions.pruneFor(chatId.value);
+      }
+      // Suspended-question rehydration: cards snapshotted before the page
+      // went away re-show as resumed cards (chat-scoped inside the composable).
+      questions.rehydrate(chatId.value);
+    } catch {
+      if (seq === historySeq) error.value = 'Failed to load chat history';
+    } finally {
+      if (seq === historySeq) loadingHistory.value = false;
+    }
+  }
+
+  // Older-history page (cursor = oldest loaded message's createdAt). Appends
+  // ABOVE the current rows (unshift) — the branch-walk pipeline orders by
+  // array position, so ancestors go in front. Stops when the server reports
+  // no older page (hasMoreAtStart false).
+  const loadingOlder = ref(false);
+  const hasMoreAtStart = ref(false);
+  async function loadOlder() {
+    if (loadingHistory.value || loadingOlder.value || !chatId.value || !hasMoreAtStart.value) return;
+    const seq = historySeq;   // same superseded-guard as loadHistory: a chat
+    // switch during the fetch must not splice old-chat ancestors into the
+    // new chat's messages (permanent branch-walk corruption until reload).
+    const cur = messages.value.map(m => m.createdAt).filter(Boolean).sort()[0];
+    if (!cur) return;
+    loadingOlder.value = true;
+    try {
+      const url = `/api/chats/${chatId.value}?before=${encodeURIComponent(new Date(cur).toISOString())}&limit=200`;
+      const data = await apiFetch(url);
+      if (seq !== historySeq) return;
+      const rows = history.loadHistoryRows(data.messages || []);
+      if (rows.length) messages.value.unshift(...rows);
+      hasMoreAtStart.value = data.hasMore === true;
+    } catch { /* fail-soft — the already-loaded page stays usable */ }
+    finally { loadingOlder.value = false; }   // unconditional: the flag gates concurrency, superseded runs must release it
+  }
+
+  // NOTE: the parameter is `pid` — naming it `projectId` would shadow the
+  // outer projectId REF inside this function (projectId.value === undefined),
+  // which is exactly the bug class that made the stale-prefetch guard
+  // always-discard and masked the missing chats.value assignment.
+  async function loadChats(pid) {
+    const target = pid ?? (activeProject.value && activeProject.value.id);
+    try {
+      chatsLoading.value = true;
+      const rows = await apiFetch(`/api/projects/${target}/chats`) || [];
+      // Stale-response guard, ALL callers: compare the captured target to
+      // the CURRENT active project once the response lands. Rapid
+      // switchProject(A→B) fires two loadChats calls; a slower A response
+      // resolving after B's would replace B's sidebar list, running-id set
+      // and eviction basis with A's data. projectId still null (boot
+      // prefetch racing loadProjects) accepts the best-guess response; a
+      // real mismatch reloads after loadProjects.
+      //
+      // projectsLoaded matters: a null projectId is only a "best guess" BEFORE
+      // projects resolve. Once they have, a null projectId means the workspace
+      // has NO projects, so a response for the persisted (foreign-workspace)
+      // id must be dropped rather than rendered as this workspace's chats.
+      if (projectId.value != null ? projectId.value !== target : projectsLoaded.value) return;
+      chats.value = rows;
+      chatsError.value = '';
+      // Server truth on which chats hold a live run (AgentRuns.State ==
+      // 'Running', ChatsEndpoints.ListChats). Union with the tab-local set
+      // (this tab's live SSE markers) and drop ids no longer listed.
+      const listed = new Set(chats.value.map(c => (c.id || c.Id)));
+      const server = new Set(chats.value.filter(c => c.isActive === true).map(c => (c.id || c.Id)));
+      runningChatIds.value = new Set([...runningChatIds.value, ...server].filter(id => listed.has(id)));
+      // Session eviction: sessions retain message arrays + draft refs for
+      // EVERY chat ever opened this tab (previously unbounded — long-lived
+      // tabs grew linearly). Drop sessions for chats the server no longer
+      // lists; a live run keeps its session regardless (the EventSource is
+      // still delivering, and its draft would be lost). Evicted state is
+      // server truth — reopening refetches history.
+      for (const [id, s] of sessions) {
+        if (!listed.has(id) && !s.eventSource) sessions.delete(id);
+      }
+    } catch {
+      // Distinguishable from 'no chats': the sidebar shows an error strip
+      // with a retry button instead of an empty-state that lies.
+      chatsError.value = 'Could not load the chat list. Please try again.';
+    }
+    finally { chatsLoading.value = false; }
+  }
+  function newChat() {
+    // Leaving for a fresh chat drops staged follow-ups with the session.
+    queuedMessages.value = [];
+    // Stash the old chat (background run keeps streaming into its session);
+    // pure view reset for the landing view — no source is closed.
+    if (chatId.value) stashActiveSession(chatId.value);
+    todos.value = [];
+    messages.value = [];
+    currentPlaceholder.value = null;
+    streamContent.value = '';
+    streamReasoning.value = '';
+    error.value = null;
+    isStreaming.value = false;
+    chatId.value = null;
+    activeTopic.value = 'New conversation';
+    attachments.discardAll();
+  }
+
+  // "Edit with AI" on a workspace FILE or FOLDER: a fresh chat anchored on
+  // that path. The agent's file tools already read/write/iterate inside
+  // project storage — the anchored first message gives it the target, and
+  // the versioning layer tracks every change it makes. Works for a single
+  // file AND a whole folder (a folder = "the app") — same contract.
+  async function newChatForPath(targetPath, name, instruction = '') {
+    newChat();
+    const clean = targetPath.replace(/\/+$/, '');
+    const isFolder = !clean.includes('.') || clean.endsWith('/');
+    const subject = isFolder ? `the folder ${clean}` : `the file ${clean}`;
+    activeTopic.value = `Edit: ${name || clean.split('/').pop()}`;
+    const text = instruction.trim()
+      ? `Work on ${subject} in this project's workspace. Read it before making changes. ${instruction.trim()}`
+      : `Work on ${subject} in this project's workspace. Read it first, then ask what I'd like to change.`;
+    await sendMessage(text);
+  }
+
+  // Branch timeline: main-thread rows +, when a user row has a selected edit,
+  // the run rows that follow on that edit's branch. Pure — utils/history.js.
+  const displayMessages = computed(() => history.walkDisplay(messages.value, selectedVersions.value));
+
+  // Native reactive index: parentId -> [original, ...edits]. ONE pass per
+  // messages/selection change; versionsOf/currentVersionIndex become O(1)
+  // lookups instead of per-row scans (O(n²) render on big chats).
+  const versionGroups = computed(() => {
+    // Versions are USER siblings carrying a version stamp. Server tree-model
+    // rows (assistant/tool) also carry parent edges now (parent = the run's
+    // user row) — they are run rows, never version candidates. And a USER
+    // child WITHOUT a version is a CONTINUATION turn (the tip contract: every
+    // plain follow-up parents its user row to the previous user row) —
+    // counting it made every follow-up show a phantom n+1 counter whose
+    // click picked a row the walk never follows (issue 7 report).
+    const groups = new Map();
+    for (const m of messages.value) {
+      if (!m.parentMessageId || m.role !== 'user' || m.version == null) continue;
+      const list = groups.get(m.parentMessageId);
+      if (list) list.push(m);
+      else groups.set(m.parentMessageId, [m]);
+    }
+    for (const list of groups.values()) list.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+    return groups;
+  });
+  // Thin delegates over utils/history.js's version math — the store's
+  // reactive versionGroups Map is passed as the children index so the pure
+  // helpers skip their O(n) scans (ONE implementation of the version
+  // model, shared with the tests).
+  function versionsOf(parentId) {
+    return history.versionsOf(messages.value, parentId, versionGroups.value);
+  }
+  function currentVersion(msg) {
+    return history.currentVersion(messages.value, selectedVersions.value, msg);
+  }
+  function currentVersionIndex(msg) {
+    return history.currentVersionIndex(messages.value, selectedVersions.value, msg, versionGroups.value);
+  }
+  return {
+    chatId, messages, displayMessages, selectedVersions, selectVersion, restoreSelectedVersions, versionsOf, currentVersion, currentVersionIndex, goToVersion, model, isStreaming, streamContent, streamReasoning,
+    projectsLoaded, pendingFiles, error, chats, chatsLoading, chatsError, loadingHistory, previewFile, reasoningEffort, todos, currentPlaceholder, activeTopic, toggleStar, renameChat, deleteChat, loadModelCatalog,
+    sendMessage, cancelStream, loadHistory, loadOlder, loadingOlder, hasMoreAtStart, loadChats, newChat, newChatForPath, openArtifact, saveArtifactToWorkspace, artifactSaving, shareFile, unshareFile,
+    pendingQuestions,
+    pendingQuestionsForActive,
+    pendingQuestionSentinels: questions.pendingQuestionSentinel,
+    answerQuestion: (e) => questions.answerQuestion(e, (msg) => sendMessage(msg)),
+    todosSaving, addTodo, toggleTodo, removeTodo,
+    skipQuestion: questions.skipQuestion,
+    toggleQuestionOption: questions.toggleQuestionOption,
+    projectId, activeProject, projects, agents, activeAgent, activeAgentTools, attachTool, loadProjects, loadAgents, switchProject, switchAgent, createChat,
+    acceptFiles: attachments.acceptFiles,
+    removePendingFile: attachments.removePendingFile,
+    runningChatIds, setChatRunning, queuedMessages, queueFollowUp, removeQueued, drainQueue, MAX_QUEUED, modelCatalog, meta,
+  };
+});

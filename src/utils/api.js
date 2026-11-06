@@ -1,0 +1,634 @@
+// Desktop transport compatibility layer.
+// Cloud Chat components keep their original API/SSE semantics. Every request is
+// served by the local Tauri/Rust host; no HTTP server runs inside the app.
+
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+
+export class ApiUnauthorized extends Error {
+  constructor() { super('Unauthorized — sign in required'); this.status = 401; }
+}
+
+export class ApiError extends Error {
+  constructor(message, status, data) {
+    super(message);
+    this.status = status;
+    this.data = data;
+  }
+}
+
+const hasBridge = () => typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__;
+const command = async (name, args = {}) => {
+  if (!hasBridge()) throw new ApiError(`“${name}” requires the Ajelix desktop app.`, 0);
+  try { return await invoke(name, args); }
+  catch (error) {
+    const message = typeof error === 'string' ? error : error?.message || String(error);
+    const status = /unauthorized|sign[ -]?in|credential|401/i.test(message) ? 401 : 500;
+    if (status === 401) redirectLogin();
+    throw new ApiError(message, status);
+  }
+};
+
+const bodyOf = (init) => {
+  const body = init?.body;
+  if (body == null || body instanceof FormData || body instanceof Blob) return null;
+  if (typeof body === 'string') {
+    try { return JSON.parse(body); } catch { return body; }
+  }
+  return body;
+};
+
+const response = (data, status = 200) => Promise.resolve(new Response(
+  data == null ? null : typeof data === 'string' ? data : JSON.stringify(data),
+  { status, headers: { 'Content-Type': 'application/json' },
+}));
+
+const textResponse = (text, status = 200, type = 'text/plain; charset=utf-8') => Promise.resolve(
+  new Response(text, { status, headers: { 'Content-Type': type } }),
+);
+const failure = (message, status = 500) => { throw new ApiError(message, status); };
+const idOf = (item) => item?.id ?? item?.Id;
+const listOf = (value) => Array.isArray(value) ? value : Array.isArray(value?.items) ? value.items : [];
+const queryOf = (path) => new URL(path, 'http://desktop.local').searchParams;
+const pathOf = (path) => new URL(path, 'http://desktop.local').pathname;
+
+function mapMessage(message) {
+  if (!message) return message;
+  const { metadata, ...row } = message;
+  if (!metadata || typeof metadata !== 'object') return row;
+  // AgentMessage metadata preserves the complete engine row (tool calls,
+  // checkpoints, model and multipart content) while the UI fields stay compact.
+  return { ...row, ...metadata, id: row.id, parentMessageId: row.parentMessageId, createdAt: row.createdAt };
+}
+
+function mapHistory(history) {
+  const chat = history?.chat || history?.Chat || {};
+  const messages = (history?.messages || []).map(mapMessage);
+  return { ...chat, messages, isActive: false };
+}
+
+const projectBody = (project) => ({ id: project.id, name: project.name, path: project.path, createdAt: project.createdAt, updatedAt: project.updatedAt });
+const skillBody = (skill) => ({ ...skill, id: skill.id, name: skill.name, description: skill.description, content: skill.content, enabled: skill.enabled });
+const agentBody = (agent) => ({
+  ...agent,
+  key: agent.id,
+  name: agent.name,
+  description: agent.description,
+  defaultModel: agent.model,
+  systemPromptAppend: agent.instructions,
+  promptMode: agent.promptMode || 'append',
+  tools: agent.tools || ['bash', 'read_file', 'write_file', 'edit_file', 'glob', 'grep', 'skill', 'playbook', 'todo_write', 'question'],
+});
+
+const generalAgent = () => agentBody({
+  id: 'general-agent', name: 'General agent', description: 'Local software engineering agent',
+  instructions: '', model: null, skillIds: [], mcpIds: [], playbookIds: [],
+});
+
+const workspaceDefaults = [{ id: 'local', name: 'Personal', isDefault: true, isPrivate: true, myAction: 'manage' }];
+function localWorkspaces() {
+  try {
+    const value = JSON.parse(localStorage.getItem('aj.workspaces') || 'null');
+    return Array.isArray(value) && value.length ? value : workspaceDefaults;
+  } catch { return workspaceDefaults; }
+}
+function saveWorkspaces(items) { localStorage.setItem('aj.workspaces', JSON.stringify(items)); }
+
+function mcpBody(server) {
+  return {
+    id: server.id,
+    name: server.name,
+    url: server.url || server.command || '',
+    hasBearer: Boolean(server.headers?.Authorization || Object.keys(server.headers || {}).length || Object.keys(server.env || {}).length),
+    tools: server.tools || [],
+    toolsCheckedAt: server.toolsCheckedAt || null,
+  };
+}
+
+function mcpManifest(body) {
+  const url = body.url || body.command || '';
+  const http = /^https?:\/\//i.test(url);
+  return {
+    id: body.id || crypto.randomUUID(),
+    name: body.name || url,
+    transport: http ? 'streamable-http' : 'stdio',
+    command: http ? null : url,
+    args: body.args || [],
+    env: body.env || {},
+    cwd: body.cwd || null,
+    url: http ? url : null,
+    headers: body.bearer ? { Authorization: { secretRef: body.secretRef || `mcp/${body.id || 'server'}/bearer` } } : (body.headers || {}),
+    tools: body.tools || [],
+    toolsCheckedAt: body.toolsCheckedAt || null,
+    createdAt: body.createdAt || '',
+    updatedAt: body.updatedAt || '',
+    extra: body.extra || {},
+  };
+}
+
+function mcpTestBody(body, manifests) {
+  if (body.id) {
+    const existing = manifests.find(server => server.id === body.id);
+    if (existing) return existing;
+  }
+  return mcpManifest(body);
+}
+
+function prompts() {
+  try { return JSON.parse(localStorage.getItem('aj.prompts') || '[]'); } catch { return []; }
+}
+function savePrompts(items) { localStorage.setItem('aj.prompts', JSON.stringify(items)); }
+
+function fileBody(entry) {
+  return {
+    name: entry.name, path: entry.path, size: entry.size || 0,
+    lastModified: entry.lastModified || null,
+  };
+}
+
+async function uploadFiles(form, projectId) {
+  const uploaded = [];
+  for (const [key, file] of form.entries()) {
+    if (!(file instanceof File)) continue;
+    const path = form.get('path') || file.name;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    await command('fs_write_bytes', { projectId, path, content: Array.from(bytes) });
+    uploaded.push(path || key);
+  }
+  return uploaded;
+}
+
+async function projectForName(name) {
+  return command('project_create_named', { name: name || 'Default project' });
+}
+
+async function previewAgent(agentId, body) {
+  const boot = await command('app_bootstrap');
+  let project = boot.activeProject;
+  if (!project) project = await projectForName('Default project');
+  const chat = await command('chat_create', { projectId: project.id, agentId: agentId || null });
+  const accepted = await command('send_message', { request: {
+    chatId: chat.id, content: body.message || body.prompt || body.input || 'Introduce this agent briefly.',
+    agentId, model: body.model, clientRequestId: crypto.randomUUID(),
+  } });
+  return { chatId: chat.id, runId: accepted.runId };
+}
+
+async function dispatch(path, init = {}) {
+  const method = (init.method || 'GET').toUpperCase();
+  const pathname = pathOf(path);
+  const query = queryOf(path);
+  const body = bodyOf(init) || {};
+  const boot = () => command('app_bootstrap');
+  const activeProject = async () => (await boot()).activeProject || projectForName('Default project');
+
+  // Account and model access.
+  if (pathname === '/api/me' && method === 'GET') {
+    const auth = await command('auth_status');
+    return response({
+      authenticated: auth.signedIn,
+      id: auth.account?.subject || 'local',
+      email: auth.account?.email,
+      displayName: auth.account?.name || auth.account?.email || 'Local account',
+      activeOrg: auth.account?.org,
+      orgs: auth.account?.org ? [{ id: auth.account.org, name: auth.account.org }] : [],
+      role: 'user',
+      currentWorkspaceId: 'local',
+    });
+  }
+  if (pathname === '/api/auth/logout') { await command('auth_sign_out'); return response(null, 204); }
+  if (pathname === '/api/auth/orgs') {
+    const auth = await command('auth_status');
+    return response(auth.account?.org ? [{ id: auth.account.org, name: auth.account.org, isEnabled: true }] : []);
+  }
+  if (pathname === '/api/auth/switch-org') return response({ ok: true });
+  if (pathname === '/api/auth/switch-workspace') return response({ ok: true });
+  if (pathname === '/api/llm/providers') return response([{ id: 'ajelix', displayName: 'Ajelix Cloud' }]);
+  if (pathname === '/api/llm/official') {
+    const models = await command('models_list');
+    return response(models.map(model => ({ modelId: model.id, displayName: model.name || model.id, enabled: true, official: true, effortSwitchable: true })));
+  }
+  if (pathname.startsWith('/api/llm/providers/') && pathname.endsWith('/models')) {
+    const models = await command('models_list');
+    return response(models.map(model => ({ modelId: model.id, displayName: model.name || model.id, effortSwitchable: true })));
+  }
+
+  // Projects and Slack-style workspace labels.
+  if (pathname === '/api/projects' && method === 'GET') return response((await boot()).projects.map(projectBody));
+  if (pathname === '/api/projects' && method === 'POST') return response(projectBody(await projectForName(body.name)));
+  const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)(?:\/(chats|icon))?$/);
+  if (projectMatch) {
+    const id = decodeURIComponent(projectMatch[1]);
+    const area = projectMatch[2];
+    if (area === 'chats') {
+      if (method === 'GET') return response(await command('chat_list', { projectId: id, query: query.get('q') || undefined }));
+      if (method === 'POST') {
+        const chat = await command('chat_create', { projectId: id, agentId: body.agentId || null });
+        if (body.topic && body.topic !== chat.topic) await command('chat_rename', { chatId: chat.id, topic: body.topic });
+        return response(chat);
+      }
+    }
+    if (area === 'icon') return response(await command('project_update', { project: { ...(await command('app_bootstrap')).projects.find(p => p.id === id), ...body } }));
+    if (method === 'PUT') return response(await command('project_update', { project: body }));
+    if (method === 'DELETE') { await command('project_delete', { id }); return response(null, 204); }
+    return response(projectBody((await boot()).projects.find(project => project.id === id)));
+  }
+  if (pathname === '/api/workspaces') {
+    if (method === 'GET') return response(localWorkspaces());
+    if (method === 'POST') {
+      const workspace = { id: crypto.randomUUID(), name: body.name, isPrivate: true, isDefault: false, myAction: 'manage' };
+      const items = [...localWorkspaces(), workspace]; saveWorkspaces(items); return response(workspace);
+    }
+  }
+  const workspaceMatch = pathname.match(/^\/api\/workspaces\/([^/]+)$/);
+  if (workspaceMatch) {
+    const id = decodeURIComponent(workspaceMatch[1]);
+    if (method === 'PUT') {
+      const items = localWorkspaces().map(item => item.id === id ? { ...item, name: body.name } : item);
+      saveWorkspaces(items); return response(items.find(item => item.id === id));
+    }
+    if (method === 'DELETE') { saveWorkspaces(localWorkspaces().filter(item => item.id !== id)); return response(null, 204); }
+  }
+
+  // Chats and run operations.
+  const chatMatch = pathname.match(/^\/api\/chats\/([^/]+)(?:\/(topic|star|todos))?$/);
+  if (chatMatch) {
+    const id = decodeURIComponent(chatMatch[1]);
+    const area = chatMatch[2];
+    if (method === 'GET') {
+      const history = await command('chat_get', { chatId: id });
+      if (query.has('before')) {
+        const before = Date.parse(query.get('before'));
+        history.messages = history.messages.filter(message => Date.parse(message.createdAt) < before).slice(-Number(query.get('limit') || 200));
+      }
+      return response(mapHistory(history));
+    }
+    if (area === 'topic') return response(await command('chat_rename', { chatId: id, topic: body.topic }));
+    if (area === 'star') return response(await command('chat_star', { chatId: id, starred: body.starred }));
+    if (area === 'todos') { await command('todos_set', { chatId: id, todos: body.todos || [] }); return response(body.todos || []); }
+    if (method === 'DELETE') { await command('chat_delete', { chatId: id }); return response(null, 204); }
+  }
+  const runMatch = pathname.match(/^\/api\/agent\/([^/]+)\/(messages|cancel|stream)$/);
+  if (runMatch) {
+    const agent = decodeURIComponent(runMatch[1]);
+    const action = runMatch[2];
+    if (action === 'messages' && method === 'POST') {
+      const project = await activeProject();
+      let chatId = body.chatId;
+      if (!chatId) {
+        const chat = await command('chat_create', { projectId: project.id, agentId: agent === 'general-agent' ? null : agent });
+        chatId = chat.id;
+      }
+      return response(await command('send_message', { request: {
+        chatId, content: body.content, agentId: agent === 'general-agent' ? null : agent,
+        model: body.model, parentMessageId: body.parentMessageId, version: body.version,
+        clientRequestId: body.clientRequestId || crypto.randomUUID(), reasoningEffort: body.reasoningEffort,
+        files: body.files || [],
+      } }));
+    }
+    if (action === 'cancel') { await command('cancel_run', { chatId: agent }); return response(null, 204); }
+  }
+  if (pathname === '/api/agent/tool-result') {
+    await command('submit_tool_result', { request: body });
+    return response({ ok: true });
+  }
+  if (pathname === '/api/agent/preview' || pathname === '/api/agent-definitions/preview') {
+    return response(await previewAgent(body.agentId || body.key || null, body));
+  }
+
+  // Agent definitions and the local agent builder.
+  if (pathname === '/api/agent-definitions/me' && method === 'GET') {
+    const agents = (await command('agents_list')).map(agentBody);
+    if (!agents.some(agent => agent.key === 'general-agent') && agents.length === 0) agents.unshift(generalAgent());
+    return response(agents);
+  }
+  if (pathname === '/api/agent-definitions/tools') {
+    const builtins = ['bash', 'read_file', 'write_file', 'edit_file', 'glob', 'grep', 'skill', 'playbook', 'todo_write', 'question'];
+    const tools = builtins.map(name => ({ token: name, name, description: name.replaceAll('_', ' ') }));
+    for (const server of await command('mcp_list')) {
+      try {
+        const discovered = await command('mcp_test', { manifest: server });
+        for (const tool of discovered.tools) tools.push({ token: `mcp:${server.id}:${tool.name}`, name: `${server.name} / ${tool.name}`, description: tool.description || '' });
+      } catch { /* unavailable servers stay visible in MCP settings, not as tools */ }
+    }
+    return response(tools);
+  }
+  if (pathname === '/api/agent-definitions/guardrails') return response([]);
+  if (pathname === '/api/agent-definitions/engines') return response([{ key: 'ajelix-agent', name: 'Ajelix Agent (Rust)' }]);
+  if (pathname === '/api/agent-definitions/official') return response([generalAgent()]);
+  if (pathname === '/api/agent-definitions/import' && method === 'POST') return response(agentBody(await command('agent_save', { agent: body.agent || body })));
+  if (pathname === '/api/agent-definitions/official/general-agent/use' && method === 'POST') return response(generalAgent());
+  const agentMatch = pathname.match(/^\/api\/agent-definitions\/me\/([^/]+)(?:\/(tools|clone|export))?$/);
+  if (agentMatch) {
+    const id = decodeURIComponent(agentMatch[1]);
+    const area = agentMatch[2];
+    const agents = await command('agents_list');
+    const agent = agents.find(item => item.id === id);
+    if (area === 'tools' && method === 'PATCH') {
+      const current = agent || { id, name: id, description: '', instructions: '', skillIds: [], mcpIds: [], playbookIds: [] };
+      const tokens = new Set(current.tools || agentBody(current).tools);
+      if (body.attach) tokens.add(body.token); else tokens.delete(body.token);
+      current.tools = [...tokens];
+      const saved = await command('agent_save', { agent: current });
+      return response({ tools: saved.tools || agentBody(saved).tools });
+    }
+    if (area === 'clone' && method === 'POST') {
+      const clone = { ...(agent || agentBody({ id, name: id, description: '', instructions: '', skillIds: [], mcpIds: [], playbookIds: [] })), id: crypto.randomUUID(), name: `${agent?.name || id} copy` };
+      delete clone.key;
+      return response(agentBody(await command('agent_save', { agent: clone })));
+    }
+    if (area === 'export' && agent) return response(agent);
+    if (method === 'PUT') return response(agentBody(await command('agent_save', { agent: { ...body, id } })));
+    if (method === 'DELETE') { await command('agent_delete', { id }); return response(null, 204); }
+    if (agent) return response(agentBody(agent));
+  }
+
+  // Skills.
+  if (pathname === '/api/skills/directory' || pathname === '/api/skills/installed' || pathname === '/api/skills/featured') {
+    let skills = await command('skills_list');
+    if (pathname.endsWith('/installed')) skills = skills.filter(skill => skill.enabled);
+    if (pathname.endsWith('/featured')) skills = skills.filter(skill => skill.featured);
+    return response(skills.map(skillBody));
+  }
+  if (pathname === '/api/skills/categories') return response([...new Set((await command('skills_list')).map(skill => skill.category).filter(Boolean))]);
+  if (pathname === '/api/skills/custom' || pathname === '/api/skills/custom/manual') return response(skillBody(await command('skill_save', { skill: body.skill || body })));
+  if (pathname === '/api/skills/install') return response(skillBody(await command('skill_save', { skill: { ...(body.skill || body), enabled: true } })));
+  const skillMatch = pathname.match(/^\/api\/skills\/directory\/([^/]+)(?:\/content)?$/);
+  if (skillMatch) {
+    const id = decodeURIComponent(skillMatch[1]);
+    const skill = (await command('skills_list')).find(item => item.id === id);
+    if (method === 'PUT') return response(skillBody(await command('skill_save', { skill: { ...body, id } })));
+    if (method === 'DELETE') { await command('skill_delete', { id }); return response(null, 204); }
+    return response(skill ? skillBody(skill) : failure('Skill not found', 404));
+  }
+  const agentSkillMatch = pathname.match(/^\/api\/skills\/agent\/([^/]+)\/(installed|install|uninstall\/([^/]+))$/);
+  if (agentSkillMatch) {
+    const id = decodeURIComponent(agentSkillMatch[1]);
+    const agent = (await command('agents_list')).find(item => item.id === id) || { id, skillIds: [] };
+    const action = agentSkillMatch[2];
+    if (action === 'installed') return response((await command('skills_list')).filter(skill => (agent.skillIds || []).includes(skill.id)).map(skillBody));
+    if (action === 'install') {
+      const skillId = body.id || body.skillId;
+      agent.skillIds = [...new Set([...(agent.skillIds || []), skillId])];
+      await command('agent_save', { agent }); return response(agentBody(agent));
+    }
+    agent.skillIds = (agent.skillIds || []).filter(skillId => skillId !== decodeURIComponent(agentSkillMatch[3]));
+    await command('agent_save', { agent }); return response(null, 204);
+  }
+  const uninstallSkill = pathname.match(/^\/api\/skills\/uninstall\/([^/]+)$/);
+  if (uninstallSkill) { await command('skill_delete', { id: decodeURIComponent(uninstallSkill[1]) }); return response(null, 204); }
+
+  // Playbooks.
+  if (pathname === '/api/playbooks/installed' || pathname === '/api/playbooks/official') return response((await command('playbooks_list')).map(item => ({ ...item, name: item.name, description: item.description, content: item.content, tags: item.tags })));
+  const addOfficial = pathname.match(/^\/api\/playbooks\/official\/([^/]+)\/add$/);
+  if (addOfficial && method === 'POST') {
+    const playbook = (await command('playbooks_list')).find(item => item.id === decodeURIComponent(addOfficial[1]));
+    return response(playbook || failure('Playbook not found', 404));
+  }
+  const playbookMatch = pathname.match(/^\/api\/playbooks\/([^/]+)(?:\/play)?$/);
+  if (playbookMatch) {
+    const id = decodeURIComponent(playbookMatch[1]);
+    const playbook = (await command('playbooks_list')).find(item => item.id === id);
+    if (pathname.endsWith('/play') && method === 'POST') return response(await previewAgent(null, { message: `Follow this playbook:\n\n${playbook?.content || ''}` }));
+    if (method === 'PUT') return response(await command('playbook_save', { playbook: { ...body, id } }));
+    if (method === 'DELETE') { await command('playbook_delete', { id }); return response(null, 204); }
+    return response(playbook || failure('Playbook not found', 404));
+  }
+
+  // Knowledge bases (local content and substring retrieval, not a cloud RAG).
+  if (pathname === '/api/knowledge' && method === 'GET') return response(await command('knowledge_list'));
+  if (pathname === '/api/knowledge' && method === 'POST') return response(await command('knowledge_save', { knowledge: body }));
+  const knowledgeMatch = pathname.match(/^\/api\/knowledge\/([^/]+)(?:\/(search|files(?:\/from-project)?))?$/);
+  if (knowledgeMatch) {
+    const id = decodeURIComponent(knowledgeMatch[1]);
+    const area = knowledgeMatch[2];
+    const kb = (await command('knowledge_list')).find(item => item.id === id);
+    if (area === 'search' && method === 'POST') {
+      const query = String(body.query || body.q || '').toLowerCase();
+      const chunks = String(kb?.content || '').split(/\n{2,}/).filter(chunk => chunk.toLowerCase().includes(query));
+      return response(chunks.map(content => ({ content, score: 1 })));
+    }
+    if (area === 'files' && method === 'GET') return response([]);
+    if (area === 'files/from-project' && method === 'POST') {
+      const project = await activeProject();
+      const content = await command('fs_read', { projectId: project.id, path: body.path });
+      return response(await command('knowledge_save', { knowledge: { ...kb, content: `${kb?.content || ''}\n\n${content}` } }));
+    }
+    if (area === 'files' && method === 'DELETE') return response(await command('knowledge_save', { knowledge: { ...kb, content: '' } }));
+    if (method === 'PUT') return response(await command('knowledge_save', { knowledge: { ...body, id } }));
+    if (method === 'DELETE') { await command('knowledge_delete', { id }); return response(null, 204); }
+    return response(kb || failure('Knowledge base not found', 404));
+  }
+
+  // MCP manifests and live discovery.
+  if (pathname === '/api/mcp/servers' && method === 'GET') return response((await command('mcp_list')).map(mcpBody));
+  if (pathname === '/api/mcp/servers' && method === 'PUT') {
+    const items = Array.isArray(body.servers) ? body.servers : [body];
+    const saved = [];
+    for (const item of items) saved.push(mcpBody(await command('mcp_save', { manifest: mcpManifest(item) })));
+    return response(saved.length === 1 ? saved[0] : saved);
+  }
+  if (pathname === '/api/mcp/test' && method === 'POST') {
+    try {
+      const manifest = mcpTestBody(body, await command('mcp_list'));
+      const result = await command('mcp_test', { manifest });
+      return response({ ok: true, tools: result.tools, serverInfo: result.serverInfo, capabilities: result.capabilities });
+    } catch (error) {
+      return response({ ok: false, error: error?.message || String(error) });
+    }
+  }
+  if (pathname === '/api/mcp/hosted' && method === 'GET') return response([]);
+  if (pathname === '/api/mcp/hosted' && method === 'POST') return response(mcpBody(await command('mcp_save', { manifest: mcpManifest(body) })));
+
+  // Prompt library stays local (per-user JSON in the desktop profile).
+  if (pathname === '/api/prompt-library' || pathname === '/api/prompt-library/') {
+    if (method === 'GET') return response(prompts());
+    if (method === 'POST') { const item = { id: crypto.randomUUID(), scope: 'Mine', ...body }; savePrompts([...prompts(), item]); return response(item); }
+  }
+  const promptShareMatch = pathname.match(/^\/api\/prompt-library\/([^/]+)\/share$/);
+  if (promptShareMatch && method === 'POST') {
+    const id = decodeURIComponent(promptShareMatch[1]);
+    const item = prompts().find(prompt => prompt.id === id);
+    if (!item) failure('Prompt not found', 404);
+    const shared = !(item.shared ?? item.scope === 'Company');
+    const updated = { ...item, shared, scope: shared ? 'Company' : 'Mine' };
+    savePrompts(prompts().map(prompt => prompt.id === id ? updated : prompt));
+    return response(updated);
+  }
+  const promptMatch = pathname.match(/^\/api\/prompt-library\/([^/]+)$/);
+  if (promptMatch) {
+    const id = decodeURIComponent(promptMatch[1]);
+    if (method === 'PUT') { const item = { ...body, id }; savePrompts(prompts().map(p => p.id === id ? item : p)); return response(item); }
+    if (method === 'DELETE') { savePrompts(prompts().filter(p => p.id !== id)); return response(null, 204); }
+  }
+
+  // Local filesystem.
+  if (pathname === '/api/storage/list') {
+    const project = await activeProject();
+    const entries = await command('fs_list', { projectId: project.id, path: query.get('path') || '' });
+    return response({
+      folders: entries.filter(entry => entry.isDirectory).map(fileBody),
+      files: entries.filter(entry => !entry.isDirectory).map(fileBody),
+    });
+  }
+  if (pathname === '/api/storage/download') {
+    const project = await activeProject();
+    const path = query.get('path') || '';
+    const bytes = await command('fs_read_bytes', { projectId: project.id, path });
+    const type = /\.(png|jpe?g|gif|webp|svg|pdf|mp4|webm|mp3|wav|ogg)$/i.test(path)
+      ? 'application/octet-stream'
+      : 'text/plain; charset=utf-8';
+    return Promise.resolve(new Response(Uint8Array.from(bytes), { status: 200, headers: { 'Content-Type': type } }));
+  }
+  if (pathname === '/api/storage/upload' || pathname === '/api/storage/upload-batch') {
+    const project = await activeProject();
+    return response(await uploadFiles(init.body, project.id));
+  }
+  if (pathname === '/api/storage/file' && method === 'DELETE') {
+    const project = await activeProject();
+    await command('fs_delete', { projectId: project.id, path: query.get('path') }); return response(null, 204);
+  }
+  if (pathname === '/api/storage/folder' && method === 'POST') {
+    const project = await activeProject();
+    await command('fs_mkdir', { projectId: project.id, path: body.path }); return response({ path: body.path });
+  }
+  if (pathname === '/api/storage/folder' && method === 'DELETE') {
+    const project = await activeProject();
+    await command('fs_delete', { projectId: project.id, path: query.get('path') }); return response(null, 204);
+  }
+  if (pathname === '/api/storage/move' || pathname === '/api/storage/copy' || pathname === '/api/storage/transfer') {
+    const project = await activeProject();
+    const from = body.from || body.source;
+    const to = body.to || body.target;
+    if (!from || !to) failure('Source and target are required', 400);
+    await command(pathname.endsWith('/copy') || body.mode === 'copy' ? 'fs_copy' : 'fs_move', { projectId: project.id, source: from, target: to });
+    return response({ path: to });
+  }
+  if (pathname === '/api/storage/folder-zip') failure('Folder ZIP export is not implemented in the local app yet.', 501);
+  if (pathname === '/api/storage/share' || pathname === '/api/storage/unshare') failure('Public sharing is not available in the local desktop app.', 501);
+  const favicon = pathname.match(/^\/api\/storage\/app\/(.+)\/favicon\.svg$/);
+  if (favicon) {
+    const project = await activeProject();
+    return textResponse(await command('fs_read', { projectId: project.id, path: `apps/${favicon[1]}/favicon.svg` }), 200, 'image/svg+xml');
+  }
+  const gitMatch = pathname.match(/^\/api\/storage\/project\/([^/]+)\/git\/(history|file-diff|restore-file)$/);
+  if (gitMatch) {
+    const id = decodeURIComponent(gitMatch[1]);
+    const action = gitMatch[2];
+    if (action === 'history') return textResponse(await command('git_log', { projectId: id, path: query.get('path') || undefined }));
+    if (action === 'file-diff') return textResponse(await command('git_diff', { projectId: id, path: query.get('path') }));
+    await command('git_restore', { projectId: id, path: body.path }); return response({ ok: true });
+  }
+
+  if (pathname === '/api/antiforgery/token') return response({ token: 'local-desktop' });
+  if (pathname.startsWith('/api/speech/')) failure('Speech services are not configured in this local build.', 501);
+  if (pathname.startsWith('/api/wopi/')) failure('Collabora/WOPI editing is not part of the local desktop build.', 501);
+  if (pathname === '/api/artifact/preview') {
+    const project = await activeProject();
+    const name = body.name || 'preview.html';
+    await command('fs_write', { projectId: project.id, path: `.ajelix/previews/${name}`, content: body.content || body.html || '' });
+    return response({ path: `.ajelix/previews/${name}` });
+  }
+
+  failure(`No local desktop handler for ${method} ${pathname}`, 404);
+}
+
+export async function api(path, options = {}) {
+  const init = options.body instanceof FormData || options.body instanceof Blob
+    ? { method: options.method || 'GET', body: options.body, signal: options.signal }
+    : options.body != null
+      ? {
+          method: options.method || 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(options.body),
+          signal: options.signal,
+        }
+      : { method: options.method || 'GET', signal: options.signal };
+  // Tests and browser-only rendering may supply their own fetch implementation;
+  // the desktop app uses the local dispatcher instead of a network server.
+  const res = hasBridge() ? await dispatch(path, init) : await fetch(path, init);
+  if (res.status === 401) {
+    redirectLogin();
+    throw new ApiUnauthorized();
+  }
+  if (res.status === 204) return null;
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!res.ok) {
+    const message = data?.error || data?.message || `Request failed (${res.status})`;
+    throw new ApiError(message, res.status, data);
+  }
+  return data;
+}
+
+export function redirectLogin() {
+  if (!hasBridge()) return;
+  // Native flow: system browser + loopback callback, never an embedded login
+  // form. The router guard uses the same entry point.
+  command('auth_sign_in').catch(() => {});
+}
+
+export function friendlyError(e, fallback = 'Something went wrong — please contact your administrator.') {
+  if (e instanceof ApiUnauthorized) return '';
+  if (e instanceof ApiError && e.message && !e.message.startsWith('Request failed')) return e.message;
+  if (e instanceof Error && typeof e.message === 'string') {
+    const message = e.message.trim();
+    if (message && !/^(HTTP \d+|Failed to fetch|NetworkError|TypeError|AbortError)/i.test(message)) return message;
+  }
+  return fallback;
+}
+
+// ---------------------------------------------------------------- EventSource
+
+const sources = new Set();
+let listening = false;
+
+class DesktopEventSource {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSED = 2;
+
+  constructor(url) {
+    const match = String(url).match(/\/api\/agent\/([^/]+)\/stream/);
+    this.chatId = match ? decodeURIComponent(match[1]) : null;
+    this.readyState = DesktopEventSource.OPEN;
+    this.listeners = new Map();
+    this.onerror = null;
+    sources.add(this);
+    void startEventPump();
+  }
+
+  addEventListener(type, handler) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(handler);
+  }
+
+  close() {
+    this.readyState = DesktopEventSource.CLOSED;
+    sources.delete(this);
+  }
+}
+
+async function startEventPump() {
+  if (listening || !hasBridge()) return;
+  listening = true;
+  await listen('run-event', ({ payload }) => {
+    for (const source of [...sources]) {
+      if (source.readyState === DesktopEventSource.CLOSED || source.chatId !== payload.chatId) continue;
+      for (const handler of source.listeners.get(payload.event) || []) handler({ data: payload.data });
+    }
+  });
+  await listen('run-done', ({ payload }) => {
+    for (const source of [...sources]) {
+      if (source.chatId !== payload.chatId) continue;
+      for (const handler of source.listeners.get('done') || []) handler({ data: null });
+      source.close();
+    }
+  });
+}
+
+export function installDesktopTransport() {
+  if (!hasBridge()) return;
+  window.EventSource = DesktopEventSource;
+}

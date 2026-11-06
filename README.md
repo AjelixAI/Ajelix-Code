@@ -1,0 +1,73 @@
+# AjelixCode
+
+AjelixCode is a local-first agent desktop app. Vue 3 provides the interface, Tauri 2 provides the thin native shell, and `crates/ajelix-agent` contains the host-agnostic async Rust agent engine.
+
+The existing Tauri identifier (`com.ajelix.desktop`), OIDC client (`ajelix-desktop`), keyring service, and app-data location intentionally remain unchanged so existing sign-in state and local data stay compatible after the rebrand.
+
+## Run
+
+Prerequisites: Node.js, Rust (1.85+), and the Tauri platform prerequisites.
+
+```bash
+npm install
+npm run tauri dev
+```
+
+Create or open a project folder, then sign in with an Ajelix account to use hosted models. Project files remain in the selected folder; the app does not copy the workspace into its data directory.
+
+## Build and verify
+
+```bash
+cargo test --workspace
+npm test
+npm run build
+npm run tauri build
+```
+
+The C# SDK parity fixtures live in `AJelix_Platform_Core/Ajelix_Unit_Tests/AgentFrameworkUnitTests.cs`.
+
+## Architecture
+
+- `crates/ajelix-agent`: provider streaming, agent loop, tool execution, memory and compaction, middleware, resilience, orchestration, and durable-run collection. It has no Tauri dependency.
+- `src-tauri`: authentication, local persistence, workspace-constrained tools, approvals, MCP transports, and Tauri commands/events.
+- `src`: the existing Ajelix chat and workspace interface, adapted to local Tauri commands rather than a local HTTP server.
+
+File reads and searches are workspace-scoped. Writes, edits, and shell commands require an approval. MCP servers are discovered before a run and their tools are exposed alongside local tools. Hosted model calls use the OpenAI-compatible endpoint at `https://console.api.ajelix.com/api/v1`.
+
+Context compaction uses deterministic addressable compaction (ARC). At 90% of the usable input budget, the active prompt is replaced with a deterministic checkpoint, archived observation IDs, and a protected recent tail. No auxiliary summarization model is called. Original messages remain unchanged in the local JSONL history; the `recall` tool retrieves exact content by ID or searches the current chat.
+
+## Local data
+
+On Windows, application data is stored under `%APPDATA%\com.ajelix.desktop`:
+
+| Path | Contents |
+|---|---|
+| `settings.json` | UI and model settings |
+| `projects.json` | Project IDs, names, and workspace paths |
+| `chats/<project-id>/<chat-id>.jsonl` | Chat metadata, durable messages, and run updates |
+| `skills/<skill-id>/` | Skill metadata and `SKILL.md` |
+| `agents/<agent-id>.json` | Reusable agent definitions |
+| `playbooks/` | Reusable playbooks |
+| `knowledge/` | Knowledge-base definitions and content |
+| `mcp.json` | MCP server manifests; secret values use keyring references |
+| `account.json` | Non-secret account metadata only |
+
+Chat files are capped at 32 MiB. Writes use atomic replacement where applicable. Deleting a project removes its local chat history but does not delete the workspace folder.
+
+## Account and credentials
+
+Sign-in uses the system browser and OIDC Authorization Code with PKCE against `https://auth.ajelix.com/`. The loopback callback is `http://127.0.0.1:45871/callback`.
+
+- The refresh token is stored only in the OS keyring under service `com.ajelix.desktop`, entry `oidc-refresh-token`.
+- Access and ID tokens are kept in memory and are never persisted.
+- `account.json` contains only subject, email, display name, organization, and tenant metadata.
+- Signing out removes the refresh-token keyring entry and `account.json`.
+- Only one desktop instance is allowed, preventing concurrent refresh-token rotation between app processes.
+
+Local projects and product definitions can be inspected while signed out. Hosted model discovery and agent runs require sign-in and an account with available model access and allowance.
+
+## Migration and backup
+
+This build does not import Ajelix Cloud Chat conversations or synchronize cloud projects. Open an existing local folder as a project to work on its files in place.
+
+To move local data to another machine, close Ajelix and copy `%APPDATA%\com.ajelix.desktop`. Workspace folders must be copied separately, and project paths may need to be updated after the move. Keyring entries do not travel with the data directory; sign in again on the new machine. No cloud-history migration or keyring export is performed.

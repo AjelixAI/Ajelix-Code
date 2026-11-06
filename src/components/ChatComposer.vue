@@ -1,0 +1,541 @@
+<script setup>
+import { ref, nextTick, watch, onMounted, onBeforeUnmount, computed, useTemplateRef, useId } from 'vue';
+import { useChatStore } from '../stores/chat.js';
+import PromptLibraryPanel from './PromptLibraryPanel.vue';
+import { useRealtimeSpeech } from '../composables/useRealtimeSpeech.js';
+import MicEqualizer from './MicEqualizer.vue';
+import { useToast } from 'primevue/usetoast';
+import { WsIcon, WsIconButton } from '../ui';
+import FileAttachmentChip from './FileAttachmentChip.vue';
+
+const props = defineProps({
+  disabled: { type: Boolean, default: false },
+});
+
+const chat = useChatStore();
+const composerId = useId();
+
+// ── Mobile keyboard lift (visualViewport) ───────────────────────────────
+// On touch devices the on-screen keyboard covers the composer. Track the
+// visual viewport offset and translate the composer up so the input stays
+// visible; no fixed positioning hacks.
+const kbOffset = ref(0);
+let vvHandler = null;
+onMounted(() => {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  // TOUCH-ONLY gate: this compensation exists for the on-screen keyboard.
+  // A desktop PINCH-ZOOM also shrinks visualViewport.height — without a
+  // gate the code read the zoomed viewport as a keyboard and translateY-ed
+  // the composer out of its flex slot, floating it over the conversation
+  // (user-reported at zoom). (hover: none) + (pointer: coarse) = the
+  // standard no-mouse device profile; fine pointers have no software
+  // keyboard to compensate for.
+  if (!window.matchMedia('(hover: none) and (pointer: coarse)').matches) return;
+  // The window.innerHeight captured at MOUNT goes stale: on device rotation
+  // the OS keyboard closes for the orientation change, innerHeight snaps to
+  // the NEW portrait/landscape height, and comparing against the old base
+  // reads the rotation as "keyboard covering Npx" — the composer floats
+  // above its footer until the next keyboard open/close. Re-reading
+  // innerHeight on EVERY resize/scroll event keeps the baseline current:
+  // a keyboard-open frame is (innerHeight - vv.height) > threshold no
+  // matter what orientation produced the pair.
+  vvHandler = () => {
+    const covered = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+    kbOffset.value = covered > 120 ? covered : 0;   // ignore toolbars' minor resizes
+  };
+  vv.addEventListener('resize', vvHandler);
+  vv.addEventListener('scroll', vvHandler);
+});
+onBeforeUnmount(() => {
+  const vv = window.visualViewport;
+  if (vv && vvHandler) { vv.removeEventListener('resize', vvHandler); vv.removeEventListener('scroll', vvHandler); }
+  // Mid-dictation unmount: the liveText watcher survives otherwise and keeps
+  // writing into the dead composer + toasting on every store change.
+  if (stopWatchLive) { stopWatchLive(); stopWatchLive = null; }
+  if (rts.listening.value) { rts.stopListening().catch(() => {}); }
+});
+const composerStyle = computed(() => kbOffset.value ? { transform: `translateY(-${kbOffset.value}px)` } : {});
+
+// ── Reasoning effort (per-run) ──────────────────────────────────────────────
+// Shown only when the CURRENT model's catalog row is effortSwitchable (o-series
+// / gpt-5 reasoning families etc.). Cycles off → low → high → max → default.
+// 'off' sends reasoning_effort=disable upstream (explicit reasoning kill
+// switch — each provider maps it to its own thinking-off); null = default.
+const effortAvailable = computed(() => (chat.modelCatalog || []).some((m) => m.id === chat.model && m.effortSwitchable));
+const EFFORT_CYCLE = [null, 'off', 'low', 'high', 'max'];
+function cycleEffort() {
+  const i = EFFORT_CYCLE.indexOf(chat.reasoningEffort ?? null);
+  chat.reasoningEffort = EFFORT_CYCLE[(i + 1) % EFFORT_CYCLE.length];
+}
+const effortLabel = computed(() => chat.reasoningEffort ? `Effort: ${chat.reasoningEffort}` : 'Effort: default');
+const sending = ref(false);
+// Dictation: MediaRecorder → /api/speech/transcribe → text lands in the
+// composer. Toasts report failures; the mic button itself flips state.
+const toast = useToast();
+// Realtime STT ONLY (per product decision): WS streaming bridge, parakeet-
+// realtime. No whisper fallback — dial failure surfaces as an error toast,
+// never a downgrade to the batch pipeline. (TTS read-aloud lives in
+// useTts.js, consumed by ChatMessageRow.)
+const rts = useRealtimeSpeech();
+async function toggleMic() {
+  // ── STOP ──
+  if (rts.listening.value) {
+    if (stopWatchLive) { stopWatchLive(); stopWatchLive = null; }
+    try {
+      // `full` is the WHOLE dictation for this session. The box currently
+      // reads `baseline + liveText`, so replace that span rather than appending
+      // `full` again (appending duplicated everything the live paint already
+      // showed).
+      const full = await rts.stopListening();
+      if (full) {
+        const base = liveBaseline.value.replace(/\s+$/, '');
+        text.value = base ? base + ' ' + full : full;
+        onInput({ target: { value: text.value } });
+      }
+      liveTail.value = '';
+    } catch { /* composable never rejects on stop */ }
+    return;
+  }
+  // ── START (realtime only) ──
+  liveBaseline.value = text.value;
+  liveTail.value = '';
+  rts.failing.value = null;
+  try {
+    await rts.startListening();
+    // Live paint + failure surface: dial errors set rts.failing mid-session;
+    // the watcher stops its own watch (no restart storm) and toasts once.
+    stopWatchLive = watch([rts.liveText, rts.failing], ([t, f]) => {
+      if (f) {
+        toast.add({ severity: 'error', summary: 'Dictation stopped', detail: f, life: 6000 });
+        if (stopWatchLive) { stopWatchLive(); stopWatchLive = null; }
+        liveTail.value = '';
+        return;
+      }
+      liveTail.value = t;
+      const b = liveBaseline.value;
+      const joined = (b ? b.replace(/\s+$/, '') + ' ' : '') + t;
+      if (text.value !== joined) {
+        text.value = joined.trimStart();
+        onInput({ target: { value: text.value } });
+      }
+      nextTick(() => { if (box.value) box.value.scrollTop = box.value.scrollHeight; });
+    });
+  } catch (e) {
+    // Dial-time failure — NO batch-STT fallback per product decision.
+    //
+    // Surface the ACTUAL reason. The composable already distinguishes
+    // "not supported in this browser", "Realtime endpoint unreachable",
+    // "Realtime dial timed out" and a mic-permission rejection; replacing all
+    // of them with "please try again" told the user to retry a condition that
+    // retrying cannot fix (a missing model, a denied microphone, an
+    // unsupported browser).
+    const raw = e?.message || '';
+    let detail = raw || 'Realtime speech could not start.';
+    if (/permission|denied|NotAllowed/i.test(raw)) {
+      detail = 'Microphone access was blocked. Allow it for this site and try again.';
+    } else if (/unreachable|timed out/i.test(raw)) {
+      detail = 'Could not reach the speech service. Check your connection and try again.';
+    } else if (!raw) {
+      detail = 'Realtime speech could not start. Try again, or contact your administrator.';
+    }
+    toast.add({ severity: 'error', summary: 'Dictation unavailable', detail, life: 6000 });
+  }
+}
+
+const liveTail = ref('');
+const liveBaseline = ref('');
+let stopWatchLive = null;
+
+const box = useTemplateRef('box');
+const text = ref('');
+
+function autosize() {
+  if (!box.value) return;
+  box.value.style.height = 'auto';
+  box.value.style.height = Math.min(box.value.scrollHeight, 240) + 'px';
+}
+function onInput(e) {
+  text.value = e.target.value;
+  // RAF-batched autosize — one layout per frame instead of per keystroke
+  if (box.value._raf) return;
+  box.value._raf = requestAnimationFrame(() => {
+    box.value._raf = null;
+    autosize();
+  });
+}
+
+function onPaste(e) {
+  const items = e.clipboardData && e.clipboardData.files;
+  if (!items || items.length === 0) return;
+  // Any clipboard FILE attaches (image / CSV / PDF…); text pastes are left
+  // to the native path (no preventDefault unless we consume the payload).
+  e.preventDefault();
+  chat.acceptFiles(items);
+}
+
+function onKeydown(e) {
+  // The "/" key TYPES normally — never hijacked. The library opens
+  // reactively from the watcher below: only while a lone trailing slash is
+  // the freshest keystroke (slashInvoked). Typing anything else closes it.
+  if (e.key === 'Enter' && !e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
+    e.preventDefault();
+    submit();
+  }
+}
+// Esc = stop generating (item #7). Composer-scoped so Esc inside OTHER
+// overlays (lightbox, dialogs — which stop propagation on themselves) is
+// never hijacked; armed only while a run streams.
+function onComposerEsc(e) {
+  if (e.key !== 'Escape' || !chat.isStreaming) return;
+  e.preventDefault();
+  chat.cancelStream();
+}
+function onRootKeydown(e) { onComposerEsc(e); }
+
+// ── Prompt library wiring ──
+const composerRoot = useTemplateRef('composerRoot');
+const promptPanel = useTemplateRef('promptPanel');
+function openPrompts(e, opts) {
+  // Keyboard path: the native event's currentTarget is the textarea at
+  // dispatch time; button path: $event carries the button. BOTH give the
+  // Popover a real anchor element — mandatory for correct positioning.
+  // Fallback: the composer root (never null while the panel is reachable).
+  // opts threads through to open() (e.g. { stealFocus: false } on the
+  // slash path so the caret stays in the textarea while typing).
+  promptPanel.value?.open(e ?? { target: composerRoot.value }, opts);
+}
+
+// ── Slash-reactive library (stateless) ─────────────────────────────────
+// Contract: the "/" key TYPes NORMALLY. The library opens reactively while
+// "/" is the character the user just typed as its own step (the text ends
+// with the slash that CAUsED the open), and closes the moment the text no
+// longer ends with it — typed past, backspaced, or replaced by a pick.
+// Word-adjacent guard: a slash landing mid-word ("https://", "and/or")
+// never opens; only empty-before or space-before slashes count as intent.
+const slashInvoked = ref(false);
+watch(text, (v, old) => {
+  const wasSlash = old && old.endsWith('/');
+  const endsSlash = v.endsWith('/');
+  // intent: the new trailing slash appeared either on empty text or after a
+  // space/space-like boundary — i.e. the user MEANT a command, not a URL.
+  const intentional = endsSlash && (v.length === 1 || /\s$/.test(v.slice(0, -1)));
+  if (intentional && !slashInvoked.value) {
+    slashInvoked.value = true;
+    openPrompts({ target: composerRoot.value }, { stealFocus: false });
+  } else if (!endsSlash && (slashInvoked.value || wasSlash)) {
+    slashInvoked.value = false;
+    promptPanel.value?.close();
+  }
+});
+
+// pick = insert the prompt into the composer (never auto-send — AI chat
+// apps that auto-send feel like a trap; ChatGPT/Claude follow insert-only).
+function onPromptPick(entry) {
+  if (!entry) return;
+  text.value = entry.body;
+  nextTick(() => {
+    autosize();
+    if (box.value) {
+      box.value.focus();
+      const end = text.value.length;
+      box.value.setSelectionRange(end, end);
+    }
+  });
+}
+
+async function submit() {
+  if (sending.value) return;
+  if (!text.value.trim() && chat.pendingFiles.length === 0) return;
+  sending.value = true;
+  const t = text.value;
+  text.value = '';
+  if (box.value) { box.value.style.height = 'auto'; }
+  try {
+    if (chat.isStreaming) {
+      // Follow-up queue (item #5): the message STAGES while the run streams
+      // and auto-sends when it completes. Attachments can't ride a queued
+      // send (they belong to the live composer); text-only by design.
+      if (chat.pendingFiles.length === 0) {
+        if (chat.queuedMessages.length >= chat.MAX_QUEUED) {
+          // Queue overflow must NEVER silently discard the message: restore
+          // the typed text and tell the user why it didn't queue — un-stage
+          // a bubble (✕) or wait for the current reply to finish.
+          text.value = t;
+          if (box.value) box.value.style.height = Math.min(box.value.scrollHeight, 240) + 'px';
+          toast.add({ severity: 'warn', summary: 'Too many messages waiting', detail: `Up to ${chat.MAX_QUEUED} messages can wait while a reply streams — remove one (✕) or wait for the current reply to finish.`, life: 5000 });
+        } else {
+          const ok = chat.queueFollowUp(t);
+          if (ok) toast.add({ severity: 'info', summary: 'Message saved', detail: 'It will send when the current reply finishes.', life: 3500 });
+        }
+      } else {
+        toast.add({ severity: 'warn', summary: 'Still streaming', detail: 'Attachments need an idle composer — the text was kept in the input.', life: 5000 });
+        text.value = t;   // restore what the user typed
+      }
+    } else {
+      chat.sendMessage(t);
+    }
+  } finally {
+    sending.value = false;
+    if (box.value) box.value.focus();
+  }
+}
+
+// Programmatic focus entry-point (new-conversation flow calls this after the
+// reset so the user can type immediately — desktop AND phone).
+function focusComposer() {
+  nextTick(() => { if (box.value && !props.disabled) box.value.focus(); });
+}
+defineExpose({ focusComposer });
+</script>
+
+<template>
+  <div ref="composerRoot" class="composer-lift" :style="composerStyle"
+       @keydown.esc="onRootKeydown">
+    <!-- Mockup .input-container: flat surface, hairline border, whisper
+         shadow, ONE accent focus (focus-within border primary). -->
+    <div class="ws-composer"
+         :class="rts.listening.value ? 'ws-composer--listening' : ''">
+
+      <!-- Named slot: the live status line renders here while the agent
+           works — visually fused with the composer card (inherits its
+           border, radius, shadow, focus ring). -->
+      <slot name="status" />
+
+      <!-- Attachment chips: ONE horizontal row per file — 32px thumb (or the
+           file-type art), then the name, then a status glyph. A chip is a
+           NAME-shaped object, so it must be name-shaped; the previous 48px
+           square stacked icon + name + status and could not fit them (56.2px
+           of content in a 48px box with no overflow clip), so the label
+           overlapped the icon and the status text (reported 2026-10-29).
+           Geometry is now driven by the type scale, not by a fixed square. -->
+      <div v-if="chat.pendingFiles.length" class="ws-attach-row">
+        <FileAttachmentChip v-for="pf in chat.pendingFiles" :key="pf.previewUrl || pf.filename"
+                            :file="pf" removable @remove="chat.removePendingFile(pf)" />
+      </div>
+
+      <!-- Input + actions on ONE surface (native pattern: ChatGPT/iMessage
+           keep input and actions on the same plane, no internal divider) -->
+      <div class="ws-composer-pad">
+        <textarea
+          ref="box"
+          :id="composerId"
+          :value="text"
+          rows="1"
+          placeholder="Ask anything"
+          aria-label="Message the agent"
+          class="ws-prompt-area"
+          :disabled="disabled"
+          @input="onInput"
+          @paste="onPaste"
+          @keydown="onKeydown"
+        ></textarea>
+      </div>
+
+      <div class="ws-actions">
+        <div class="ws-actions-group">
+          <!-- [1] attachment: file chooser, all platforms (sr-only input;
+               the label itself is the 28px WsIconButton-shaped target) -->
+          <label class="ws-iconbtn-label" aria-label="Attach files" title="Attach files">
+            <input type="file" class="sr-only" multiple
+                   @change="(e) => { chat.acceptFiles(e.target.files); e.target.value = ''; }" />
+            <WsIcon name="paperclip" :size="14" />
+          </label>
+          <!-- [2] prompt library (also via "/" on the composer) -->
+          <button type="button"
+                  class="ws-iconbtn-label ws-tool-btn"
+                  title="Prompt library" aria-label="Open prompt library"
+                  @click="openPrompts($event)">
+            <WsIcon name="comment" :size="14" aria-hidden="true" />
+          </button>
+          <!-- Reasoning effort: only for effort-switchable models
+               (o-series/gpt-5). The sliders glyph + live label cycles
+               null → off → low → high → max. -->
+          <button v-if="effortAvailable" type="button" @click="cycleEffort"
+                  class="ws-tool-btn ws-effort"
+                  :class="chat.reasoningEffort ? 'ws-effort--on' : ''"
+                  :title="effortLabel" :aria-label="effortLabel"
+                  :aria-pressed="chat.reasoningEffort ? 'true' : 'false'">
+            <WsIcon name="sliders-h" :size="14" />
+            <span class="ws-effort-label">{{ chat.reasoningEffort || 'default' }}</span>
+          </button>
+        </div>
+
+        <div class="ws-actions-group">
+          <!-- Dictation: while recording the mic glyph gives way to the live
+               waveform strip (middle-out frequency bands) and the send slot
+               morphs into the stop control. -->
+          <Transition name="eq-fade">
+            <div v-if="rts.listening.value || rts.connecting.value"
+                 class="eq-strip"
+                 role="button" tabindex="0" title="Stop dictation" aria-label="Stop dictation"
+                 @click="rts.listening.value ? toggleMic() : null"
+                 @keydown.enter="rts.listening.value ? toggleMic() : null"
+                 @keydown.space.prevent="rts.listening.value ? toggleMic() : null">
+              <MicEqualizer :media="rts.micStream.value" :connecting="rts.connecting.value" />
+            </div>
+          </Transition>
+          <Transition name="eq-fade">
+            <WsIconButton v-if="!(rts.listening.value || rts.connecting.value)"
+                    icon="microphone" :size="14"
+                    label="Dictate"
+                    class="ws-mic"
+                    @click="toggleMic" />
+          </Transition>
+          <!-- Send / Dictation-Stop / Generation-Stop: one slot, three states.
+               While dictating the send button morphs into the stop control. -->
+          <button v-if="!chat.isStreaming && !(rts.listening.value || rts.connecting.value)"
+                  type="button"
+                  class="ws-send"
+                  :class="{ 'ws-send--ready': text.trim() || chat.pendingFiles.length > 0 }"
+                  :disabled="chat.isStreaming || (!text.trim() && chat.pendingFiles.length === 0)"
+                  title="Send"
+                  aria-label="Send message"
+                  @click="submit">
+            <WsIcon name="arrow-up" :size="14" />
+          </button>
+          <button v-else-if="rts.listening.value || rts.connecting.value"
+                  type="button"
+                  class="ws-send ws-send--stop-dictation"
+                  title="Stop dictation" aria-label="Stop dictation"
+                  @click="toggleMic">
+            <WsIcon name="stop" :size="14" />
+          </button>
+          <button v-else
+                  type="button"
+                  class="ws-send ws-send--stop-stream"
+                  title="Stop generating (Esc)" aria-label="Stop generating (Esc)"
+                  @click="chat.cancelStream">
+            <WsIcon name="stop" :size="14" />
+          </button>
+        </div>
+      </div>
+    </div>
+    <PromptLibraryPanel ref="promptPanel" @pick="onPromptPick" @closed="slashInvoked = false" />
+  </div>
+</template>
+
+<style scoped>
+/* ── Mockup .input-container: flat surface card, hairline, whisper shadow,
+      one accent focus. Radius 10px (the ONE large radius in the scale). ── */
+.ws-composer {
+  background: var(--ws-surface);
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius-lg);
+  box-shadow: var(--ws-shadow);
+  overflow: hidden;
+  transition: border-color var(--ws-dur-base) ease, box-shadow var(--ws-dur-base) ease;
+}
+.ws-composer:focus-within { border-color: var(--ws-primary); }
+.ws-composer--listening { border-color: var(--ws-error); }
+
+.ws-prompt-area {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: none;
+  outline: none;
+  resize: none;
+  font: inherit;
+  /* Typing surface: 15px desktop (mobile 16px below) — ChatGPT/Claude
+     parity; 13px read as a label, not an input (user-reported). */
+  font-size: var(--ws-fs-15);
+  line-height: 1.5;
+  color: var(--ws-ink);
+  max-height: 120px;
+  min-height: 24px;
+}
+.ws-prompt-area::placeholder { color: var(--ws-muted); }
+.ws-prompt-area:disabled { opacity: .5; }
+/* ≤640px: 16px input (iOS zoom prevention) */
+@media (max-width: 640px) {
+  .ws-prompt-area { font-size: var(--ws-fs-16); }
+}
+
+/* ── Attachment chips: 48px thumbs, r6, hairline; ✕ circle top-right ── */
+.ws-attach-row {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  padding: 10px 12px 0;
+  /* Chips sit above the textarea; a long name must not push the composer
+     wider than its container. */
+  min-width: 0;
+}
+/* ── Textarea band + actions row ── */
+.ws-composer-pad { padding: 10px 14px 2px; }
+.ws-actions {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-top: 6px;
+  padding: 0 6px 6px;
+}
+.ws-actions-group { display: flex; align-items: center; gap: 4px; }
+
+/* 28px square icon buttons (the mockup's .tool-icon-btn — WsIconButton
+   shares the exact metrics; the label twin keeps the attach <input>
+   sr-only inside a semantic label). */
+.ws-iconbtn-label,
+.ws-tool-btn {
+  width: 28px; height: 28px; flex: none;
+  border: 0; border-radius: var(--ws-radius-md); background: none; padding: 0;
+  display: inline-grid; place-items: center;
+  color: var(--ws-muted); cursor: pointer;
+  transition: background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease,
+              transform var(--ws-dur-fast) var(--ws-ease-press);
+}
+.ws-iconbtn-label:hover,
+.ws-tool-btn:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+.ws-iconbtn-label:active,
+.ws-tool-btn:active { transform: scale(.94); }
+
+/* Reasoning effort: glyph + live cycle label. On: primary tint. */
+.ws-effort { width: auto; padding: 0 6px 0 7px; gap: 4px; font-size: var(--ws-fs-11); font-weight: 500; }
+.ws-effort--on { background: var(--ws-primary-light); color: var(--ws-primary); }
+.ws-effort--on:hover { background: var(--ws-primary-light); color: var(--ws-primary-hover); }
+.ws-effort-label { text-transform: none; letter-spacing: 0; }
+@media (hover: none) {
+  .ws-iconbtn-label, .ws-tool-btn { width: 36px; height: 36px; }
+}
+
+/* ── Dictation strip: quiet surface pill hosting the flowing wave ── */
+.eq-strip {
+  display: flex; align-items: center; justify-content: center;
+  height: 40px;
+  border-radius: 999px;
+  background: var(--ws-surface-100);
+  border: 1px solid var(--ws-border);
+  cursor: pointer; user-select: none;
+  transition: background var(--ws-dur-fast) ease, transform var(--ws-dur-fast) var(--ws-ease-press);
+}
+.eq-strip:hover { background: var(--ws-surface-150); }
+.eq-strip:active { transform: scale(.985); }
+
+.ws-mic { color: var(--ws-muted); }
+.ws-mic:hover { color: var(--ws-primary); }
+
+/* Equalizer ↔ mic handoff: quick scale+opacity cross-fade */
+.eq-fade-enter-active, .eq-fade-leave-active { transition: opacity 160ms ease, transform 160ms ease; }
+.eq-fade-enter-from, .eq-fade-leave-to { opacity: 0; transform: scale(.92); }
+
+/* ── Send: 28px square r6, ink fill + bg-colored ArrowUp when ready;
+      disabled .4 surface-100/faint; dictating → red stop square. ── */
+.ws-send {
+  width: 28px; height: 28px; border-radius: var(--ws-radius-md); border: 0;
+  display: grid; place-items: center; cursor: pointer; padding: 0;
+  background: var(--ws-surface-100); color: var(--ws-muted);
+  transition: transform .1s ease, opacity .15s ease, background .13s ease, color .13s ease;
+}
+/* Send = the composer's PRIMARY action → primary ramp (WsButton--primary
+   convention); ink stays text-only in this system. */
+.ws-send--ready { background: var(--ws-primary); color: var(--ws-on-primary); }
+.ws-send--ready:hover { opacity: .9; transform: scale(1.05); }
+.ws-send:disabled { opacity: .4; cursor: not-allowed; transform: none; }
+.ws-send--stop-dictation { background: var(--ws-error); color: #fff; }
+.ws-send--stop-dictation:hover { opacity: .9; transform: scale(1.05); }
+/* stop-generating: ink fill too — one button grammar for the "go" slot */
+.ws-send--stop-stream { background: var(--ws-primary-hover); color: var(--ws-on-primary); }
+.ws-send--stop-stream:hover { opacity: .9; transform: scale(1.05); }
+
+/* Touch: ≥44px tap targets on the send/stop slot */
+@media (hover: none) {
+  .ws-send { width: 36px; height: 36px; }
+}
+</style>

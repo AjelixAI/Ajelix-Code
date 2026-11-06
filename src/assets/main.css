@@ -1,0 +1,213 @@
+/* App-level base — the design system lives in Tailwind utilities + PrimeVue tokens */
+@import './tailwind.css';
+@import './base.css';
+@import './ajelix.css';
+@import './pv-grid.css';
+@import 'katex/dist/katex.min.css';
+
+/* Platform-wide family: Switzer (self-hosted via base.css → switzer.css
+   @font-face, no third-party CDN), antialiased, white page background.
+   base.css owns the full declaration; the body background there is --ws-bg. */
+
+#app { min-height: 100vh; }
+
+
+/* ── Content scrollbars are hidden (user call): no bars over the page ──
+   Scrim keeps native wheel/touch/keyboard scrolling; no visible gutter.
+   EXCEPTION: file preview surfaces (.preview-aside) — those are real
+   DOCUMENTS (2k-row CSV tables, wide HTML exports) where the scrollbar is
+   an affordance, not decoration. Native thin bars there. */
+.overflow-y-auto, .overflow-auto, .overflow-x-auto, .overflow-y-scroll, .overflow-scroll {
+  scrollbar-width: none;
+  scrollbar-color: transparent transparent;
+}
+/* Restore visible, thin scrollbars inside the file preview: any scrollable
+   descendant of the specificity we use on the aside. */
+.preview-aside [style*="overflow"],
+.preview-aside .overflow-auto,
+.preview-aside .overflow-y-auto,
+.preview-aside .overflow-x-auto,
+.preview-aside div[class*="overflow"] {
+  scrollbar-width: thin;
+  /* the hide rule above sets transparent colors — must be re-set or the
+     thin bar stays invisible (Firefox path) */
+  scrollbar-color: rgba(148, 163, 184, 0.45) transparent;
+}
+.preview-aside div[class*="overflow"]::-webkit-scrollbar { display: block; width: 8px; height: 8px; }
+/* styling ANY ::-webkit-scrollbar pseudo disables the native thumb —
+   without an explicit thumb rule the bar renders invisible (Chromium) */
+.preview-aside div[class*="overflow"]::-webkit-scrollbar-track { background: transparent; }
+.preview-aside div[class*="overflow"]::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.45); border-radius: 4px; }
+.preview-aside div[class*="overflow"]::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.7); }
+.pv-grid-scroll { scrollbar-width: thin; scrollbar-color: var(--p-surface-200) transparent; }
+.pv-grid-scroll::-webkit-scrollbar { display: block; width: 8px; height: 8px; }
+.pv-grid-scroll::-webkit-scrollbar-track { background: transparent; }
+.pv-grid-scroll::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.45); border-radius: 4px; }
+.pv-grid-scroll::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.7); }
+.pv-grid-scroll::-webkit-scrollbar-corner { background: transparent; }
+.overflow-y-auto::-webkit-scrollbar,
+.overflow-auto::-webkit-scrollbar,
+.overflow-x-auto::-webkit-scrollbar,
+.overflow-y-scroll::-webkit-scrollbar,
+.overflow-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* ── Unified text-input styling (aj-input) ─────────────────────────────
+   ONE look for every text field in the app: dialogs, panels, search,
+   tasks, composers. Canonical geometry: 36px tall (32 on <1024px), 13-14px
+   Switzer, 1px gray-200 border, rounded-lg, white surface; focus = violet
+   hairline + soft ring. Apply with class="aj-input" (+ aj-input-sm for
+   the compact variant). PrimeVue inputs combine it with class="w-full". */
+.aj-input {
+  height: 36px;
+  font-size: var(--ws-fs-14);
+  color: var(--ws-ink);
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: var(--ws-radius-lg);
+  padding: 0 10px;
+  outline: none;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.aj-input::placeholder { color: var(--ws-muted); }
+.aj-input:focus {
+  border-color: #c4b5fd;                       /* main-300 */
+  box-shadow: 0 0 0 3px rgba(113, 92, 247, .10); /* main-500/10 */
+}
+.aj-input:disabled { background: #f9fafb; color: var(--ws-muted); }
+
+textarea.aj-input,
+.aj-input-multiline {
+  height: auto;
+  padding: 8px 10px;
+  resize: vertical;
+  line-height: 1.45;
+}
+
+@media (max-width: 1023px) {
+  .aj-input { height: 32px; font-size: var(--ws-fs-13); }
+}
+.aj-input-sm { height: 32px; font-size: var(--ws-fs-13); }
+
+/* ── Agent message tables (vue-stream-markdown table-node) ────────────────
+   The controls row (copy/download/maximize) renders full-width above every
+   table and reads as stray UI; the view-switch dropdown teleports to <body>,
+   so a stale open overlay can float detached over the table. Hover-reveal
+   keeps them accessible without the constant clutter. */
+.sm-host [data-stream-markdown="table-controls"] {
+  opacity: 0;
+  transition: opacity .15s ease;
+  pointer-events: none;
+}
+.sm-host:hover [data-stream-markdown="table-controls"],
+.sm-host [data-stream-markdown="table-controls"]:focus-within {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* ── Streaming word-separator spans ───────────────────────────────────────
+   Streaming mode splits reply text into per-word spans (inline-block,
+   break-words) and whitespace-only separator spans (plain inline). With
+   normal white-space those separator spaces collapse at wrap boundaries
+   and Vue span-reuse mid-stream can drop them entirely — adjacent words
+   glue while streaming; the settled (static) render and the DB text are
+   fine. Pre-wrap keeps every separator space real. */
+.sm-host [data-stream-markdown="text-space"] {
+  white-space: pre-wrap;
+}
+
+
+/* ── Agent message tables — consistent with the app's pv-grid design ──────
+   The library emits a full cell grid (border-border on every cell + gray
+   fills + semibold data rows) that reads as a spreadsheet, unlike the app's
+   tables (hairline row separators, no vertical lines, muted header). Restyle
+   the emitted anatomy to pv-grid semantics: outer radius, hairline row
+   borders only, muted 12px header, white cells, hover wash. */
+.sm-host [data-stream-markdown="table"] {
+  border: 1px solid rgba(17, 24, 39, .10);
+  border-radius: var(--ws-radius-lg);
+  overflow: hidden;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--ws-fs-14);
+  background: #fff;
+}
+.sm-host [data-stream-markdown="thead"],
+.sm-host [data-stream-markdown="tbody"] {
+  /* neutralize the lib's row-band fills (bg-muted/80, bg-muted/40) and its
+     border-y frame — the hairlines below carry the structure instead */
+  background: transparent;
+  border-top-width: 0;
+  border-bottom-width: 0;
+  border-left-width: 0;
+  border-right-width: 0;
+  font-weight: 400;                          /* lib sets font-semibold on tbody */
+}
+.sm-host [data-stream-markdown="th"] {
+  background: #f4f4f5;                      /* surface-100 */
+  color: var(--ws-muted);                           /* muted header text */
+  font-size: var(--ws-fs-12); font-weight: 600;
+  border: 0 !important;                      /* kill the per-cell grid */
+  border-bottom: 1px solid #e5e7eb !important;
+  white-space: nowrap;                        /* natural sizing with auto layout */
+}
+.sm-host [data-stream-markdown="td"] {
+  background: #fff;
+  border: 0 !important;
+  border-bottom: 1px solid #e4e4e7 !important;  /* surface-200 hairline */
+  color: var(--ws-ink);
+  overflow-wrap: break-word;
+}
+/* Cells carried no app-side padding — the lib default (~2px) made rows
+   cramped (user-reported 'tables so small'). Reading-content table:
+   7px vertical gives 32px rows at 14px text.
+   The lib also ships its OWN Tailwind utilities onto cells
+   ([\&_td]:text-sm → font-size/line-height) — the same
+   component-overrides-app class of bug as primeicons' inert size prop.
+   Pin the tier explicitly so lib upgrades can't retune our type. */
+.sm-host [data-stream-markdown="th"],
+.sm-host [data-stream-markdown="td"] {
+  padding: 7px 12px;
+  font-size: var(--ws-fs-13);
+  line-height: 1.45;
+}
+.sm-host [data-stream-markdown="td"] {
+  font-size: var(--ws-fs-14);
+}
+.sm-host [data-stream-markdown="tbody"] [data-stream-markdown="tr"]:last-child [data-stream-markdown="td"] {
+  border-bottom: 0 !important;               /* panel footer seam */
+}
+.sm-host [data-stream-markdown="tbody"] [data-stream-markdown="tr"]:hover [data-stream-markdown="td"] {
+  background: #f4f4f5;                       /* row hover wash */
+}
+
+.sm-host [data-stream-markdown="table-wrapper"] {
+  width: 100%;
+  /* keep the library's intent (controls right-aligned) but stretch the block */
+  align-items: stretch;
+}
+.sm-host [data-stream-markdown="table"] {
+  /* THE whitespace fix. The library emits the table with INLINE
+     style="display: block; width: 100%" — display:block demotes it to a
+     plain block container, so the inner table grid shrinks to min-content
+     (~437px) inside a 100%-wide card, leaving dead space right of the last
+     column. width/table-layout are inert on a block box. display:table
+     (!important — beats the inline style) restores real table sizing:
+     width:100% fills the card and the columns distribute across it. */
+  display: table !important;
+  width: 100%;
+  /* auto layout + width:100%: columns size to content, surplus distributes —
+     fills the card with no dead space AND no equal-width flattening.
+     (table-layout:fixed would force equal columns unless widths are hinted.) */
+}
+
+/* Drop the table Maximize button: the fullscreen modal is a power feature we
+   don't surface (copy/download stay). Targets both the toolbar button and the
+   same lib button style used inside any dropdown. */
+.sm-host [aria-label="Maximize"],
+.sm-host [data-stream-markdown="tooltip"] [aria-label="Maximize"] {
+  display: none !important;
+}

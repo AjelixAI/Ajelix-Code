@@ -1,0 +1,1243 @@
+<!--
+  WsSidebar — the conversations sidebar (replaces ChatSidebar.vue).
+
+  Desktop: 260px expanded ↔ 52px collapsed rail, one width transition
+  (280ms expo-out); the body is FIXED-width inside a clipping container so
+  the collapse animates as a clip (never squishes content). The collapsed
+  layer cross-fades DURING the width animation instead of hard-swapping.
+
+  Mobile ≤900px: off-canvas drawer (transform 300ms expo-out) + backdrop
+  handled by WsAppShell; drawer Esc closes it (useShell's Ctrl/Cmd+B is the
+  only sidebar keybind — no double binding here).
+
+  Store-bound leaf: reads/writes the chat + session stores directly (it
+  replaced ChatSidebar.vue which did the same). Emits `newChat` so the host
+  can drop overlays and focus the composer.
+-->
+<script setup>
+import { ref, computed, inject, watch, onMounted, onBeforeUnmount, useTemplateRef, useId } from 'vue';
+import WsPanelEmpty from '../panels/WsPanelEmpty.vue';
+import { pick } from '../utils/format.js';
+import { storeToRefs } from 'pinia';
+import { useChatStore } from '../stores/chat.js';
+import { useSessionStore } from '../stores/session.js';
+import ConfirmDialog from 'primevue/confirmdialog';
+import { useConfirm } from 'primevue/useconfirm';
+import { useToast } from 'primevue/usetoast';
+import UiSpinner from '../components/UiSpinner.vue';
+import { api as apiFetch, ApiUnauthorized } from '../utils/api.js';
+import * as history from '../utils/history.js';
+import { WsMenu, WsMenuItem, WsMenuDivider, WsDialog, WsInput, WsButton, WsIcon } from '../ui/index.js';
+
+const open = defineModel('open', { type: Boolean, default: false });
+const emit = defineEmits(['newChat']);
+// Toast service resolved at SETUP time — useToast() inside an async catch
+// resolves with {} (injection misses outside setup) and .add() throws,
+// crashing the error handler itself (export-failure toast).
+const toast = useToast();
+const shell = inject('ws-shell', null);
+// FilePreview injects 'isMobile' (legacy channel, still provided by the
+// page during migration); WsSidebar reads BOTH channels — the shell
+// breakpoint is authoritative for the drawer gesture.
+const legacyMobile = inject('isMobile', ref(false));
+const isMobile = computed(() => (shell ? shell.isMobile.value : legacyMobile.value));
+
+const chat = useChatStore();
+const session = useSessionStore();
+const confirmSvc = useConfirm();
+
+// New chat: reset conversation AND close the chats drawer (panel focus goes
+// to the fresh conversation; parent reacts via newChat to also drop docks).
+async function onNewChat() {
+  chat.newChat();
+  // Drawer close = phone-only (overlay must yield to the fresh chat). On
+  // desktop the rail is persistent: it stays open.
+  if (isMobile.value) open.value = false;
+  emit('newChat');
+}
+
+// Confirm-dialog theming: desktop = PrimeVue dialog as a centered card; phone
+// = native bottom-sheet anatomy (slides from bottom, full-width minus 16px
+// gutters, thumb-zone actions). The mask dim stays PrimeVue's. KEPT: every
+// panel's useConfirm() resolves against this host — it must stay mounted here.
+const dialogPt = computed(() => {
+  if (!isMobile.value) {
+    return {
+      root: { style: 'border-radius: var(--ws-radius-2xl);border:1px solid rgba(17,24,39,.08);box-shadow:0 18px 60px rgba(16,24,40,.22);background:#fff;max-width:26rem;overflow:hidden' },
+      header: { style: 'padding:1.05rem 1.15rem .25rem;background:#fff;border:0' },
+      title: { style: 'font-size: var(--ws-fs-15);font-weight:600;color:var(--ws-ink)' },
+      closeButton: { style: 'width:28px;height:28px;border-radius: var(--ws-radius-lg);background:transparent;border:0;color:var(--ws-muted);cursor:pointer' },
+      closeButtonIcon: { style: 'width:14px;height:14px' },
+      content: { style: 'padding:.35rem 1.15rem 1rem;font-size: var(--ws-fs-15);line-height:1.55;color:var(--ws-muted);background:#fff' },
+      footer: { style: 'display:flex;justify-content:flex-end;gap:.5rem;padding:.7rem 1.15rem 1rem;border-top:1px solid #f3f4f6;background:#fff' },
+    };
+  }
+  return {
+    root: { style: 'position:fixed;left:0;right:0;bottom:0;top:auto;transform:none;margin:0 16px calc(env(safe-area-inset-bottom, 0px) + 16px);border-radius:20px 20px 24px 24px;border:1px solid rgba(17,24,39,.08);box-shadow:0 -10px 48px rgba(16,24,40,.22);background:#fff;overflow:hidden;max-width:none;width:auto' },
+    header: { style: 'padding:1.1rem 1.15rem .25rem;background:#fff;border:0' },
+    title: { style: 'font-size: var(--ws-fs-16);font-weight:600;color:var(--ws-ink)' },
+    closeButton: { style: 'width:32px;height:32px;border-radius:10px;background:#f9fafb;border:0;color:var(--ws-muted);cursor:pointer' },
+    closeButtonIcon: { style: 'width:14px;height:14px' },
+    content: { style: 'padding:.4rem 1.15rem .9rem;font-size: var(--ws-fs-15);line-height:1.5;color:var(--ws-muted);background:#fff' },
+    footer: { style: 'display:flex;flex-direction:row-reverse;justify-content:flex-start;gap:.65rem;padding:.4rem 1.15rem calc(.9rem + env(safe-area-inset-bottom, 0px));border-top:1px solid #f3f4f6;background:#fff' },
+  };
+});
+// State refs MUST be destructured via storeToRefs: accessing them off the store
+// instance (chat.projects) yields the raw ref, never unwrapped, and template
+// bindings that expect plain values resolve to undefined — the crash source.
+const { projects, activeProject, projectId, chatId, chatsLoading, chatsError } = storeToRefs(chat);
+// First-paint ghosts only when loading actually takes time (>300ms): a fast
+// local fetch must not pulse anything; a slow network gets calm stand-in rows
+// shaped like the real thing. A refresh with rows present shows a pinned
+// hairline instead (stale-while-revalidate) — the list never blinks.
+const showGhostRows = ref(false);
+let ghostTimer = null;
+watch(chatsLoading, (busy) => {
+  clearTimeout(ghostTimer);
+  if (busy) ghostTimer = setTimeout(() => { showGhostRows.value = true; }, 300);
+  else showGhostRows.value = false;
+});
+onBeforeUnmount(() => clearTimeout(ghostTimer));
+
+const search = ref('');
+const searchInputId = useId();
+// Content search (JetBrains 'search everywhere' seed): the query goes to
+// the SERVER (?q= — titles AND message content, one bounded LIKE) with a
+// 250ms debounce; results REPLACE the list while searching (a pure client
+// title filter would silently miss content matches). Empty query = full
+// list. Server-down/fail → fall back to the local title filter.
+// Stale-guard: a monotonically increasing seq discards out-of-order
+// responses — a slow first query must never overwrite a fresher one.
+const serverResults = ref(null);   // null = not searching
+let searchTimer = null;
+let searchSeq = 0;
+watch(search, (q) => {
+  clearTimeout(searchTimer);
+  const term = q.trim();
+  if (!term) { searchSeq++; serverResults.value = null; return; }
+  const mySeq = ++searchSeq;
+  searchTimer = setTimeout(async () => {
+    try {
+      const pid = chat.projectId;
+      const rows = await apiFetch(`/api/projects/${pid}/chats?q=${encodeURIComponent(term)}`);
+      if (mySeq === searchSeq) serverResults.value = rows;   // stale-guard
+    } catch { if (mySeq === searchSeq) serverResults.value = null; }   // offline → title filter only
+  }, 250);
+});
+const filteredChats = computed(() => {
+  const q = search.value.trim().toLowerCase();
+  const base = serverResults.value ?? chat.chats;
+  if (!q) return base;
+  // serverResults already matched content server-side; still OR the local
+  // title filter so a slow search response never hides a title match.
+  return base.filter(c => chatTitle(c).toLowerCase().includes(q) || serverResults.value !== null);
+});
+
+// Agent-workspace grouping: work belongs to WHAT IT IS, not when it
+// happened. The ACTIVE project's chats come first (its starred lead the
+// section — the star is a marker, not a global bucket), then 'Other
+// projects' collapsed-ish below. Date buckets remain within each scope.
+const groups = computed(() => {
+  const now = Date.now();
+  const day = 86_400_000;
+  const pid = chat.projectId;
+  const g = { 'This project': [], Starred: [], Today: [], Yesterday: [], 'Last 7 days': [], 'Last month': [], Other: [] };
+  // Starred-in-project lead the section WITHOUT unshift: per-row unshift is
+  // O(n²) when many chats are starred (each shifts the whole bucket) and
+  // reverses their server ordering. Two buckets, one concat.
+  const projStarred = [];
+  for (const c of filteredChats.value) {
+    const inProject = pid && pick(c, 'projectId') === pid;
+    if (inProject && isStarred(c)) { projStarred.push(c); continue; }
+    if (inProject) { g['This project'].push(c); continue; }
+    if (isStarred(c)) { g.Starred.push(c); continue; }
+    const ts = Date.parse(pick(c, 'lastMessageAt') || pick(c, 'createdAt') || 0);
+    const age = now - (ts || 0);
+    if (age < day) g.Today.push(c);
+    else if (age < 2 * day) g.Yesterday.push(c);
+    else if (age < 7 * day) g['Last 7 days'].push(c);
+    else if (age < 30 * day) g['Last month'].push(c);
+    else g.Other.push(c);
+  }
+  if (projStarred.length) g['This project'] = projStarred.concat(g['This project']);
+  return Object.entries(g).filter(([, list]) => list.length);
+});
+
+// Collapsed rail: mirrors the FULL list (the expanded sidebar's ordering,
+// project-first), scrollable — truncating to N was arbitrary: a heavy
+// user's 40th chat was invisible in collapsed mode.
+const railChats = computed(() => filteredChats.value);
+// Rail word-mark: the most distinctive word of the topic (the chat list
+// is full of 'New conversation' stubs — a raw truncate reads as noise).
+function railInitial(c) { return chatTitle(c).charAt(0).toUpperCase(); }
+
+function railWord(c) {
+  const t = chatTitle(c);
+  const stop = new Set(['a', 'the', 'for', 'with', 'and', 'in', 'of', 'to', 'new', 'conversation', 'on']);
+  const words = t.split(/\s+/).filter(w => w && !stop.has(w.toLowerCase()));
+  const w = (words[0] || t).replace(/[^\w\u00C0-\u024F-]/g, '');
+  return (w || t).slice(0, 7);
+}
+
+function chatTitle(c) {
+  if (!c) return 'New conversation';
+  return pick(c, 'topic') || 'New conversation';
+}
+function chatIdOf(c) { return pick(c, 'id'); }
+function isActive(c) { return chatIdOf(c) === chatId.value; }
+// Server-truth live-run marker (AgentRuns.State == 'Running'): the row
+// shows the app's loader spinner while the agent works. NOT a blinking dot
+// (product decision) — the same anim-spin-ease loader the composer and
+// tool cards use, quiet and self-explanatory. clicking a running row still
+// opens it (the conversation shows the live row).
+const runningChatIds = computed(() => chat.runningChatIds);
+function isRunning(c) { return runningChatIds.value.has(chatIdOf(c)); }
+// ATTENTION marker: the agent blocked on a `question` tool card. A blocked
+// run is STILL State=Running server-side (the spinner would tick forever —
+// the exact "I can't tell it needs me" complaint), so the question cards'
+// chat scope wins over the running indicator: needs-attention rows show the
+// question badge, never the spinner. Cards are chat-stamped at SSE arrival
+// (stream.js tool_request) — background chats' questions land here too.
+// ATTENTION set = live cards ∪ persisted sentinels (bounded by the answer
+// window): after a reload, sentinels rehydrate only when THEIR chat opens —
+// without the union, a still-waiting question in chat A shows no badge
+// while the user views B. Server truth (no active run) prunes via loadHistory.
+const ATTENTION_WINDOW_MS = 5 * 60 * 1000;
+const attentionChatIds = computed(() => {
+  const ids = new Set(chat.pendingQuestions.filter(q => q.chatId).map(q => q.chatId));
+  const sentinels = chat.pendingQuestionSentinels || {};
+  for (const snap of Object.values(sentinels)) {
+    if (snap.chatId && Date.now() - (snap.windowStart || 0) < ATTENTION_WINDOW_MS) ids.add(snap.chatId);
+  }
+  return ids;
+});
+function needsAttention(c) { return attentionChatIds.value.has(chatIdOf(c)); }
+function openChat(c) { chat.loadHistory(chatIdOf(c), chatTitle(c)); }
+
+// ── chat-item menu (B2C: ⋮ → Rename / Star / Delete) ──
+// WsMenu per row would mount one teleport per row; the old code retargeted
+// a single popup — WsMenu is declarative, so the menu renders ONCE and its
+// items are computed against the pending chat set at open time.
+const rowMenuOpen = ref(false);
+const rowMenuChat = ref(null);
+function isStarred(c) { return !!pick(c, 'starred'); }
+function star(c) { chat.toggleStar(chatIdOf(c)); }
+// Inline rename (B2C): the row swaps its title for an input; Enter saves,
+// Escape cancels. One row edits at a time (editingId).
+const editingId = ref(null);
+// v-focus: grab focus + select on mount of the inline rename input
+const vFocus = { mounted: (el) => { el.focus(); el.select(); } };
+const editTopic = ref('');
+function rename(c) {
+  rowMenuOpen.value = false;
+  editingId.value = chatIdOf(c);
+  editTopic.value = chatTitle(c);
+}
+async function saveRename(c) {
+  const id = chatIdOf(c);
+  if (editingId.value !== id) return;   // blur may fire after Escape/Enter already closed the editor
+  const topic = editTopic.value.trim();
+  editingId.value = null;
+  if (topic && topic !== chatTitle(c)) await chat.renameChat(id, topic);
+}
+function cancelRename() { editingId.value = null; }
+async function remove(c) {
+  rowMenuOpen.value = false;
+  confirmSvc.require({
+    header: 'Delete chat?',
+    message: 'Delete "' + chatTitle(c) + '"? This cannot be undone.',
+    acceptLabel: 'Delete',
+    rejectLabel: 'Cancel',
+    accept: () => chat.deleteChat(chatIdOf(c)),
+  });
+}
+
+// Export: pull full history and synthesize a .md transcript client-side.
+// Same fail-soft contract as other sidebar ops — toast on failure, no state.
+async function exportMarkdown(c) {
+  rowMenuOpen.value = false;
+  const id = chatIdOf(c);
+  try {
+    const data = await apiFetch('/api/chats/' + id);
+    const turns = history.loadHistoryRows(data.messages || [])
+      .filter(t => t.role === 'user' || t.role === 'assistant' || t.role === 'system');
+    const title = chatTitle(c);
+    const lines = ['# ' + title, ''];
+    for (const t of turns) {
+      const who = t.role === 'user' ? 'You' : 'AjelixCode';
+      const body = typeof t.content === 'string' ? t.content
+        : Array.isArray(t.content) ? t.content.filter(p => p.type === 'text').map(p => p.text).join('\n')
+        : '';
+      lines.push('**' + who + '**:', '', body.trim() || '_(empty)_', '');
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = title.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').toLowerCase() + '.md';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    if (!(e instanceof ApiUnauthorized)) toast.add({ severity: 'error', summary: 'Export failed', detail: 'Could not export the chat — please contact your administrator.', life: 3500 });
+  }
+}
+
+// ── Project switcher (WsMenu) + project creation in the current workspace ──
+const projectMenuOpen = ref(false);
+const createProjOpen = ref(false);
+const projName = ref('');
+const projSaving = ref(false);
+const projError = ref('');
+async function createProject() {
+  if (projSaving.value) return;   // Enter-race guard (duplicate projects)
+  const name = projName.value.trim();
+  if (!name) return;
+  projSaving.value = true;
+  projError.value = '';
+  try {
+    const p = await apiFetch('/api/projects', { method: 'POST', body: { name } });
+    await chat.loadProjects();             // refresh the list with the new project
+    const fresh = chat.projects.find(x => (x.id || x.Id) === (p.id || p.Id));
+    if (fresh && !chat.isStreaming) chat.switchProject(fresh);  // land in the new project
+    else if (chat.isStreaming) toast.add({ severity: 'info', summary: 'Project created', detail: 'It will appear in the project menu — switching mid-run is blocked.', life: 5000 });
+    createProjOpen.value = false;
+    projName.value = '';
+  } catch (e) {
+    if (!(e instanceof ApiUnauthorized)) projError.value = e?.message || 'Could not create the project — please contact your administrator.';
+  } finally {
+    projSaving.value = false;
+  }
+}
+
+function projectInitial(p) {
+  const name = p ? p.name : '';
+  const c = (name || 'W')[0];
+  return /[a-z]/.test(c) ? c.toUpperCase() : c;
+}
+// ── Project settings dialog (instructions + color, B2C parity) ──
+const editProjOpen = ref(false);
+const editProj = ref({ id: null, name: '', context: '', colorHex: null });
+// Pending icon: data-URL preview in the dialog; raw bytes upload on save.
+// null = no change; false = explicit removal request.
+const pendingIcon = ref(null);   // { dataUrl, bytes } | false | null
+const ICON_VERSIONS = new Map(); // projectId -> content hash (cache-bust key)
+const editSaving = ref(false);
+const editError = ref('');
+const PROJECT_COLORS = [
+  '#FDA4AF', '#FDBA74', '#FCD34D', '#86EFAC', '#6EE7B7', '#5EEAD4', '#67E8F9', '#38BDF8',
+  '#93C5FD', '#A5B4FC', '#C4B5FD', '#D8B4FE', '#F0ABFC', '#F9A8D4', '#FCA5A5', '#FBCFE8',
+];
+// Human-friendly swatch names (aria-labels read raw hex otherwise).
+const PROJECT_COLOR_NAMES = {
+  '#FDA4AF': 'Rose', '#FDBA74': 'Orange', '#FCD34D': 'Amber', '#86EFAC': 'Green',
+  '#6EE7B7': 'Emerald', '#5EEAD4': 'Teal', '#67E8F9': 'Cyan', '#38BDF8': 'Sky',
+  '#93C5FD': 'Blue', '#A5B4FC': 'Indigo', '#C4B5FD': 'Violet', '#D8B4FE': 'Purple',
+  '#F0ABFC': 'Fuchsia', '#F9A8D4': 'Pink', '#FCA5A5': 'Red', '#FBCFE8': 'Blush',
+};
+
+const PROJECT_COLOR_DARK = {
+  '#FDA4AF': '#E11D48', '#FDBA74': '#EA580C', '#FCD34D': '#D97706', '#86EFAC': '#16A34A',
+  '#6EE7B7': '#059669', '#5EEAD4': '#0D9488', '#67E8F9': '#0891B2', '#93C5FD': '#2563EB',
+  '#A5B4FC': '#4F46E5', '#C4B5FD': '#7C3AED', '#D8B4FE': '#9333EA', '#F0ABFC': '#C026D3',
+  '#F9A8D4': '#DB2777', '#FCA5A5': '#DC2626',
+  '#38BDF8': '#0284C7', '#FBCFE8': '#EC4899',
+};
+// Icon availability is a DATA decision: the cloud API carries project
+// icon/color; the sidebar's preview tile falls back to color+letter.
+// (The old file kept an icon UPLOAD path here; the tile rendering below is
+// color-based, so the pending-icon bytes still upload on save.)
+function projectColors(p) {
+  return (p?.colorHex || '#EDE9FE');
+}
+function projectColorDark(p) {
+  return PROJECT_COLOR_DARK[p?.colorHex] || '#4A36B3';
+}
+function tileStyle(p) {
+  const hex = projectColors(p);
+  return { backgroundColor: hex + '20', color: projectColorDark(p) };
+}
+function openEditDialog(p) {
+  editProj.value = { id: p.id, name: p.name || '', context: p.context || '', colorHex: p.colorHex || null };
+  pendingIcon.value = null;   // fresh dialog = no pending icon change
+  editError.value = '';
+  editProjOpen.value = true;
+}
+
+// Resize the picked image to a CENTER-CROP square (<=256x256) PNG. All
+// constraint enforcement happens HERE — the server only sanity-checks.
+// Center-crop so photos stay composed (no distortion, no letterbox).
+function pickIconFile(event) {
+  const file = event.target.files?.[0];
+  event.target.value = '';   // allow re-picking the same file
+  if (!file || !file.type.startsWith('image/')) return;
+  const img = new Image();
+  img.onload = () => {
+    URL.revokeObjectURL(img.src);
+    const side = Math.min(img.naturalWidth, img.naturalHeight);
+    const sx = (img.naturalWidth - side) / 2;
+    const sy = (img.naturalHeight - side) / 2;
+    const canvas = document.createElement('canvas');
+    canvas.width = 256; canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, 256, 256);
+    // 256 PNG too big for detailed photos → step down until under 64KB
+    let quality = 0.9;
+    canvas.toBlob(async (blob) => {
+      let bytes = new Uint8Array(await blob.arrayBuffer());
+      // PNG has no quality dial — if oversized, re-render smaller.
+      let size = 256;
+      while (bytes.length > 64 * 1024 && size >= 64) {
+        size = Math.round(size / 2);
+        const c2 = document.createElement('canvas');
+        c2.width = size; c2.height = size;
+        c2.getContext('2d').imageSmoothingQuality = 'high';
+        c2.getContext('2d').drawImage(canvas, 0, 0, size, size);
+        bytes = new Uint8Array(await (await new Promise(r => c2.toBlob(r, 'image/png'))).arrayBuffer());
+      }
+      if (bytes.length > 64 * 1024) { editError.value = 'Image too detailed to fit 64 KB — try a simpler image.'; return; }
+      const dataUrl = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
+      pendingIcon.value = { dataUrl, bytes };
+    }, 'image/png');
+  };
+  img.onerror = () => editError.value = 'Could not read that image.';
+  img.src = URL.createObjectURL(file);
+}
+
+async function uploadIcon(id, bytes, version) {
+  const r = await apiFetch(`/api/projects/${id}/icon`, { method: 'PUT', body: new Blob([bytes], { type: 'image/png' }) });
+  if (r?.version) ICON_VERSIONS.set(id, r.version);
+  return r;
+}
+async function saveProject() {
+  if (editSaving.value) return;
+  if (!editProj.value.name.trim()) {
+    editError.value = 'Project name is required.';
+    return;
+  }
+  editSaving.value = true;
+  editError.value = '';
+  try {
+    // Icon first: PUT bytes or DELETE; the color+letter tile stays the fallback.
+    if (pendingIcon.value === false) await apiFetch(`/api/projects/${editProj.value.id}/icon`, { method: 'DELETE' });
+    else if (pendingIcon.value?.bytes) await uploadIcon(editProj.value.id, pendingIcon.value.bytes);
+    // An icon overrides the color+letter tile: keep the color field in sync
+    // for when the icon is later removed.
+    const body = { context: editProj.value.context, colorHex: editProj.value.colorHex || '' };
+    body.name = editProj.value.name.trim();
+    await apiFetch(`/api/projects/${editProj.value.id}`, { method: 'PUT', body });
+    // Reload the list; loadProjects keeps the ACTIVE project selected and
+    // swaps in the fresh object (tile color, instructions, name).
+    await chat.loadProjects();   // restores the SAME active project with fresh fields
+    editProjOpen.value = false;
+  } catch (e) {
+    // FIX over the old file: a silent failure left the dialog stuck with the
+    // spinner and no signal — surface the error strip instead.
+    if (!(e instanceof ApiUnauthorized)) editError.value = e?.message || 'Could not save the project — please contact your administrator.';
+  } finally {
+    // FIX over the old file: the old code only reset editSaving on success
+    // (finally was missing) — a failed save left the button dead.
+    editSaving.value = false;
+  }
+}
+
+// Delete project (B2C footer parity): confirms like chat deletion, calls the
+// API DELETE (cascades chats + messages server-side), then re-lands the UI on
+// the default project if the deleted one was active. Blocked mid-run —
+// project switching carries the same guard.
+async function deleteProject() {
+  const id = editProj.value.id;
+  const name = editProj.value.name;
+  if (chat.isStreaming) {
+    toast.add({ severity: 'warn', summary: 'Agent is running', detail: 'Stop the current run before deleting a project.', life: 5000 });
+    return;
+  }
+  editProjOpen.value = false;
+  confirmSvc.require({
+    header: 'Delete project?',
+    message: 'Delete "' + (name || 'this project') + '" and all of its chats? This cannot be undone.',
+    acceptLabel: 'Delete project',
+    rejectLabel: 'Cancel',
+    accept: async () => {
+      try {
+        await apiFetch('/api/projects/' + id, { method: 'DELETE' });
+        const wasActive = chat.activeProject?.id === id;
+        if (wasActive) {
+          // No default project any more: fall back to the first remaining one.
+          const fallback = chat.projects.find(p => p.id !== id) || null;
+          if (fallback) chat.switchProject(fallback);
+        }
+        await chat.loadProjects();
+      } catch (e) {
+        if (!(e instanceof ApiUnauthorized)) toast.add({ severity: 'error', summary: 'Delete failed', detail: 'Could not delete the project — please contact your administrator.', life: 5000 });
+      }
+    },
+  });
+}
+
+// Boot order (PRESERVED from ChatSidebar.vue L479-496): independent surfaces
+// load in parallel; only loadChats needs the project context (its URL carries
+// the id) — no waterfall for agents/catalog. Speculative chats prefetch: the
+// persisted project id is known BEFORE loadProjects resolves. For a returning
+// user (the common case), fire the chats fetch NOW in parallel with projects
+// — saves one serial RTT on the boot path. If loadProjects picks a different
+// project (saved id stale), the reload below corrects it; a wrong-project
+// fetch is discarded by the chats watcher (loadChats swaps only matching
+// rows — same contract as a superseded chat switch).
+onMounted(async () => {
+  chat.loadAgents();
+  chat.loadModelCatalog();
+  const savedProjectId = chat.meta?.projectId;
+  const projLoad = chat.loadProjects();
+  if (savedProjectId) chat.loadChats(savedProjectId);
+  await projLoad;
+  if (projectId.value && projectId.value !== savedProjectId) chat.loadChats(projectId.value);
+});
+</script>
+
+<template>
+  <!-- ConfirmDialog host: every panel's useConfirm() resolves against this
+       mounted instance — it MUST stay inside the sidebar component. -->
+  <ConfirmDialog class="aj-confirm" :pt="dialogPt" />
+
+  <!-- Desktop: clipping column, width animates; the fixed-width layers
+       cross-fade inside it so content never squishes. -->
+  <aside v-if="!isMobile" class="ws-sidebar" :class="open ? 'is-open' : 'is-collapsed'">
+    <!-- collapsed rail layer (cross-fades during the width animation) -->
+    <div class="sb-rail" :class="open ? 'is-hidden' : 'is-shown'" aria-hidden="false">
+      <!-- Brand block -->
+      <a href="/" class="sb-brand" aria-label="Ajelix home">
+        <img src="../assets/ajelix-logo-icon.png" alt="Ajelix" class="sb-brand-img" />
+      </a>
+      <!-- PROJECT group: the only primary tile — identity, not content -->
+      <button type="button" class="sb-tile sb-tile--project ws-press"
+              :aria-label="'Project — ' + (activeProject?.name || 'workspace')"
+              :title="activeProject?.name || 'Project'"
+              @click="open = true">
+        {{ (activeProject?.name || 'P').charAt(0).toUpperCase() }}
+      </button>
+      <button type="button" class="sb-tile sb-tile--action ws-press" aria-label="New chat" title="New chat"
+              @click="onNewChat(); open = true">
+        <WsIcon name="plus" :size="14" />
+      </button>
+      <!-- CHATS group: neutral tiles — hierarchy vs the project tile via
+           color, not size; badges mirror the expanded rows -->
+      <div class="sb-rail-chats" role="list" aria-label="Chats">
+        <button v-for="c in railChats" :key="chatIdOf(c)" type="button"
+                class="sb-tile sb-tile--chat ws-press"
+                :class="{ 'is-active': isActive(c) }"
+                :aria-label="chatTitle(c)"
+                :title="chatTitle(c)"
+                @click="openChat(c)">
+          {{ railInitial(c) }}
+          <!-- starred: badge TOP-LEFT (the running spinner owns top-right —
+               two states never collide) -->
+          <span v-if="isStarred(c)" class="sb-badge sb-badge--tl"><WsIcon name="star" :size="12" class="sb-star" /></span>
+          <!-- Attention wins over the running spinner (a question-blocked
+               run is still Running) -->
+          <span v-if="needsAttention(c)" class="sb-badge sb-badge--tr sb-badge--wide"><WsIcon name="comment" :size="12" class="sb-attention" /></span>
+          <span v-else-if="isRunning(c)" class="sb-badge sb-badge--tr"><UiSpinner :size="12" /></span>
+        </button>
+      </div>
+    </div>
+
+    <!-- expanded layer -->
+    <div class="sb-expanded" :class="open ? 'is-shown' : 'is-hidden'">
+      <div class="sb-expanded-inner">
+        <div class="sb-head">
+          <a href="/" class="sb-lockup" aria-label="Ajelix home">
+            <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="sb-lockup-img" />
+          </a>
+          <button type="button" class="sb-collapse ws-press" title="Collapse (Ctrl+B)" aria-label="Collapse sidebar"
+                  @click="open = false">
+            <WsIcon name="sidebar" :size="14" />
+          </button>
+        </div>
+
+        <!-- project row: colored tile + name + switcher menu + settings -->
+        <div class="sb-project-band">
+          <div class="sb-project-row">
+            <WsMenu v-model:open="projectMenuOpen" align="left">
+              <template #trigger="{ toggle: tgl, open: mo }">
+                <button type="button" class="sb-project ws-press" :aria-expanded="mo" aria-label="Switch project"
+                        @click="tgl">
+                  <span class="sb-project-tile" :style="tileStyle(activeProject)">{{ projectInitial(activeProject) }}</span>
+                  <span class="sb-project-name">
+                    <span class="sb-project-title">{{ activeProject?.name || 'Select project' }}</span>
+                    <span class="sb-project-sub">Current project</span>
+                  </span>
+                  <WsIcon name="chevron-down" :size="14" class="sb-project-chev" />
+                </button>
+              </template>
+              <template #default="{ close }">
+                <WsMenuItem v-for="p in projects" :key="p.id" @click="chat.switchProject(p); close()">
+                  <template #icon><WsIcon v-if="activeProject?.id === p.id" name="check" :size="12" class="sb-check" /><span v-else class="sb-check-spacer" /></template>
+                  {{ p.name }}
+                </WsMenuItem>
+                <WsMenuDivider />
+                <WsMenuItem icon="plus" @click="close(); createProjOpen = true">New project</WsMenuItem>
+              </template>
+            </WsMenu>
+            <button v-if="activeProject" type="button" class="sb-project-settings ws-press" aria-label="Project settings"
+                    title="Project settings" @click="openEditDialog(activeProject)">
+              <WsIcon name="sliders-h" :size="14" />
+            </button>
+          </div>
+        </div>
+
+        <!-- Mockup .btn-new: bordered quiet button, centered, accent-free -->
+        <div class="sb-newchat-band">
+          <WsButton variant="secondary" size="lg" aria-label="New chat" @click="onNewChat()">
+            <WsIcon name="plus" :size="14" />
+            New chat
+          </WsButton>
+        </div>
+
+        <div class="sb-hairline" aria-hidden="true"></div>
+
+        <div class="sb-body">
+          <div class="sb-sec-label ws-microlabel">Recent conversations</div>
+          <!-- Mockup .sidebar-search: borderless input row between hairlines -->
+          <div class="sb-search">
+            <WsIcon name="search" :size="14" class="sb-search-ico" />
+            <input v-model="search" type="text" :id="searchInputId" aria-label="Search chats" placeholder="Search chats"
+                   class="ws-search" />
+          </div>
+
+          <div class="sb-list ws-scroll-thin">
+            <!-- Slow-refresh (stale-while-revalidate): a pinned 2px hairline
+                 rides the list top — the list NEVER blinks or shifts; fast
+                 local loads never reach the 300ms gate. -->
+            <div class="aj-hairline-slot sb-swr" aria-hidden="true">
+              <div v-if="chatsLoading" class="aj-hairline indeterminate"></div>
+            </div>
+
+            <!-- First paint with nothing to show AND loading takes >300ms:
+                 ghost rows shaped like the real anatomy, staggered pulse. -->
+            <div v-if="showGhostRows && filteredChats.length === 0" class="sb-ghosts" aria-hidden="true">
+              <div v-for="n in 6" :key="'ghost' + n" class="chat-ghost" :style="{ '--i': n }">
+                <span class="chat-ghost-dot"></span>
+                <span class="chat-ghost-title"></span>
+                <span class="chat-ghost-time"></span>
+              </div>
+            </div>
+            <!-- Load failure is distinguishable from 'no chats': error strip + retry -->
+            <div v-else-if="chatsError" class="sb-error">
+              <p class="sb-error-text">{{ chatsError }}</p>
+              <button type="button" @click="chat.loadChats(projectId)" class="sb-retry ws-press">Retry</button>
+            </div>
+            <WsPanelEmpty v-else-if="filteredChats.length === 0" icon="comments"
+                          label="No conversations yet" hint="Start a new chat to begin" />
+
+            <template v-else v-for="[groupName, list] in groups" :key="groupName">
+              <div class="sb-group-label ws-microlabel">{{ groupName }}</div>
+              <div class="sb-group">
+                <div v-for="c in list" :key="chatIdOf(c)"
+                     class="chat-row"
+                     :class="{ 'is-active': isActive(c) }"
+                     role="button" tabindex="0"
+                     :aria-pressed="isActive(c)"
+                     @click="editingId !== chatIdOf(c) && openChat(c)"
+                     @keydown.enter="openChat(c)"
+                     @keydown.space.prevent="openChat(c)">
+                  <WsIcon v-if="isStarred(c)" name="star" :size="12" class="sb-row-star" />
+                  <template v-if="editingId === chatIdOf(c)">
+                    <input v-model="editTopic" v-focus class="sb-rename" aria-label="Rename chat"
+                           @keydown.enter="saveRename(c)"
+                           @keydown.escape="cancelRename"
+                           @keydown.space.stop
+                           @blur="saveRename(c)" />
+                  </template>
+                  <span v-else class="sb-row-title ws-truncate">{{ chatTitle(c) }}</span>
+                  <!-- Attention > running > todos: a question-blocked run is
+                       still Running server-side, so the question badge must
+                       WIN over the spinner or it would never show. -->
+                  <span v-if="needsAttention(c)" class="sb-state" role="status"
+                        :aria-label="'Agent needs your answer in ' + chatTitle(c)"
+                        :title="'Agent is waiting for your answer — ' + chatTitle(c)">
+                    <span class="sb-ping">
+                      <WsIcon name="comment" :size="14" class="sb-attention" />
+                    </span>
+                  </span>
+                  <span v-else-if="isRunning(c)" class="sb-state" role="status"
+                        :aria-label="'Agent working in ' + chatTitle(c)"
+                        :title="'Agent working — ' + chatTitle(c)">
+                    <UiSpinner :size="12" />
+                  </span>
+                  <!-- Pending todos (durable): the agent left open work in this
+                       chat — a badge that CALLS from the list. Count on hover. -->
+                  <span v-else-if="pick(c, 'pendingTodos') > 0" class="sb-todos" role="status"
+                        :aria-label="pick(c, 'pendingTodos') + ' pending tasks in ' + chatTitle(c)"
+                        :title="pick(c, 'pendingTodos') + ' pending task(s) — open to continue'">
+                    {{ pick(c, 'pendingTodos') }}
+                  </span>
+                  <span class="chat-menu-wrap">
+                    <WsMenu :open="rowMenuChat === c && rowMenuOpen" align="right"
+                            @update:open="v => { if (v) { rowMenuChat = c; rowMenuOpen = true; } else if (rowMenuChat === c) { rowMenuOpen = false; } }">
+                      <template #trigger="{ toggle: tgl, open: mo }">
+                        <button type="button" class="sb-row-menu ws-press" aria-haspopup="menu"
+                                aria-label="Chat options" :aria-expanded="mo"
+                                @click.stop="tgl">
+                          <WsIcon name="ellipsis-v" :size="14" />
+                        </button>
+                      </template>
+                      <template #default="{ close }">
+                        <WsMenuItem icon="pen-to-square" @click="rename(rowMenuChat); close()">Rename</WsMenuItem>
+                        <WsMenuItem icon="star" @click="star(rowMenuChat); close()">{{ rowMenuChat && isStarred(rowMenuChat) ? 'Unstar' : 'Star' }}</WsMenuItem>
+                        <WsMenuDivider />
+                        <WsMenuItem icon="file-export" @click="exportMarkdown(rowMenuChat)">Export as Markdown</WsMenuItem>
+                        <WsMenuDivider />
+                        <WsMenuItem icon="trash" class="sb-menu-danger" @click="remove(rowMenuChat)">Delete</WsMenuItem>
+                      </template>
+                    </WsMenu>
+                  </span>
+                </div>
+              </div>
+            </template>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- MOBILE: fixed overlay drawer; collapsed = fully hidden (the TopNav
+       burger summons it). transform-based (300ms expo-out), not width. -->
+  <aside v-else class="ws-drawer" :class="{ 'is-open': open }" :aria-hidden="!open ? 'true' : undefined">
+    <div class="sb-drawer-inner">
+      <div class="sb-head">
+        <a href="/" class="sb-lockup" aria-label="Ajelix home">
+          <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="sb-lockup-img" />
+        </a>
+        <button type="button" class="sb-collapse ws-press" title="Close" aria-label="Close sidebar"
+                @click="open = false">
+          <WsIcon name="times" :size="14" />
+        </button>
+      </div>
+
+      <div class="sb-project-band">
+        <div class="sb-project-row">
+          <WsMenu v-model:open="projectMenuOpen" align="left">
+            <template #trigger="{ toggle: tgl, open: mo }">
+              <button type="button" class="sb-project ws-press" :aria-expanded="mo" aria-label="Switch project"
+                      @click="tgl">
+                <span class="sb-project-tile" :style="tileStyle(activeProject)">{{ projectInitial(activeProject) }}</span>
+                <span class="sb-project-name">
+                  <span class="sb-project-title">{{ activeProject?.name || 'Select project' }}</span>
+                  <span class="sb-project-sub">Current project</span>
+                </span>
+                <WsIcon name="chevron-down" :size="14" class="sb-project-chev" />
+              </button>
+            </template>
+            <template #default="{ close }">
+              <WsMenuItem v-for="p in projects" :key="p.id" @click="chat.switchProject(p); close()">
+                <template #icon><WsIcon v-if="activeProject?.id === p.id" name="check" :size="12" class="sb-check" /><span v-else class="sb-check-spacer" /></template>
+                {{ p.name }}
+              </WsMenuItem>
+              <WsMenuDivider />
+              <WsMenuItem icon="plus" @click="close(); createProjOpen = true">New project</WsMenuItem>
+            </template>
+          </WsMenu>
+          <button v-if="activeProject" type="button" class="sb-project-settings ws-press" aria-label="Project settings"
+                  title="Project settings" @click="openEditDialog(activeProject)">
+            <WsIcon name="sliders-h" :size="14" />
+          </button>
+        </div>
+      </div>
+
+      <div class="sb-newchat-band">
+        <WsButton variant="secondary" size="lg" aria-label="New chat" @click="onNewChat()">
+          <WsIcon name="plus" :size="14" />
+          New chat
+        </WsButton>
+      </div>
+
+      <div class="sb-hairline" aria-hidden="true"></div>
+
+      <div class="sb-body">
+        <div class="sb-sec-label ws-microlabel">Recent conversations</div>
+        <div class="sb-search">
+          <WsIcon name="search" :size="14" class="sb-search-ico" />
+          <input v-model="search" type="text" aria-label="Search chats" placeholder="Search chats" class="ws-search" />
+        </div>
+
+        <div class="sb-list ws-scroll-thin">
+          <div class="aj-hairline-slot sb-swr" aria-hidden="true">
+            <div v-if="chatsLoading" class="aj-hairline indeterminate"></div>
+          </div>
+
+          <div v-if="showGhostRows && filteredChats.length === 0" class="sb-ghosts" aria-hidden="true">
+            <div v-for="n in 6" :key="'ghost' + n" class="chat-ghost" :style="{ '--i': n }">
+              <span class="chat-ghost-dot"></span>
+              <span class="chat-ghost-title"></span>
+              <span class="chat-ghost-time"></span>
+            </div>
+          </div>
+          <div v-else-if="chatsError" class="sb-error">
+            <p class="sb-error-text">{{ chatsError }}</p>
+            <button type="button" @click="chat.loadChats(projectId)" class="sb-retry ws-press">Retry</button>
+          </div>
+          <WsPanelEmpty v-else-if="filteredChats.length === 0" icon="comments"
+                        label="No conversations yet" hint="Start a new chat to begin" />
+
+          <template v-else v-for="[groupName, list] in groups" :key="groupName">
+            <div class="sb-group-label ws-microlabel">{{ groupName }}</div>
+            <div class="sb-group">
+              <div v-for="c in list" :key="chatIdOf(c)"
+                   class="chat-row chat-row--touch"
+                   :class="{ 'is-active': isActive(c) }"
+                   role="button" tabindex="0"
+                   :aria-pressed="isActive(c)"
+                   @click="editingId !== chatIdOf(c) && openChat(c)"
+                   @keydown.enter="openChat(c)"
+                   @keydown.space.prevent="openChat(c)">
+                <WsIcon v-if="isStarred(c)" name="star" :size="12" class="sb-row-star" />
+                <template v-if="editingId === chatIdOf(c)">
+                  <input v-model="editTopic" v-focus class="sb-rename" aria-label="Rename chat"
+                         @keydown.enter="saveRename(c)"
+                         @keydown.escape="cancelRename"
+                         @keydown.space.stop
+                         @blur="saveRename(c)" />
+                </template>
+                <span v-else class="sb-row-title ws-truncate">{{ chatTitle(c) }}</span>
+                <span v-if="needsAttention(c)" class="sb-state" role="status"
+                      :aria-label="'Agent needs your answer in ' + chatTitle(c)"
+                      :title="'Agent is waiting for your answer — ' + chatTitle(c)">
+                  <span class="sb-ping"><WsIcon name="comment" :size="14" class="sb-attention" /></span>
+                </span>
+                <span v-else-if="isRunning(c)" class="sb-state" role="status"
+                      :aria-label="'Agent working in ' + chatTitle(c)"
+                      :title="'Agent working — ' + chatTitle(c)">
+                  <UiSpinner :size="12" />
+                </span>
+                <span v-else-if="pick(c, 'pendingTodos') > 0" class="sb-todos" role="status"
+                      :aria-label="pick(c, 'pendingTodos') + ' pending tasks in ' + chatTitle(c)"
+                      :title="pick(c, 'pendingTodos') + ' pending task(s) — open to continue'">
+                  {{ pick(c, 'pendingTodos') }}
+                </span>
+                <span class="chat-menu-wrap">
+                  <WsMenu :open="rowMenuChat === c && rowMenuOpen" align="right"
+                          @update:open="v => { if (v) { rowMenuChat = c; rowMenuOpen = true; } else if (rowMenuChat === c) { rowMenuOpen = false; } }">
+                    <template #trigger="{ toggle: tgl, open: mo }">
+                      <button type="button" class="sb-row-menu ws-press" aria-haspopup="menu"
+                              aria-label="Chat options" :aria-expanded="mo"
+                              @click.stop="tgl">
+                        <WsIcon name="ellipsis-v" :size="14" />
+                      </button>
+                    </template>
+                    <template #default="{ close }">
+                      <WsMenuItem icon="pen-to-square" @click="rename(rowMenuChat); close()">Rename</WsMenuItem>
+                      <WsMenuItem icon="star" @click="star(rowMenuChat); close()">{{ rowMenuChat && isStarred(rowMenuChat) ? 'Unstar' : 'Star' }}</WsMenuItem>
+                      <WsMenuDivider />
+                      <WsMenuItem icon="file-export" @click="exportMarkdown(rowMenuChat)">Export as Markdown</WsMenuItem>
+                      <WsMenuDivider />
+                      <WsMenuItem icon="trash" class="sb-menu-danger" @click="remove(rowMenuChat)">Delete</WsMenuItem>
+                    </template>
+                  </WsMenu>
+                </span>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- New project dialog (created in the CURRENT workspace) -->
+  <WsDialog :open="createProjOpen" title="New project" width="384px"
+            :dismissible="!projSaving" @close="createProjOpen = false; projError = ''">
+    <div class="dlg-field">
+      <label class="ws-microlabel" for="proj-name">Name</label>
+      <WsInput id="proj-name" v-model="projName" placeholder="e.g. Client A" aria-label="Project name"
+               @keydown.enter="createProject" />
+    </div>
+    <p class="dlg-hint">Projects group chats, files and agents for this workspace.</p>
+    <p v-if="projError" class="dlg-error">{{ projError }}</p>
+    <template #footer>
+      <WsButton variant="ghost" size="lg" @click="createProjOpen = false">Cancel</WsButton>
+      <WsButton variant="primary" size="lg" :disabled="!projName.trim() || projSaving" @click="createProject">
+        {{ projSaving ? 'Creating…' : 'Create project' }}
+      </WsButton>
+    </template>
+  </WsDialog>
+
+  <!-- Project settings (B2C _ProjectModal anatomy): preview tile + name,
+       color row, instructions, footer with delete (non-default only) /
+       Cancel / Save. Same dialog serves every project; the default project
+       keeps its fixed name and can't be deleted. -->
+  <WsDialog :open="editProjOpen" title="Project settings" width="384px"
+            :dismissible="!editSaving" @close="editProjOpen = false; editError = ''">
+    <div class="dlg-field">
+      <label class="ws-microlabel" for="edit-proj-name">Project name</label>
+      <div class="dlg-name-row">
+        <div class="dlg-tile" :style="{ backgroundColor: projectColors(editProj), color: projectColorDark(editProj) }">
+          <span>{{ projectInitial(editProj) }}</span>
+        </div>
+        <WsInput id="edit-proj-name" v-model="editProj.name" class="dlg-name-input" 
+                 placeholder="e.g. Q4 Marketing Campaign" aria-label="Project name" />
+      </div>
+    </div>
+    <div class="dlg-field">
+      <span class="ws-microlabel">Color</span>
+      <div class="dlg-swatches">
+        <button v-for="c in PROJECT_COLORS" :key="c" type="button" @click="editProj.colorHex = c" :title="c"
+                class="dlg-swatch ws-press" :class="{ 'is-picked': editProj.colorHex === c }"
+                :style="{ backgroundColor: c }" :aria-label="PROJECT_COLOR_NAMES[c] || c" />
+      </div>
+      <button type="button" @click="editProj.colorHex = null"
+              class="dlg-reset ws-press" :class="{ 'is-active': !editProj.colorHex }" aria-label="Reset to default color">
+        <WsIcon name="refresh" :size="14" />
+        Default color
+      </button>
+    </div>
+    <div class="dlg-field">
+      <label class="ws-microlabel" for="edit-proj-context">Instructions <span class="dlg-optional">(optional)</span></label>
+      <WsInput id="edit-proj-context" v-model="editProj.context" multiline :rows="5"
+               placeholder="Tell the AI about this project — what it's about, preferred tone or language, tech stack or tools you use…"
+               aria-label="Project instructions" />
+      <p class="dlg-hint">Applied to every chat in this project.</p>
+    </div>
+    <p v-if="editError" class="dlg-error">{{ editError }}</p>
+    <template #footer>
+      <button type="button" class="dlg-delete ws-press" @click="deleteProject">
+        <WsIcon name="trash" :size="14" />
+        Delete project
+      </button>
+      <span class="dlg-footer-spacer"></span>
+      <WsButton variant="ghost" size="lg" @click="editProjOpen = false">Cancel</WsButton>
+      <WsButton variant="primary" size="lg"
+                :disabled="editSaving || !editProj.name.trim()" @click="saveProject">
+        <UiSpinner v-if="editSaving" :size="12" inverse />
+        {{ editSaving ? 'Saving…' : 'Save changes' }}
+      </WsButton>
+    </template>
+  </WsDialog>
+</template>
+
+<style scoped>
+/* ── Desktop sidebar: clipping column with a width transition ── */
+.ws-sidebar {
+  position: relative;
+  width: var(--ws-sidebar-w); min-width: var(--ws-sidebar-w);
+  flex: none;
+  overflow: hidden;
+  border-right: 1px solid var(--ws-border);
+  background: var(--ws-surface);
+  transition: width var(--ws-dur-slow) var(--ws-ease-out), min-width var(--ws-dur-slow) var(--ws-ease-out);
+  will-change: width, min-width;
+}
+.ws-sidebar.is-collapsed { width: 52px; min-width: 52px; }
+
+/* collapsed rail layer: fixed width under the expanded layer, cross-fades
+   DURING the width animation (display toggles kill the transition) */
+.sb-rail, .sb-expanded { position: absolute; inset: 0; width: var(--ws-sidebar-w); }
+.sb-rail {
+  display: flex; flex-direction: column; align-items: center;
+  /* the clip container is 52px when collapsed — the rail layer keeps the
+     full 260px width for the cross-fade, so its content must anchor to the
+     LEFT edge to stay inside the visible window (centering put every tile
+     at x≈130, outside the clip — the rail painted nothing). */
+  width: var(--ws-sidebar-w);
+  align-items: flex-start;
+  padding: 12px 0 12px 6px;
+  transition: opacity var(--ws-dur-base) ease;
+  z-index: 0;
+}
+.sb-expanded {
+  display: flex; flex-direction: column;
+  transition: opacity var(--ws-dur-base) ease;
+  z-index: 1;
+}
+.sb-rail.is-hidden, .sb-expanded.is-hidden { opacity: 0; pointer-events: none; }
+
+/* rail tiles */
+/* Brand shares the tiles' 40px box so logo/tiles sit on ONE centerline
+   (28px logo left-hugging at x=6 sat 6px off the 40px tile axis). */
+.sb-brand { display: grid; place-items: center; width: 40px; height: 40px; flex: none; margin-bottom: 12px; }
+.sb-brand-img { width: 28px; height: 28px; object-fit: contain; display: block; }
+.sb-tile {
+  position: relative;
+  width: 40px; height: 40px; border-radius: var(--ws-radius-lg);
+  display: grid; place-items: center;
+  font-weight: 600; font-size: var(--ws-fs-13);
+  border: 0; cursor: pointer; flex-shrink: 0;
+  transition: background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease;
+}
+.sb-tile--project { background: color-mix(in srgb, var(--ws-primary) 12%, transparent); color: var(--ws-primary-hover); box-shadow: var(--ws-shadow); }
+.sb-tile--action { background: none; color: var(--ws-muted); margin-top: 12px; }
+.sb-tile--action:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+.sb-tile--chat { background: var(--ws-surface-100); color: var(--ws-muted); }
+.sb-tile--chat:hover { background: var(--ws-surface-150); color: var(--ws-ink); }
+.sb-tile--chat.is-active { background: color-mix(in srgb, var(--ws-primary) 14%, transparent); color: var(--ws-primary-hover); }
+.sb-rail-chats {
+  margin-top: 12px;
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  flex: 1; min-height: 0;
+  overflow-y: auto; overflow-x: hidden;
+  padding: 4px 0;
+}
+.sb-badge {
+  position: absolute; top: -4px; width: 12px; height: 12px;
+  display: inline-grid; place-items: center;
+  border-radius: 999px; background: var(--ws-surface);
+  box-shadow: var(--ws-shadow);
+}
+.sb-badge--tl { left: -4px; }
+.sb-badge--tr { right: -4px; }
+.sb-badge--wide { width: 14px; height: 14px; }
+.sb-star { color: var(--ws-primary); }
+.sb-attention { color: var(--ws-primary); }
+
+/* expanded: two-row header (brand + collapse) */
+.sb-expanded-inner { display: flex; flex-direction: column; width: 100%; height: 100%; }
+.sb-head {
+  height: var(--ws-row-h-head);
+  display: flex; align-items: center; gap: 6px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--ws-border);
+  flex: none;
+}
+.sb-lockup { display: flex; align-items: center; transition: opacity var(--ws-dur-fast) ease; }
+.sb-lockup:hover { opacity: .8; }
+.sb-lockup-img { height: 28px; width: auto; object-fit: contain; display: block; }
+.sb-collapse {
+  margin-left: auto;
+  width: 28px; height: 28px;
+  display: grid; place-items: center;
+  border: 0; border-radius: var(--ws-radius-md);
+  background: none; color: var(--ws-muted); cursor: pointer; flex-shrink: 0;
+  transition: background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease;
+}
+.sb-collapse:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+
+/* project row: colored tile + name + chevron, menu + settings gear */
+.sb-project-band { flex: none; padding: 8px 12px 4px; }
+/* The WsMenu anchor must FILL the row so the project button's flex:1
+   reaches the settings gear — a shrink-to-fit anchor left ~31px dead
+   space after the gear (the trigger button's flex only applied inside
+   the anchor's own inline-flex box). */
+.sb-project-row { display: flex; align-items: center; gap: 4px; }
+/* :deep — the anchor is WsMenu's own root element and carries only WsMenu's
+   scope hash, so the sidebar-scoped selector never matched (rule emitted
+   with the wrong data-v attribute; the 31px gap survived). */
+.sb-project-row :deep(.ws-menu-anchor) { flex: 1; min-width: 0; display: flex; }
+.sb-project-row :deep(.ws-menu-anchor .sb-project) { width: 100%; }
+.sb-project {
+  flex: 1; min-width: 0;
+  display: flex; align-items: center; gap: 10px;
+  padding: 4px 8px; height: 40px;
+  border: 0; border-radius: var(--ws-radius-lg);
+  background: none; cursor: pointer; text-align: left;
+  transition: background var(--ws-dur-fast) ease;
+}
+.sb-project:hover { background: var(--ws-surface-50); }
+.sb-project-tile {
+  width: 28px; height: 28px; border-radius: var(--ws-radius-md);
+  display: grid; place-items: center; flex-shrink: 0;
+  font-size: var(--ws-fs-12); font-weight: 700;
+}
+.sb-project-name { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.2; }
+.sb-project-title { font-size: var(--ws-fs-13); font-weight: 600; color: var(--ws-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sb-project-sub { font-size: var(--ws-fs-12); color: var(--ws-muted); }
+.sb-project-chev { color: var(--ws-muted); flex-shrink: 0; }
+.sb-project-settings {
+  width: 32px; height: 40px;
+  display: grid; place-items: center;
+  border: 0; border-radius: var(--ws-radius-lg);
+  background: none; color: var(--ws-muted); cursor: pointer; flex-shrink: 0;
+  transition: background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease;
+}
+.sb-project-settings:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+.sb-check { color: var(--ws-primary); }
+.sb-check-spacer { display: inline-block; width: 12px; height: 12px; flex-shrink: 0; }
+
+/* New chat: surface-50 fill, hairline border, darker border on hover
+   (accent lives in the composer, not here) */
+.sb-newchat-band { flex: none; padding: 4px 12px 8px; }
+/* WsButton secondary/lg supplies all chrome; only band-fit lives here.
+   Scoped data-v attr won't reach the child button root — use :deep. */
+.sb-newchat-band :deep(.ws-btn) { width: 100%; gap: 6px; }
+.sb-newchat-ico { color: var(--ws-muted); flex-shrink: 0; }
+.sb-hairline { flex: none; height: 1px; margin: 0 12px; background: var(--ws-border); }
+
+.sb-body { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+.sb-sec-label { flex: none; padding: 8px 12px 4px; }
+/* Mockup .sidebar-search: borderless input row between hairlines */
+.sb-search {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--ws-border);
+}
+.sb-search-ico { color: var(--ws-muted); flex: none; }
+/* Mockup .sidebar-search input: bare, inherits, no box */
+.ws-search { border: 0; background: none; outline: none; font: inherit; font-size: var(--ws-fs-13); width: 100%; color: var(--ws-ink); padding: 0; }
+.ws-search::placeholder { color: var(--ws-muted); }
+@media (max-width: 640px) { .ws-search { font-size: var(--ws-fs-16); } } /* iOS zoom invariant */
+
+.sb-list { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 6px 4px 12px; }
+.sb-swr { margin: 0 8px; }
+.sb-group-label { padding: 8px 8px 2px; }
+.sb-group { padding-bottom: 2px; }
+
+/* Chat rows: 120ms bg fade + menu-button reveal (B2C .chat-row semantics).
+   Desktop compact (36px, 13px); touch rows grow to 44px via hover:none. */
+.chat-row {
+  display: flex; align-items: center; gap: 6px;
+  padding: 0 8px;
+  border-radius: var(--ws-radius-lg);
+  cursor: pointer;
+  color: var(--ws-muted);
+  min-height: var(--ws-row-h);
+  position: relative;
+  transition: background-color .12s ease, color .12s ease;
+}
+@media (hover: none) { .chat-row { min-height: 44px; } }
+.chat-row:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+.chat-row:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: -2px; }
+.chat-row.is-active { background: var(--ws-surface-100); color: var(--ws-ink); font-weight: 500; }
+.sb-row-star { flex-shrink: 0; color: var(--ws-primary); }
+/* Chat titles are the sidebar's PRIMARY scanning content — 14px
+   (ChatGPT/Claude parity); touch stays 15px. */
+.sb-row-title { padding: 2px 0; flex: 1; min-width: 0; line-height: 1.25; font-size: var(--ws-fs-14); }
+.chat-row--touch .sb-row-title { font-size: var(--ws-fs-15); }
+/* inline rename: borderless inline field, Space must TYPE (stop propagation
+   so the row's space-activator never fires mid-edit) */
+.sb-rename {
+  flex: 1; min-width: 0; height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--ws-primary);
+  border-radius: var(--ws-radius-md);
+  background: var(--ws-surface);
+  color: var(--ws-ink); font-size: var(--ws-fs-13);
+  outline: none;
+}
+.sb-state { display: inline-grid; place-items: center; flex-shrink: 0; width: 14px; height: 14px; }
+.sb-ping { position: relative; display: inline-flex; align-items: center; justify-content: center; }
+.sb-ping::before {
+  content: ''; position: absolute; inset: -2px;
+  border-radius: 999px; background: color-mix(in srgb, var(--ws-primary) 20%, transparent);
+  animation: sbPing 1.6s cubic-bezier(0, 0, .2, 1) infinite;
+}
+@keyframes sbPing { 0% { transform: scale(.6); opacity: .8; } 80%, 100% { transform: scale(1.6); opacity: 0; } }
+.sb-todos {
+  height: 16px; min-width: 16px; padding: 0 4px;
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ws-primary) 14%, transparent);
+  color: var(--ws-primary-hover);
+  font-size: var(--ws-fs-12); font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.chat-menu-wrap { position: relative; flex-shrink: 0; display: inline-flex; }
+.sb-row-menu {
+  width: 24px; height: 24px;  /* standard target size; 20px visually swallowed the glyph */
+  display: grid; place-items: center;
+  border: 0; border-radius: var(--ws-radius-sm);
+  background: none; color: var(--ws-muted); cursor: pointer;
+  opacity: 0; transition: opacity .12s ease, background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease;
+}
+.chat-row:hover .sb-row-menu, .chat-row:focus-within .sb-row-menu, .chat-row.is-active .sb-row-menu { opacity: 1; }
+.sb-row-menu:hover { background: var(--ws-surface-150); color: var(--ws-ink); }
+.sb-menu-danger { color: var(--ws-error); }
+
+/* ghost rows: dot + title + right-aligned time, staggered ×index pulse */
+.sb-ghosts { padding-top: 8px; }
+.chat-ghost {
+  display: flex; align-items: center; gap: .625rem;
+  height: 2.25rem; margin-bottom: .375rem; padding: 0 .5rem; border-radius: .75rem;
+  animation: ghostPulse 2.4s ease-in-out calc(var(--i) * .18s) infinite;
+}
+.chat-ghost-dot { width: .5rem; height: .5rem; border-radius: 999px; background: var(--ws-border); flex-shrink: 0; }
+.chat-ghost-title { flex: 1 1 auto; }
+.chat-ghost-title::before { content: ''; display: block; height: .5rem; border-radius: 999px; background: var(--ws-surface-100); width: calc(100% - 3.5rem); }
+.chat-ghost-time { width: 2.25rem; height: .375rem; border-radius: 999px; background: var(--ws-surface-50); flex-shrink: 0; }
+
+/* error strip + retry */
+.sb-error {
+  margin: 8px 12px;
+  padding: 10px 12px; text-align: center;
+  border: 1px solid color-mix(in srgb, var(--ws-error) 18%, transparent);
+  border-radius: var(--ws-radius-md);
+  background: color-mix(in srgb, var(--ws-error) 5%, transparent);
+}
+.sb-error-text { margin: 0; font-size: var(--ws-fs-12); color: var(--ws-error); }
+.sb-retry {
+  margin-top: 6px; height: 28px; padding: 0 12px;
+  border-radius: var(--ws-radius-md);
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface);
+  font-size: var(--ws-fs-12); font-weight: 500; color: var(--ws-muted);
+  cursor: pointer; transition: background var(--ws-dur-fast) ease;
+}
+.sb-retry:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+
+/* empty state */
+
+
+/* ── Mobile drawer ── */
+.ws-drawer {
+  position: fixed; inset-block: 0; left: 0;
+  width: min(85vw, var(--ws-sidebar-w));
+  z-index: var(--ws-z-sidebar);
+  background: var(--ws-surface);
+  border-right: 1px solid var(--ws-border);
+  box-shadow: var(--ws-shadow-menu);
+  transform: translateX(-100%);
+  transition: transform var(--ws-dur-slow) var(--ws-ease-out);
+  visibility: hidden;
+}
+.ws-drawer.is-open { transform: none; visibility: visible; }
+.sb-drawer-inner { display: flex; flex-direction: column; width: 100%; height: 100%; }
+@media (prefers-reduced-motion: reduce) {
+  .ws-sidebar, .ws-drawer, .sb-rail, .sb-expanded, .sb-ping::before { transition: none; animation: none; }
+  .chat-ghost { animation: none; opacity: .55; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-ghost { animation: none; opacity: .55; }
+}
+
+/* ── Dialog body helpers (shared by both WsDialogs in this file) ── */
+.dlg-field { display: flex; flex-direction: column; gap: 6px; }
+.dlg-field .ws-microlabel { color: var(--ws-muted); }
+.dlg-name-row { display: flex; align-items: center; gap: 10px; }
+.dlg-tile {
+  width: 36px; height: 36px; border-radius: var(--ws-radius-md); flex-shrink: 0;
+  display: grid; place-items: center; font-size: var(--ws-fs-13); font-weight: 600;
+}
+.dlg-name-input { flex: 1; }
+.dlg-swatches {
+  display: grid; grid-template-columns: repeat(8, 24px);
+  gap: 6px 8px; width: 100%; max-width: 240px;
+}
+.dlg-swatch {
+  width: 24px; height: 24px; border-radius: var(--ws-radius-md);
+  border: 1px solid rgba(0, 0, 0, .05); cursor: pointer; padding: 0;
+  transition: transform var(--ws-dur-fast) var(--ws-ease-press), box-shadow var(--ws-dur-fast) ease;
+}
+.dlg-swatch:hover { transform: scale(1.1); }
+.dlg-swatch.is-picked { box-shadow: 0 0 0 2px var(--ws-surface), 0 0 0 4px color-mix(in srgb, var(--ws-ink) 70%, transparent); }
+.dlg-reset {
+  display: inline-flex; align-items: center; gap: 4px;
+  width: max-content; margin-left: -2px;
+  border: 0; background: none; padding: 2px 0;
+  font-size: var(--ws-fs-12); color: var(--ws-muted); cursor: pointer;
+  transition: color var(--ws-dur-fast) ease;
+}
+.dlg-reset:hover { color: var(--ws-muted); }
+.dlg-reset.is-active { color: var(--ws-primary); }
+.dlg-optional { font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--ws-muted); }
+.dlg-hint { margin: 0; font-size: var(--ws-fs-12); color: var(--ws-muted); }
+.dlg-error { margin: 0; font-size: var(--ws-fs-12); color: var(--ws-error); }
+.dlg-delete {
+  display: inline-flex; align-items: center; gap: 4px;
+  border: 0; background: none; padding: 4px 0;
+  font-size: var(--ws-fs-12); color: var(--ws-error); cursor: pointer;
+  transition: color var(--ws-dur-fast) ease;
+}
+.dlg-delete:hover { color: color-mix(in srgb, var(--ws-error) 85%, var(--ws-ink)); }
+.dlg-footer-spacer { flex: 1; }
+
+@media (hover: none) {
+  .sb-newchat.ws-press:active { transform: scale(.985); }
+}
+</style>
