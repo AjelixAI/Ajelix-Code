@@ -1,8 +1,8 @@
 <script setup>
-import { ref, inject, computed, watch, watchEffect, onMounted, onBeforeUnmount, useTemplateRef, defineAsyncComponent } from 'vue';
+import { ref, inject, computed, watch, watchEffect, onBeforeUnmount, nextTick, useTemplateRef, defineAsyncComponent } from 'vue';
 import { formatBytes } from '../utils/format.js';
 import { iconSvgOf, iconColorOf } from '../utils/fileIcon.js';
-import { api, ApiUnauthorized, redirectLogin } from '../utils/api.js';
+import { api, ApiUnauthorized, redirectLogin, openWorkspacePreview, setWorkspacePreviewBounds, hideWorkspacePreview } from '../utils/api.js';
 import { timeAgo } from '../utils/format.js';
 // Lazy: @git-diff-view statically pulls ~850KB of highlight.js (lowlight)
 // into the Chat chunk for a view used only in the version-history drawer.
@@ -489,14 +489,71 @@ function exitEdit() {
   editDirty.value = false;
   editValue.value = '';
 }
+const nativePreviewHost = useTemplateRef('nativePreviewHost');
+const nativePreviewOpening = ref(false);
+const nativePreviewActive = ref(false);
+const nativePreviewError = ref('');
+let nativePreviewObserver = null;
+let nativePreviewRequest = 0;
+function nativePreviewRect() {
+  const bounds = nativePreviewHost.value?.getBoundingClientRect();
+  if (!bounds || bounds.width < 1 || bounds.height < 1) return null;
+  return { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+}
+async function hideNativePreview() {
+  nativePreviewRequest += 1;
+  nativePreviewActive.value = false;
+  nativePreviewOpening.value = false;
+  if (!props.projectId) return;
+  try { await hideWorkspacePreview(props.projectId); } catch { /* already closed */ }
+}
+async function syncNativePreviewBounds() {
+  if (!nativePreviewActive.value) return;
+  const rect = nativePreviewRect();
+  if (!rect) return;
+  try { await setWorkspacePreviewBounds(props.projectId, rect); } catch { /* hidden during resize */ }
+}
+async function openNativePreview() {
+  const rect = nativePreviewRect();
+  if (!props.file?.path || type.value !== 'html' || !rect || nativePreviewOpening.value) return;
+  const request = ++nativePreviewRequest;
+  nativePreviewOpening.value = true;
+  nativePreviewError.value = '';
+  try {
+    await openWorkspacePreview(props.projectId, props.file.path, rect);
+    if (request !== nativePreviewRequest) {
+      await hideWorkspacePreview(props.projectId);
+      return;
+    }
+    nativePreviewActive.value = true;
+  } catch (e) {
+    if (request === nativePreviewRequest) {
+      nativePreviewActive.value = false;
+      nativePreviewError.value = e?.message || 'Could not open the native app preview.';
+    }
+  } finally {
+    if (request === nativePreviewRequest) nativePreviewOpening.value = false;
+  }
+}
+watch(nativePreviewHost, (host) => {
+  nativePreviewObserver?.disconnect();
+  nativePreviewObserver = null;
+  if (!host || typeof ResizeObserver === 'undefined') return;
+  nativePreviewObserver = new ResizeObserver(() => { void syncNativePreviewBounds(); });
+  nativePreviewObserver.observe(host);
+  void syncNativePreviewBounds();
+}, { flush: 'post' });
 function setView(name) {
   if (name === 'edit') {
+    void hideNativePreview();
     if (!editOpen.value && !editDirty.value) editValue.value = content.value;
     editOpen.value = true;
     return;
   }
   if (editOpen.value && !exitEditIfClean()) return;   // user kept the draft
   viewTab.value = name;
+  if (name === 'preview' && type.value === 'html' && props.file?.path) void nextTick(() => openNativePreview());
+  else void hideNativePreview();
 }
 function toggleEdit() {
   editOpen.value ? setView('preview') : setView('edit');
@@ -594,102 +651,8 @@ function downloadUrl() {
   return '/api/storage/download?' + q.toString();
 }
 
-// Inline-render URL for the HTML preview frame: the endpoint serves the file
-// with its own `CSP: sandbox allow-scripts` response header (opaque origin),
-// so CDN <script> tags in LLM-authored HTML are NOT blocked by the app CSP
-// (srcdoc inherits script-src and cannot be relaxed). Workspace files only —
-// virtual artifacts have no path and keep the srcdoc path.
-const previewUrl = computed(() => {
-  if (!props.file?.path) return '';
-  // An APP is a FOLDER (entry html + sibling js/css/vendor files). It must be
-  // served from a URL that IS that folder, or "./vendor/react.js" inside it
-  // resolves against /api/storage/preview and 404s. Anything under apps/ goes
-  // through the folder-rooted /app route; every other file keeps /preview.
-  const scope = 'project:' + props.projectId;
-  if (/(^|\/)apps\/[^/]+\/.+\.html?$/i.test(props.file.path)) {
-    const q = new URLSearchParams({ scope });
-    // Fragments never reach origin servers, access logs, or Referer headers.
-    // The scoped data token lets the embedded DB authenticate WITHOUT cookies.
-    const fragment = appDataToken.value
-      ? '#data_token=' + encodeURIComponent(appDataToken.value) + (appDataReadOnly.value ? '&data_readonly=1' : '')
-      : '';
-    if (appDataToken.value) {
-      return '/api/storage/app-preview/' + encodeURIComponent(appDataToken.value) + '/' + props.file.path + fragment;
-    }
-    // Do not mount the cookie-authenticated frame while the capability is
-    // being minted: its sandboxed sibling requests would immediately 401.
-    if (!appDataTokenSettled.value) return '';
-    return '/api/storage/app/' + props.file.path + '?' + q.toString() + fragment;
-  }
-  const q = new URLSearchParams({ path: props.file.path, scope });
-  return '/api/storage/preview?' + q.toString();
-});
-
-// Mint a folder-scoped capability for the embedded AjelixDB client.
-const appDataToken = ref('');
-const appDataReadOnly = ref(false);
-const appDataTokenSettled = ref(false);
-const appPath = () => props.file?.path && /(^|\/)apps\/[^/]+\/.+\.html?$/i.test(props.file.path)
-  ? props.file.path
-  : '';
-const appDbUrl = () => {
-  const path = appPath();
-  return path ? path.slice(0, path.lastIndexOf('/') + 1) : '';
-};
-const appFaviconFailed = ref(false);
-const appFaviconUrl = computed(() => {
-  const path = appPath();
-  if (!path) return '';
-  const relative = path.slice(0, path.lastIndexOf('/') + 1) + 'favicon.svg';
-  const encoded = relative.split('/').map(encodeURIComponent).join('/');
-  const q = new URLSearchParams({ scope: 'project:' + props.projectId });
-  return '/api/storage/app/' + encoded + '?' + q;
-});
-watch(appFaviconUrl, () => { appFaviconFailed.value = false; });
-async function mintAppToken(path = appPath()) {
-  const prefix = path ? path.slice(0, path.lastIndexOf('/') + 1) : '';
-  if (!prefix) return null;
-  const q = new URLSearchParams({ scope: 'project:' + props.projectId, prefix });
-  try {
-    const r = await fetch('/cloud/v1/storage/db-token?' + q.toString(), { credentials: 'include' });
-    if (!r.ok) return null;
-    const data = await r.json();
-    return { token: data.token || '', readOnly: data.readOnly === true };
-  } catch { return null; }
-}
-
-// A long-lived preview asks the parent for a fresh capability after a 401.
-async function onAppTokenRequest(event) {
-  if (event.origin !== 'null') return;
-  const data = event.data;
-  const expected = appDbUrl();
-  if (!data || data.type !== 'ajelix:app-token-request' || !expected || data.dbUrl !== expected) return;
-  const minted = await mintAppToken();
-  if (minted?.token) {
-    event.source?.postMessage({
-      type: 'ajelix:app-token',
-      dbUrl: expected,
-      token: minted.token,
-      readOnly: minted.readOnly,
-    }, '*');
-  }
-}
-onMounted(() => window.addEventListener('message', onAppTokenRequest));
-onBeforeUnmount(() => window.removeEventListener('message', onAppTokenRequest));
-
-watch(() => props.file?.path, async (p) => {
-  appDataToken.value = '';
-  appDataReadOnly.value = false;
-  appDataTokenSettled.value = false;
-  if (!p || !/(^|\/)apps\/[^/]+\/.+\.html?$/i.test(p)) return;
-  const minted = await mintAppToken(p);
-  if (p !== props.file?.path) return;
-  if (minted) {
-    appDataToken.value = minted.token;
-    appDataReadOnly.value = minted.readOnly;
-  }
-  appDataTokenSettled.value = true;
-}, { immediate: true });
+// Workspace HTML runs in an isolated native window. Virtual chat snippets
+// retain PreviewBody's sandboxed in-memory preview.
 
 // ── request-version guard: fast file clicking ──
 // load() is async and callable from BOTH the file watcher and restoreFileTo (the
@@ -701,7 +664,7 @@ watch(() => props.file?.path, async (p) => {
 // cancel the previous chain — every superseded fetch rejects as AbortError
 // (a no-op) and the network reads are actually cancelled.
 let loadAbort = null;
-async function load() {
+async function load(openPreview = false) {
   const controller = loadAbort = new AbortController();
   const stale = () => loadAbort !== controller;
 
@@ -752,13 +715,27 @@ async function load() {
         : 'Failed to load file content — the workspace could not be read. Try again.';
     }
   } finally {
-    if (!stale()) loading.value = false;
+    if (!stale()) {
+      loading.value = false;
+      if (openPreview && type.value === 'html' && !error.value) {
+        void nextTick(() => openNativePreview());
+      }
+    }
   }
 }
 
-watch(() => props.file, () => { load(); }, { immediate: true });
+watch(() => props.file, () => {
+  void hideNativePreview();
+  nativePreviewError.value = '';
+  load(true);
+}, { immediate: true });
 
-onBeforeUnmount(() => { loadAbort?.abort(); revoke(); });
+onBeforeUnmount(() => {
+  loadAbort?.abort();
+  nativePreviewObserver?.disconnect();
+  void hideNativePreview();
+  revoke();
+});
 
 
 async function openOffice(f) {
@@ -811,10 +788,7 @@ function download() {
     <div class="fp-head">
       <div class="fp-head-row">
         <div class="fp-glyph">
-          <img v-if="appFaviconUrl && !appFaviconFailed" class="fp-app-favicon"
-               :src="appFaviconUrl" alt="" @error="appFaviconFailed = true" />
-          <!-- dynamic file-type glyph: fileIcon art stays (registry has no per-type set) -->
-          <svg v-else viewBox="0 0 24 24" fill="none" class="fp-glyph-icon" :class="iconColorOf(name)" v-html="iconSvgOf(name)"></svg>
+          <svg viewBox="0 0 24 24" fill="none" class="fp-glyph-icon" :class="iconColorOf(name)" v-html="iconSvgOf(name)"></svg>
         </div>
         <div class="fp-ident">
           <div class="fp-name">{{ name }}</div>
@@ -981,8 +955,18 @@ function download() {
             </WsButton>
           </div>
         </template>
+        <div v-else-if="type === 'html' && !isVirtual && viewTab === 'preview'" ref="nativePreviewHost" class="fp-native-preview">
+          <div class="fp-native-preview-icon"><WsIcon name="external-link" :size="24" /></div>
+          <h2>Native app preview</h2>
+          <p>Runs inside this pane with normal JavaScript, CSS, module, and asset loading.</p>
+          <WsButton variant="primary" size="md" :disabled="nativePreviewOpening" @click="openNativePreview">
+            {{ nativePreviewOpening ? 'Opening…' : 'Open preview' }}
+          </WsButton>
+          <p v-if="nativePreviewError" class="fp-native-preview-error" role="alert">{{ nativePreviewError }}</p>
+          <code class="fp-native-preview-path">{{ props.file.path }}</code>
+        </div>
         <PreviewBody :hide-tabs="true" v-else-if="['html','markdown','svg','code','text','data','csv','latex','mermaid'].includes(type)" :file="props.file" :content="content" :type="type"
-                     :loading="loading" :error="error" v-model:view-tab="viewTab" :preview-url="previewUrl" />
+                     :loading="loading" :error="error" v-model:view-tab="viewTab" />
       <div v-else-if="type === 'image'" class="fp-media fp-media--light">
         <img :src="blobUrl" :alt="name" class="fp-media-img"
              role="button" tabindex="0"
@@ -1074,7 +1058,12 @@ function download() {
     background: var(--ws-primary-light); display: flex; align-items: center; justify-content: center;
   }
   .fp-glyph-icon { width: 16px; height: 16px; }
-  .fp-app-favicon { width: 20px; height: 20px; object-fit: contain; }
+  .fp-native-preview { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 32px; text-align: center; color: var(--ws-muted); }
+  .fp-native-preview-icon { width: 48px; height: 48px; display: grid; place-items: center; border-radius: 14px; background: var(--ws-primary-light); color: var(--ws-primary); }
+  .fp-native-preview h2 { margin: 0; color: var(--ws-ink); font-size: var(--ws-fs-16); font-weight: 600; }
+  .fp-native-preview p { margin: 0; max-width: 340px; font-size: var(--ws-fs-13); line-height: 1.5; }
+  .fp-native-preview-error { color: var(--ws-danger, #dc2626); }
+  .fp-native-preview-path { max-width: 100%; overflow-wrap: anywhere; color: var(--ws-muted); font-size: var(--ws-fs-12); }
   .fp-ident { flex: 1; min-width: 0; }
   .fp-name { font-size: var(--ws-fs-13); font-weight: 600; color: var(--ws-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .fp-meta { font-size: var(--ws-fs-12); color: var(--ws-muted); margin-top: 1px; }

@@ -27,6 +27,7 @@ const editSaving = ref(false);
 const editError = ref('');
 const editMarkdown = ref('');
 const name = ref('');
+const description = ref('');
 const isOfficial = ref(false);
 const isFeatured = ref(false);
 const frontmatter = ref([]);        // [{ key, value }]
@@ -75,6 +76,7 @@ async function open(opts) {
   visible.value = true;
   loading.value = true; error.value = '';
   name.value = opts.name || '';
+  description.value = opts.description || '';
   isOfficial.value = !!opts.isOfficial;
   isFeatured.value = !!opts.isFeatured;
   source.value = opts.source || 'installed';
@@ -88,6 +90,7 @@ async function open(opts) {
       // (.skills/{name}/) — ingested at admin save time. No GitHub.
       const res = await api(`/api/skills/directory/${opts.id}/content`);
       const { fm, body } = parseFrontmatter(res.skillMd || '');
+      description.value = res.description || description.value;
       frontmatter.value = fm;
       bodyRaw.value = body;
       files.value = (res.files || []).map(f => ({ name: f.name, path: f.name, size: f.size }));
@@ -98,7 +101,7 @@ async function open(opts) {
       // set it — so a catalog skill could never be edited, despite the comment
       // on canEdit claiming it could. The path is known from listBase; the save
       // path (upload to listScope/listBase) already worked.
-      skillMdPath.value = `${listBase}/SKILL.md`;
+      skillMdPath.value = opts.id;
       // The editor buffer is `frontmatterRaw`, which this branch never set —
       // Edit would have opened an EMPTY editor and Save would have overwritten
       // SKILL.md with nothing. The full text is already in `res.skillMd`.
@@ -133,30 +136,19 @@ async function open(opts) {
   } finally { loading.value = false; }
 }
 
-// Installed-skill content: files live in the project's storage scope.
-async function openInstalled(opts, pid, mdFileOverride) {
-  const base = `.ajelix/skills/${opts.name}`;
-  listScope = `project:${pid}`;
-  listBase = base;
+// Installed-skill content: the local product store owns the canonical SKILL.md.
+async function openInstalled(opts, _pid, _mdFileOverride) {
+  const res = await api(`/api/skills/directory/${opts.id}/content`);
+  listScope = 'local';
+  listBase = '';
   source.value = 'installed';
-  const listing = await api(`/api/storage/list?scope=${encodeURIComponent('project:' + pid)}&path=${encodeURIComponent(base)}`);
-  files.value = (listing?.files || []).map(f => ({
-    name: f.name || f.Name,
-    path: f.path || f.Path,
-    size: f.size ?? f.Size ?? null,
-  }));
-  const mdFile = mdFileOverride
-    || files.value.find(f => f.name.toUpperCase() === 'SKILL.MD');
-  skillMdPath.value = '';
-  if (mdFile) {
-    skillMdPath.value = mdFile.path;
-    const r = await fetch(`/api/storage/download?scope=${encodeURIComponent('project:' + pid)}&path=${encodeURIComponent(mdFile.path)}`, { credentials: 'include' });
-    const raw = await r.text();
-    frontmatterRaw = raw;
-    const { fm, body } = parseFrontmatter(raw);
-    frontmatter.value = fm;
-    bodyRaw.value = body;
-  }
+  files.value = [];
+  skillMdPath.value = opts.id;
+  description.value = res.description || description.value;
+  frontmatterRaw = res.skillMd || '';
+  const { fm, body } = parseFrontmatter(frontmatterRaw);
+  frontmatter.value = fm;
+  bodyRaw.value = body;
 }
 
 function downloadUrl(f) {
@@ -182,18 +174,22 @@ async function saveEdit() {
   editSaving.value = true;
   editError.value = '';
   try {
-    const dfd = new FormData();
-    dfd.append('path', listBase);
-    dfd.append('file', new File([md], 'SKILL.md', { type: 'text/markdown' }));
-    const r = await fetch(`/api/storage/upload?scope=${encodeURIComponent(listScope)}`, {
-      method: 'POST', body: dfd, credentials: 'include',
+    await api(`/api/skills/directory/${skillMdPath.value}`, {
+      method: 'PUT',
+      body: {
+        id: skillMdPath.value,
+        name: name.value,
+        description: description.value,
+        content: md,
+        enabled: true,
+      },
     });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const { fm, body } = parseFrontmatter(md);
     frontmatter.value = fm;
     frontmatterRaw = md;
     bodyRaw.value = body;
     editing.value = false;
+    window.dispatchEvent(new CustomEvent('aj:skills-changed', { detail: { type: 'skill-edited', id: skillMdPath.value } }));
     window.dispatchEvent(new CustomEvent('aj:workspace-changed', { detail: { type: 'skill-edited', name: name.value } }));
   } catch (e) {
     if (!(e instanceof ApiUnauthorized)) editError.value = e?.message || 'Could not save the skill — please try again.';
@@ -243,10 +239,7 @@ defineExpose({ open });
              snapshot (.ajelix/skills/{name}/). Saying so is the difference
              between an honest editor and one that silently edits the wrong
              file. -->
-        <p class="copy-note">
-          <template v-if="source === 'installed'">This project's copy. The organization's catalog is a separate file — changes here do not update it.</template>
-          <template v-else>Organization catalog. Installed projects keep their own snapshot until re-installed.</template>
-        </p>
+        <p class="copy-note">Local AjelixCode skill library. Changes apply to future agent runs.</p>
 
         <!-- Frontmatter: quiet meta rows -->
         <dl v-if="frontmatter.length" class="fm-list">

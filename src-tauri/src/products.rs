@@ -32,12 +32,39 @@ impl ProductStore {
             item.content = read_content(&path.join("SKILL.md"))?;
             items.push(item);
         }
-        items.sort_by_key(|item| item.name.to_lowercase());
-        Ok(items)
+        let mut unique = Vec::new();
+        for item in items {
+            if let Some(index) = unique
+                .iter()
+                .position(|existing: &Skill| existing.name.eq_ignore_ascii_case(&item.name))
+            {
+                if item.updated_at > unique[index].updated_at {
+                    unique[index] = item;
+                }
+            } else {
+                unique.push(item);
+            }
+        }
+        unique.sort_by_key(|item| item.name.to_lowercase());
+        Ok(unique)
     }
 
     pub fn save_skill(&self, mut item: Skill) -> Result<Skill> {
         ensure_content_size(&item.content)?;
+        let existing = self
+            .skills()?
+            .into_iter()
+            .find(|skill| skill.name.eq_ignore_ascii_case(&item.name));
+        if let Some(existing) = existing {
+            if item.id.trim().is_empty() {
+                item.id = existing.id;
+                if item.created_at.is_empty() {
+                    item.created_at = existing.created_at;
+                }
+            } else if item.id != existing.id {
+                return Err(error("a skill with this name already exists"));
+            }
+        }
         prepare(
             &mut item.id,
             &item.name,
@@ -497,6 +524,27 @@ mod tests {
         assert_eq!(store.knowledge().unwrap()[0].content, "Facts");
         store.delete_knowledge(&knowledge.id).unwrap();
         assert!(store.knowledge().unwrap().is_empty());
+    }
+
+    #[test]
+    fn saving_the_same_skill_name_updates_instead_of_duplicating() {
+        let (_temp, store) = store();
+        let make = |content: &str| Skill {
+            id: String::new(),
+            name: "Rust review".into(),
+            description: "Review Rust changes".into(),
+            content: content.into(),
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+            extra: JsonObject::new(),
+        };
+        let first = store.save_skill(make("# first")).unwrap();
+        let second = store.save_skill(make("# second")).unwrap();
+        assert_eq!(first.id, second.id);
+        let skills = store.skills().unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].content, "# second");
     }
 
     #[test]

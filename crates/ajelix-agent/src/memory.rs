@@ -970,6 +970,11 @@ pub fn preprocess_messages(messages: &[AgentMessage]) -> Vec<AgentMessage> {
         if message.content.is_none() {
             projected.content = None;
         }
+        if message.role == "user" {
+            // message_start must identify the persisted user row, not a fresh
+            // provider-projection UUID, or optimistic history cannot reconcile.
+            projected.id = message.id;
+        }
         processed.push(projected);
     }
     sanitize_tool_call_pairs(&processed)

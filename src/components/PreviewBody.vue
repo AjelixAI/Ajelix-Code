@@ -247,15 +247,13 @@ watch(() => [props.file, props.content, props.previewUrl], ([f, c, purl]) => {
   deferTimer = setTimeout(() => {
     deferTimer = null;
     if (purl) { frameIsUrl.value = true; frameSrc.value = purl; return; }
-    if (virtual) {
-      // POST the body to the BFF echo endpoint -> mount the returned real URL.
-      // (Blob URLs inherit the CREATING document's CSP — verified live; only
-      // a real-URL response carrying its own sandbox CSP renders CDNs.)
-      artifactPreviewUrl(c).then((u) => {
-        if (u) { frameIsUrl.value = true; frameSrc.value = u; }
-        else { frameIsUrl.value = false; frameSrc.value = c; }   // fallback: srcdoc
-      });
-    } else { frameIsUrl.value = false; frameSrc.value = c; }
+    // Match chat artifacts: post the document, then mount the returned blob
+    // with its own sandbox CSP. This runs workspace apps instead of opening
+    // the desktop shell through a storage-preview URL.
+    artifactPreviewUrl(c).then((u) => {
+      if (u) { frameIsUrl.value = true; frameSrc.value = u; }
+      else { frameIsUrl.value = false; frameSrc.value = c; }
+    });
   }, DEFER_MS);
 }, { immediate: true });
 </script>
@@ -297,7 +295,7 @@ watch(() => [props.file, props.content, props.previewUrl], ([f, c, purl]) => {
              (blob: URLs are a local document exemption). srcdoc frames inherit
              the parent script-src and can never load CDNs. The sandbox attr is
              kept on ALL html frames: opaque origin, no app cookies/storage. -->
-        <iframe v-if="frameSrc && frameIsUrl" :src="frameSrc" title="HTML preview"
+        <iframe v-if="frameSrc && frameIsUrl" :src="frameSrc" sandbox="allow-scripts allow-popups" title="HTML preview"
                 class="absolute inset-0 w-full h-full border-0 pb-frame" @load="frameOnLoad"></iframe>
         <iframe v-else-if="frameSrc" :srcdoc="frameSrc" sandbox="allow-scripts allow-popups" title="HTML preview"
                 class="absolute inset-0 w-full h-full border-0 pb-frame" @load="frameOnLoad"></iframe>

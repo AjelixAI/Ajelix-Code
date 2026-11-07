@@ -54,6 +54,10 @@ On Windows, application data is stored under `%APPDATA%\com.ajelix.desktop`:
 
 Chat files are capped at 32 MiB. Writes use atomic replacement where applicable. Deleting a project removes its local chat history but does not delete the workspace folder.
 
+Inline chat images are stored as content-addressed files under the project's `chat-attachments/` directory. Chat history stores project-scoped `ajelix-attachment://` references rather than base64 payloads; model requests hydrate the referenced bytes, and the composer and retry actions resolve the same references. A message accepts at most 10 images, 12 MiB per image, and 24 MiB in aggregate.
+
+Workspace HTML applications open in a native child webview embedded in the existing preview pane, served by the read-only `workspace-preview://` protocol. Relative scripts, styles, modules, images, and other assets resolve directly from the project workspace without HTML rewriting. Protocol paths use the same traversal and symlink confinement checks as other workspace operations. The child webview follows the pane bounds, hides outside the Preview tab, and receives no Tauri command capabilities; IPC permissions are restricted to the main webview and the central invoke handler rejects all application commands originating from `preview-*` webviews. Virtual chat snippets retain a sandboxed in-memory preview.
+
 ## Account and credentials
 
 Sign-in uses the system browser and OIDC Authorization Code with PKCE against `https://auth.ajelix.com/`. The loopback callback is `http://127.0.0.1:45871/callback`.

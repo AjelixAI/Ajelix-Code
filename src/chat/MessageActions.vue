@@ -62,9 +62,24 @@ function retryLast() {
     ? m.content
     : (m?.content || []).filter(p => p?.type === 'text').map(p => p.text).join('\n');
   const inlineImages = (Array.isArray(m?.content) ? m.content : [])
-    .filter(p => p?.type === 'image_url' && p.image_url?.url?.startsWith('data:'))
+    .filter(p => p?.type === 'image_url')
     .map((p, i) => {
-      const url = p.image_url.url;
+      const url = p.image_url?.url || '';
+      if (url.startsWith('ajelix-attachment://')) {
+        const path = url.slice('ajelix-attachment://'.length).split('?')[0];
+        const contentType = new URLSearchParams(url.split('?')[1] || '').get('mt') || 'image/jpeg';
+        return {
+          filename: path.split('/').pop() || `image-${i + 1}.jpg`,
+          contentType,
+          size: null,
+          data: null,
+          storagePath: path,
+          uploadError: null,
+          previewUrl: null,
+          busy: false,
+        };
+      }
+      if (!url.startsWith('data:')) return null;
       const comma = url.indexOf(',');
       const contentType = url.slice(5, url.indexOf(';')) || 'image/png';
       return {
@@ -77,7 +92,8 @@ function retryLast() {
         previewUrl: url,
         busy: false,
       };
-    });
+    })
+    .filter(Boolean);
   const files = [...inlineImages, ...(Array.isArray(m?.files) ? m.files : [])];
   if ((!text && files.length === 0) || chat.isStreaming) return;
   const forkTarget = retryForkTarget(chat.messages, m);

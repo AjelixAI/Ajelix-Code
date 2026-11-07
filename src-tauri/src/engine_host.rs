@@ -133,8 +133,12 @@ impl EngineHost {
         if request.content.trim().is_empty() {
             return Err(error("message content cannot be empty"));
         }
-        if self.runs.lock().await.contains_key(&request.chat_id) {
-            return Err(error("this chat already has a running task"));
+        if let Some(handle) = self.runs.lock().await.get(&request.chat_id).cloned() {
+            let cancelling = handle.control.cancellation.lock().await.is_cancelled();
+            if !cancelling {
+                return Err(error("this chat already has a running task"));
+            }
+            self.wait_for_run_removal(&request.chat_id).await?;
         }
         let chat = self.storage.find_chat(&request.chat_id)?;
         let settings = self.storage.load_settings()?;
@@ -154,12 +158,7 @@ impl EngineHost {
             cancellation: Mutex::new(cancellation.clone()),
             steering,
         });
-        self.runs.lock().await.insert(
-            chat.id.clone(),
-            RunHandle {
-                control: control.clone(),
-            },
-        );
+        // Run registration happens only after every attachment is admitted.
         let parent = request
             .parent_message_id
             .as_deref()
@@ -169,20 +168,36 @@ impl EngineHost {
         user.version = request.version;
         if !request.files.is_empty() {
             let mut parts = vec![AgentContentPart::text(request.content.trim())];
+            let mut image_count = 0_usize;
+            let mut aggregate_bytes = 0_usize;
             for file in &request.files {
                 let bytes = self.workspace.read_bytes(&chat.project_id, &file.path)?;
-                let media_type = file
-                    .media_type
-                    .clone()
-                    .or(file.content_type.clone())
-                    .unwrap_or_default();
+                let media_type = crate::image_attachments::normalize_media_type(
+                    file.media_type
+                        .as_deref()
+                        .or(file.content_type.as_deref())
+                        .unwrap_or("application/octet-stream"),
+                );
                 if media_type.starts_with("image/") {
-                    use base64::Engine as _;
-                    parts.push(AgentContentPart::image_base64(
-                        &base64::engine::general_purpose::STANDARD.encode(bytes),
+                    image_count += 1;
+                    if image_count > crate::image_attachments::MAX_IMAGES_PER_MESSAGE {
+                        return Err(error(
+                            "TOO_MANY_IMAGES: a message may carry at most 10 images",
+                        ));
+                    }
+                    aggregate_bytes += bytes.len();
+                    crate::image_attachments::admit_image(
                         &media_type,
-                        None,
-                    ));
+                        bytes.len(),
+                        aggregate_bytes,
+                    )?;
+                    let stored = crate::image_attachments::store_image(
+                        &self.workspace,
+                        &chat.project_id,
+                        &media_type,
+                        &bytes,
+                    )?;
+                    parts.push(AgentContentPart::image_url(stored.url, None));
                 } else {
                     let text = String::from_utf8_lossy(&bytes);
                     parts.push(AgentContentPart::text(format!(
@@ -193,6 +208,12 @@ impl EngineHost {
             }
             user.content = Some(AgentContent::Parts(parts));
         }
+        self.runs.lock().await.insert(
+            chat.id.clone(),
+            RunHandle {
+                control: control.clone(),
+            },
+        );
         let agent_definition = self.resolve_agent(request.agent_id, &chat, &settings)?;
         let host = self.clone();
         let app = app.clone();
@@ -225,7 +246,7 @@ impl EngineHost {
             .cloned()
             .ok_or_else(|| error("no running task for this chat"))?;
         handle.control.cancellation.lock().await.cancel();
-        Ok(())
+        self.wait_for_run_removal(chat_id).await
     }
 
     pub async fn steer_run(&self, chat_id: &str, content: &str) -> Result<()> {
@@ -354,13 +375,14 @@ impl EngineHost {
         let root = match self.workspace.project_root(&chat.project_id) {
             Ok(root) => root,
             Err(error) => {
-                emit_error(&app, &run_id, &chat.id, error.to_string()).await;
+                emit_error(&app, &self.storage, &run_id, &chat.id, error.to_string()).await;
                 self.finish_run(&run_id, &chat.id).await;
                 return;
             }
         };
         let store = Arc::new(LocalMessageStore {
             storage: self.storage.clone(),
+            workspace: self.workspace.clone(),
         });
         let registry = ToolRegistry::new();
         let local_tools = Arc::new(LocalTools::new(
@@ -401,7 +423,7 @@ impl EngineHost {
         }));
         registry.register(Arc::new(QuestionTool));
         if let Err(error) = self.register_mcp_tools(&registry, &definition).await {
-            emit_error(&app, &run_id, &chat.id, error.to_string()).await;
+            emit_error(&app, &self.storage, &run_id, &chat.id, error.to_string()).await;
             self.finish_run(&run_id, &chat.id).await;
             return;
         }
@@ -574,6 +596,19 @@ impl EngineHost {
         Ok(())
     }
 
+    async fn wait_for_run_removal(&self, chat_id: &str) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !self.runs.lock().await.contains_key(chat_id) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(error("the previous run is still stopping; try again"));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     async fn finish_run(&self, run_id: &str, chat_id: &str) {
         self.runs.lock().await.remove(chat_id);
         let _ = run_id;
@@ -622,6 +657,7 @@ fn sanitize_tool_name(name: &str) -> String {
 #[derive(Clone)]
 struct LocalMessageStore {
     storage: Arc<Storage>,
+    workspace: Arc<Workspace>,
 }
 
 #[async_trait]
@@ -640,7 +676,7 @@ impl MessageStore for LocalMessageStore {
         let mut messages = history
             .messages
             .iter()
-            .map(chat_to_agent)
+            .map(|message| chat_to_agent(&self.workspace, &history.summary.project_id, message))
             .collect::<Vec<_>>();
         if let Some(limit) = limit {
             messages = messages.split_off(messages.len().saturating_sub(limit));
@@ -673,9 +709,17 @@ impl MessageStore for LocalMessageStore {
         messages: Vec<AgentMessage>,
         _cancellation: CancellationToken,
     ) -> ajelix_agent::Result<()> {
+        let project_id = self
+            .storage
+            .find_chat(&chat_id.to_string())
+            .map_err(engine_error)?
+            .project_id;
         for message in messages {
             self.storage
-                .append_message(&chat_id.to_string(), &agent_to_chat(&message))
+                .append_message(
+                    &chat_id.to_string(),
+                    &agent_to_chat(&self.workspace, &project_id, &message),
+                )
                 .map_err(engine_error)?;
         }
         Ok(())
@@ -697,23 +741,37 @@ fn engine_error(error: crate::error::AppError) -> ajelix_agent::AgentError {
     ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Store, error.to_string())
 }
 
-fn agent_to_chat(message: &AgentMessage) -> ChatMessage {
+fn agent_to_chat(workspace: &Workspace, project_id: &str, message: &AgentMessage) -> ChatMessage {
+    let content = message
+        .content
+        .clone()
+        .map(|content| crate::image_attachments::reference_images(workspace, project_id, content));
     ChatMessage {
         id: message.id.to_string(),
         role: message.role.clone(),
-        content: message.content_as_display_text().unwrap_or_default(),
+        content: content
+            .as_ref()
+            .and_then(|content| content.display_text())
+            .unwrap_or_default(),
         parent_message_id: message.parent_message_id.map(|id| id.to_string()),
         created_at: message.created_at.to_rfc3339(),
         reasoning: message.reasoning.clone(),
-        metadata: serde_json::to_value(message).ok(),
+        metadata: serde_json::to_value(AgentMessage {
+            content,
+            ..message.clone()
+        })
+        .ok(),
     }
 }
 
-fn chat_to_agent(message: &ChatMessage) -> AgentMessage {
+fn chat_to_agent(workspace: &Workspace, project_id: &str, message: &ChatMessage) -> AgentMessage {
     if let Some(value) = &message.metadata {
         if let Ok(mut agent) = serde_json::from_value::<AgentMessage>(value.clone()) {
             agent.id = Uuid::parse_str(&message.id).unwrap_or(agent.id);
             agent.role = message.role.clone();
+            agent.content = agent.content.map(|content| {
+                crate::image_attachments::hydrate_images(workspace, project_id, content)
+            });
             return agent;
         }
     }
@@ -1412,14 +1470,25 @@ struct RunEvent {
     data: String,
 }
 
-async fn emit_error(app: &AppHandle, run_id: &str, chat_id: &str, message: String) {
+async fn emit_error(
+    app: &AppHandle,
+    storage: &Storage,
+    run_id: &str,
+    chat_id: &str,
+    message: String,
+) {
+    let data = serde_json::to_string(&json!({"message": message})).unwrap_or_else(|_| "{}".into());
+    let _ = storage.append_update(
+        chat_id,
+        json!({"runId": run_id, "event": "error", "data": data}),
+    );
     let _ = app.emit(
         "run-event",
         RunEvent {
             run_id: run_id.into(),
             chat_id: chat_id.into(),
             event: "error".into(),
-            data: serde_json::to_string(&json!({"message": message})).unwrap(),
+            data,
         },
     );
     let _ = app.emit("run-done", json!({"runId": run_id, "chatId": chat_id}));

@@ -216,6 +216,7 @@ async function dispatch(path, init = {}) {
   // Projects and Slack-style workspace labels.
   if (pathname === '/api/projects' && method === 'GET') return response((await boot()).projects.map(projectBody));
   if (pathname === '/api/projects' && method === 'POST') return response(projectBody(await projectForName(body.name)));
+  if (pathname === '/api/projects/open' && method === 'POST') return response(await command('project_open', { path: body.path }));
   const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)(?:\/(chats|icon))?$/);
   if (projectMatch) {
     const id = decodeURIComponent(projectMatch[1]);
@@ -251,6 +252,7 @@ async function dispatch(path, init = {}) {
   }
 
   // Chats and run operations.
+  if (pathname === '/api/bootstrap') return response(await command('app_bootstrap'));
   const chatMatch = pathname.match(/^\/api\/chats\/([^/]+)(?:\/(topic|star|todos))?$/);
   if (chatMatch) {
     const id = decodeURIComponent(chatMatch[1]);
@@ -287,6 +289,10 @@ async function dispatch(path, init = {}) {
       } }));
     }
     if (action === 'cancel') { await command('cancel_run', { chatId: agent }); return response(null, 204); }
+  }
+  if (pathname === '/api/agent/approval') {
+    await command('approval_resolve', { request: body });
+    return response({ ok: true });
   }
   if (pathname === '/api/agent/tool-result') {
     await command('submit_tool_result', { request: body });
@@ -351,15 +357,28 @@ async function dispatch(path, init = {}) {
     return response(skills.map(skillBody));
   }
   if (pathname === '/api/skills/categories') return response([...new Set((await command('skills_list')).map(skill => skill.category).filter(Boolean))]);
-  if (pathname === '/api/skills/custom' || pathname === '/api/skills/custom/manual') return response(skillBody(await command('skill_save', { skill: body.skill || body })));
-  if (pathname === '/api/skills/install') return response(skillBody(await command('skill_save', { skill: { ...(body.skill || body), enabled: true } })));
+  if (pathname === '/api/skills/custom' || pathname === '/api/skills/custom/manual') {
+    const input = body.skill || body;
+    return response(skillBody(await command('skill_save', { skill: {
+      ...input,
+      content: input.content ?? input.markdown ?? '',
+    } })));
+  }
+  if (pathname === '/api/skills/install') {
+    const requested = body.skill || body;
+    const id = requested.skillId || requested.id;
+    const skill = (await command('skills_list')).find(item =>
+      item.id === id || item.name.toLowerCase() === String(requested.name || '').toLowerCase());
+    if (!skill) failure('Skill not found', 404);
+    return response(skillBody(await command('skill_save', { skill: { ...skill, enabled: true } })));
+  }
   const skillMatch = pathname.match(/^\/api\/skills\/directory\/([^/]+)(?:\/content)?$/);
   if (skillMatch) {
     const id = decodeURIComponent(skillMatch[1]);
     const skill = (await command('skills_list')).find(item => item.id === id);
-    if (method === 'PUT') return response(skillBody(await command('skill_save', { skill: { ...body, id } })));
+    if (method === 'PUT') return response(skillBody(await command('skill_save', { skill: { ...body, id, content: body.content ?? body.markdown ?? '' } })));
     if (method === 'DELETE') { await command('skill_delete', { id }); return response(null, 204); }
-    return response(skill ? skillBody(skill) : failure('Skill not found', 404));
+    return response(skill ? { ...skillBody(skill), skillMd: skill.content, files: [] } : failure('Skill not found', 404));
   }
   const agentSkillMatch = pathname.match(/^\/api\/skills\/agent\/([^/]+)\/(installed|install|uninstall\/([^/]+))$/);
   if (agentSkillMatch) {
@@ -376,7 +395,14 @@ async function dispatch(path, init = {}) {
     await command('agent_save', { agent }); return response(null, 204);
   }
   const uninstallSkill = pathname.match(/^\/api\/skills\/uninstall\/([^/]+)$/);
-  if (uninstallSkill) { await command('skill_delete', { id: decodeURIComponent(uninstallSkill[1]) }); return response(null, 204); }
+  if (uninstallSkill) {
+    const key = decodeURIComponent(uninstallSkill[1]);
+    const skill = (await command('skills_list')).find(item =>
+      item.id === key || item.name.toLowerCase() === key.toLowerCase());
+    if (!skill) failure('Skill not found', 404);
+    await command('skill_delete', { id: skill.id });
+    return response(null, 204);
+  }
 
   // Playbooks.
   if (pathname === '/api/playbooks/installed' || pathname === '/api/playbooks/official') return response((await command('playbooks_list')).map(item => ({ ...item, name: item.name, description: item.description, content: item.content, tags: item.tags })));
@@ -524,10 +550,14 @@ async function dispatch(path, init = {}) {
   if (pathname.startsWith('/api/speech/')) failure('Speech services are not configured in this local build.', 501);
   if (pathname.startsWith('/api/wopi/')) failure('Collabora/WOPI editing is not part of the local desktop build.', 501);
   if (pathname === '/api/artifact/preview') {
-    const project = await activeProject();
-    const name = body.name || 'preview.html';
-    await command('fs_write', { projectId: project.id, path: `.ajelix/previews/${name}`, content: body.content || body.html || '' });
-    return response({ path: `.ajelix/previews/${name}` });
+    const html = bodyOf(init) || '';
+    return Promise.resolve(new Response(html, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': 'sandbox allow-scripts allow-popups',
+      },
+    }));
   }
 
   failure(`No local desktop handler for ${method} ${pathname}`, 404);
@@ -560,6 +590,18 @@ export async function api(path, options = {}) {
     throw new ApiError(message, res.status, data);
   }
   return data;
+}
+
+export function openWorkspacePreview(projectId, path, rect) {
+  return command('open_workspace_preview', { projectId, path, rect });
+}
+
+export function setWorkspacePreviewBounds(projectId, rect) {
+  return command('set_workspace_preview_bounds', { projectId, rect });
+}
+
+export function hideWorkspacePreview(projectId) {
+  return command('hide_workspace_preview', { projectId });
 }
 
 export function redirectLogin() {
@@ -631,4 +673,14 @@ async function startEventPump() {
 export function installDesktopTransport() {
   if (!hasBridge()) return;
   window.EventSource = DesktopEventSource;
+  if (window.__ajelixDesktopFetch) return;
+  window.__ajelixDesktopFetch = true;
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.startsWith('/api/') || url.startsWith('http://desktop.local/api/')) {
+      return dispatch(url, init);
+    }
+    return nativeFetch(input, init);
+  };
 }

@@ -517,22 +517,26 @@ export const useChatStore = defineStore('chat', () => {
     // Stop must be server-enforced: flag the run (agent_runs.CancelRequested) so
     // the worker cancels the SDK run within ~700ms even if this tab dies next.
     // newChat/pure UI resets pass { serverCancel: false } and skip the POST.
+    let cancelRequest = null;
     if (serverCancel && target) {
       // Stop = the run ends: drop the sidebar spinner immediately (the server
       // flips AgentRuns.State shortly after; loadChats reconciles).
       setChatRunning(target, false);
       try {
-        fetch(`/api/agent/${target}/cancel`, { method: 'POST', keepalive: true })
+        cancelRequest = fetch(`/api/agent/${target}/cancel`, { method: 'POST', keepalive: true })
           .catch(() => { /* stream teardown below still finalizes the UI */ });
       } catch { /* same — closing the stream is the guaranteed part */ }
     }
     const s = sessions.get(target);
     if (s?.eventSource) { s.eventSource.close(); s.eventSource = null; }
     finalizeStreamFor(target, s);
-    // Explicit Stop: the queued follow-up becomes the next instruction —
-    // the user replaced the current run with their queued message. UI-only
-    // resets (serverCancel: false) skip the drain.
-    if (serverCancel) void drainQueue();
+    // The backend acknowledges cancellation only after removing the run. Do
+    // not start the queued follow-up during the teardown race; run-done is the
+    // fallback if the request fails.
+    if (serverCancel) {
+      if (cancelRequest) void cancelRequest.then(() => drainQueue());
+      else void drainQueue();
+    }
   }
   // Finalize the ACTIVE session (public refs).
   // Finalize ANY session: the active one through the public refs, a
@@ -1020,10 +1024,16 @@ export const useChatStore = defineStore('chat', () => {
   async function loadProjects() {
     try {
       const prevActiveId = activeProject.value?.id ?? null;
-      projects.value = await apiFetch('/api/projects');
+      const [projectRows, bootstrap] = await Promise.all([
+        apiFetch('/api/projects'),
+        apiFetch('/api/bootstrap').catch(() => null),
+      ]);
+      projects.value = projectRows;
       if (!projects.value) throw 0;
       const saved = meta.value.projectId;
-      const chosen = (prevActiveId && projects.value.find(p => p.id === prevActiveId))
+      const backendActiveId = bootstrap?.activeProject?.id;
+      const chosen = (backendActiveId && projects.value.find(p => p.id === backendActiveId))
+        || (prevActiveId && projects.value.find(p => p.id === prevActiveId))
         || (saved && projects.value.find(p => p.id === saved))
         || projects.value.find(p => p.isDefault)
         || projects.value[0] || null;
@@ -1073,6 +1083,7 @@ export const useChatStore = defineStore('chat', () => {
     activeProject.value = p;
     projectId.value = p?.id ?? null;
     meta.value.projectId = p?.id ?? null;
+    if (p?.path) void apiFetch('/api/projects/open', { method: 'POST', body: { path: p.path } }).catch(() => {});
     // Leave any open chat: stash it (a running run keeps streaming in its
     // session — switching projects is a view change, not a teardown).
     if (chatId.value) stashActiveSession(chatId.value);

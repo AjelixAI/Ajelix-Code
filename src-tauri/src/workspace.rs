@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
-pub const MAX_WORKSPACE_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_WORKSPACE_FILE_BYTES: u64 = 24 * 1024 * 1024;
 pub const DEFAULT_SEARCH_LIMIT: usize = 100;
 pub const MAX_SEARCH_LIMIT: usize = 1000;
 const MAX_SEARCH_EXCERPT_BYTES: usize = 512;

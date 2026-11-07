@@ -103,7 +103,12 @@ impl AgentLoop {
             });
             let _timer_guard = AbortTimer(timer);
 
-            yield message_start(&agent_id, &context, 0);
+            let user_message_id = message_list
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .map(|message| message.id);
+            yield message_start(&agent_id, &context, 0, user_message_id);
 
             'loop_iterations: while !is_terminal(state.status) && state.iteration < this.options.max_depth {
                 if loop_token.is_cancelled() {
@@ -124,7 +129,7 @@ impl AgentLoop {
 
                 if state.iteration > 0 {
                     state.reset();
-                    yield message_start(&agent_id, &context, state.iteration);
+                    yield message_start(&agent_id, &context, state.iteration, user_message_id);
                 }
 
                 let max_attempts = this.options.streaming_max_retries + 1;
@@ -388,11 +393,15 @@ fn message_start(
     agent_id: &str,
     context: &AgentRunContext,
     iteration: usize,
+    user_message_id: Option<uuid::Uuid>,
 ) -> AgentResponseUpdate {
     let mut metadata = BTreeMap::new();
     metadata.insert("chatId".into(), serde_json::json!(context.chat_id));
     metadata.insert("projectId".into(), serde_json::json!(context.project_id));
     metadata.insert("iteration".into(), serde_json::json!(iteration));
+    if let Some(id) = user_message_id {
+        metadata.insert("userMessageId".into(), serde_json::json!(id));
+    }
     AgentResponseUpdate::message_start(agent_id, Some(metadata))
 }
 

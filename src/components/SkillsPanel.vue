@@ -232,7 +232,7 @@ async function install(skill) {
     // full load(). load() flips the whole panel into the Loading… branch
     // and re-renders everything = the flicker on every install. The only
     // data that changed is THIS project's installed set; we have the row.
-    installed.value = [...installed.value, { name: skill.name, description: skill.description }];
+    installed.value = [...installed.value.filter(item => item.name !== skill.name), { name: skill.name, description: skill.description }];
     toast.add({ severity: 'success', summary: `${skill.name} installed`, detail: 'Agents in this project can now use it', life: 4000 });
   } catch (e) {
     if (!(e instanceof ApiUnauthorized)) toast.add({ severity: 'error', summary: 'Install failed', detail: friendlyError(e, "This skill couldn't be installed — please try again."), life: 4000 });

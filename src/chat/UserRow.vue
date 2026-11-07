@@ -34,7 +34,15 @@ const files = computed(() => Array.isArray(props.msg.files) ? props.msg.files : 
 const images = computed(() => {
   const c = props.msg.content;
   if (!Array.isArray(c)) return [];
-  return c.filter(p => p?.type === 'image_url' && p.image_url?.url?.startsWith('data:image')).map(p => p.image_url.url);
+  return c.filter(p => p?.type === 'image_url').map(p => {
+    const url = p.image_url?.url || '';
+    if (url.startsWith('data:image')) return url;
+    if (url.startsWith('ajelix-attachment://')) {
+      const path = url.slice('ajelix-attachment://'.length).split('?')[0];
+      return `/api/storage/download?path=${path}&scope=project:${path.split('/')[0]}`;
+    }
+    return null;
+  }).filter(Boolean);
 });
 
 function openLightbox(src) { emit('zoom', src); }

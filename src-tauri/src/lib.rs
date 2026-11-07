@@ -3,8 +3,10 @@ pub mod auth;
 pub mod commands;
 pub mod engine_host;
 pub mod error;
+pub mod image_attachments;
 pub mod mcp;
 pub mod models;
+pub mod preview;
 pub mod process;
 pub mod products;
 pub mod secrets;
@@ -24,14 +26,19 @@ pub fn run() {
         single_instance::activate_existing();
         return;
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .register_uri_scheme_protocol(preview::SCHEME, |context, request| {
+            let state = context.app_handle().state::<Arc<AppState>>();
+            preview::serve(&state.workspace, &request)
+        })
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             app.manage(Arc::new(AppState::new(data_dir)?));
             Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![
+        });
+    let command_handler: Box<tauri::ipc::InvokeHandler<tauri::Wry>> =
+        Box::new(tauri::generate_handler![
             commands::app_bootstrap,
             commands::project_open,
             commands::project_create,
@@ -87,7 +94,20 @@ pub fn run() {
             commands::steer_run,
             commands::submit_tool_result,
             commands::approval_resolve,
-        ])
+            preview::open_workspace_preview,
+            preview::set_workspace_preview_bounds,
+            preview::hide_workspace_preview,
+        ]);
+    builder
+        .invoke_handler(move |invoke| {
+            if invoke.message.webview().label().starts_with("preview-") {
+                invoke
+                    .resolver
+                    .reject("IPC is disabled in workspace previews");
+                return true;
+            }
+            command_handler(invoke)
+        })
         .run(tauri::generate_context!())
         .expect("error while running AjelixCode");
 }

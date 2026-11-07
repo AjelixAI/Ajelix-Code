@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "ajelix-code"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ajelix-agent",
  "async-trait",
@@ -60,6 +60,7 @@ dependencies = [
  "futures-util",
  "jsonwebtoken",
  "keyring",
+ "percent-encoding",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

@@ -261,11 +261,13 @@ async fn streaming_run_finishes_and_persists_assistant_response() {
         ..AgentRunContext::default()
     };
 
+    let user_message = AgentMessage::user("hello");
+    let user_message_id = user_message.id;
     let updates = tokio::time::timeout(
         Duration::from_secs(2),
         agent
             .run_streaming_from_store(
-                AgentMessage::user("hello"),
+                user_message,
                 context,
                 ajelix_agent::CancellationToken::new(),
             )
@@ -276,7 +278,6 @@ async fn streaming_run_finishes_and_persists_assistant_response() {
     assert!(updates
         .iter()
         .any(|update| update.kind == UpdateType::LoopComplete));
-
     let history = store
         .get_history(
             "user",
@@ -286,6 +287,18 @@ async fn streaming_run_finishes_and_persists_assistant_response() {
         )
         .await
         .unwrap();
+    let start = updates
+        .iter()
+        .find(|update| update.kind == UpdateType::MessageStart)
+        .unwrap();
+    assert_eq!(
+        start.metadata.as_ref().unwrap()["userMessageId"],
+        json!(user_message_id),
+        "start={:?} expected={} stored={}",
+        start.metadata,
+        user_message_id,
+        history[0].id
+    );
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].role, "user");
     assert_eq!(history[1].role, "assistant");
