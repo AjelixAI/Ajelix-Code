@@ -16,7 +16,6 @@ beforeEach(() => {
       calls.push({ command, args });
       if (command === 'skills_list') return [skill];
       if (command === 'skill_save') return args.skill;
-      if (command === 'approval_resolve') return null;
       throw new Error(`unexpected command ${command}`);
     },
   };
@@ -50,11 +49,5 @@ describe('local skill API', () => {
     expect(data.skillMd).toContain('Validate the memory subsystem');
     expect(data.name).toBe('GPU review');
     expect(data.files).toEqual([]);
-  });
-
-  it('resolves approvals through the native broker', async () => {
-    await api('/api/agent/approval', { method: 'POST', body: { requestId: 'r1', granted: true } });
-    expect(calls.find(call => call.command === 'approval_resolve').args.request)
-      .toEqual({ requestId: 'r1', granted: true });
   });
 });

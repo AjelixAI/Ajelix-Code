@@ -1,7 +1,6 @@
 //! Desktop engine host: authenticated provider, local tools and run dispatch.
 
 use crate::auth::{Account, AuthManager};
-use crate::commands::approval_notification;
 use crate::error::{error, Result};
 use crate::mcp::McpService;
 use crate::models::{AgentDefinition, ChatMessage, ChatSummary, McpManifest, Settings, TodoItem};
@@ -20,7 +19,7 @@ use ajelix_agent::resilience::{
     DefaultResiliencePipeline, ProviderCircuitBreakerRegistry, ResilienceOptions,
 };
 use ajelix_agent::response::{AgentResponseUpdate, UpdateType};
-use ajelix_agent::steering::SteeringInbox;
+use ajelix_agent::steering::SteeringStop;
 use ajelix_agent::tools::{
     execute_proxy_tool, AgentTool, DynamicDescriptionTool, EmitSseEvent, ToolExecutionContext,
     ToolExecutor, ToolRegistry, ToolRequestRegistry, ToolResult,
@@ -76,16 +75,9 @@ pub struct ToolResultRequest {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApprovalResolveRequest {
-    pub request_id: String,
-    pub granted: bool,
-}
-
 struct RunControl {
     cancellation: Mutex<CancellationToken>,
-    steering: Arc<SteeringInbox>,
+    steering: Arc<SteeringStop>,
 }
 
 #[derive(Clone)]
@@ -101,7 +93,6 @@ pub struct EngineHost {
     workspace: Arc<Workspace>,
     mcp: McpService,
     auth: Arc<AuthManager>,
-    approvals: crate::approvals::ApprovalBroker,
     requests: ToolRequestRegistry,
     runs: Arc<Mutex<HashMap<String, RunHandle>>>,
 }
@@ -111,7 +102,6 @@ impl EngineHost {
         storage: Arc<Storage>,
         products: ProductStore,
         workspace: Arc<Workspace>,
-        approvals: crate::approvals::ApprovalBroker,
         mcp: McpService,
         auth: Arc<AuthManager>,
     ) -> Self {
@@ -121,7 +111,6 @@ impl EngineHost {
             workspace,
             mcp,
             auth,
-            approvals,
             requests: ToolRequestRegistry::new(),
             runs: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -157,7 +146,7 @@ impl EngineHost {
         let cancellation = CancellationToken::new();
         let control = Arc::new(RunControl {
             cancellation: Mutex::new(cancellation.clone()),
-            steering: Arc::new(SteeringInbox::new()),
+            steering: Arc::new(SteeringStop::new()),
         });
         // Run registration happens only after every attachment is admitted.
         let parent = request
@@ -246,14 +235,13 @@ impl EngineHost {
             .get(chat_id)
             .cloned()
             .ok_or_else(|| error("no running task for this chat"))?;
-        handle.control.steering.clear().await;
+        handle.control.steering.clear();
         handle.control.cancellation.lock().await.cancel();
         self.wait_for_run_removal(chat_id).await
     }
 
-    pub async fn steer_run(&self, app: &AppHandle, chat_id: &str, content: &str) -> Result<()> {
-        let text = content.trim();
-        if text.is_empty() {
+    pub async fn steer_run(&self, chat_id: &str, content: &str) -> Result<()> {
+        if content.trim().is_empty() {
             return Err(error("steering content cannot be empty"));
         }
         let handle = self
@@ -266,23 +254,7 @@ impl EngineHost {
         if handle.control.cancellation.lock().await.is_cancelled() {
             return Err(error("the task is stopping and cannot be steered"));
         }
-        let chat = self.storage.find_chat(chat_id)?;
-        let user = AgentMessage::user(text);
-        let mut row = agent_to_chat(&self.workspace, &chat.project_id, &user);
-        if let Some(metadata) = row.metadata.as_mut() {
-            metadata["steered"] = Value::Bool(true);
-        }
-        self.storage.append_message(chat_id, &row)?;
-        emit_run_event(
-            app,
-            &self.storage,
-            &handle.run_id,
-            chat_id,
-            "user_message".into(),
-            serde_json::to_value(&row)?,
-        )
-        .await;
-        handle.control.steering.push(user).await;
+        handle.control.steering.request();
         Ok(())
     }
 
@@ -400,14 +372,7 @@ impl EngineHost {
             workspace: self.workspace.clone(),
         });
         let registry = ToolRegistry::new();
-        let local_tools = Arc::new(LocalTools::new(
-            self.workspace.clone(),
-            self.approvals.clone(),
-            Arc::new({
-                let app = app.clone();
-                move |request| approval_notification(&app, &request)
-            }),
-        ));
+        let local_tools = Arc::new(LocalTools::new(self.workspace.clone()));
         for kind in [
             FsKind::Read,
             FsKind::Write,
@@ -494,34 +459,19 @@ impl EngineHost {
             steering: Some(control.steering.clone()),
             ..AgentRunContext::default()
         };
-        let mut message = first_message;
-        loop {
-            let (context, _request_registry) = self.run_context(
-                app.clone(),
-                run_id.clone(),
-                chat.id.clone(),
-                base_context.clone(),
-            );
-            let cancellation = control.cancellation.lock().await.clone();
-            let updates = agent.run_streaming_from_store(message, context, cancellation);
-            forward_updates(
-                &app,
-                &self.storage,
-                &run_id,
-                &chat.id,
-                updates,
-                &definition.name,
-            )
-            .await;
-            // A steer claimed by the agent loop never reaches this fallback. If
-            // it arrived after the final step, continue in a follow-up turn but
-            // keep the same run and event subscription alive.
-            let pending = control.steering.claim().await;
-            let Some(next) = pending.into_iter().next() else {
-                break;
-            };
-            message = next;
-        }
+        let (context, _request_registry) =
+            self.run_context(app.clone(), run_id.clone(), chat.id.clone(), base_context);
+        let cancellation = control.cancellation.lock().await.clone();
+        let updates = agent.run_streaming_from_store(first_message, context, cancellation);
+        forward_updates(
+            &app,
+            &self.storage,
+            &run_id,
+            &chat.id,
+            updates,
+            &definition.name,
+        )
+        .await;
         self.finish_run(&run_id, &chat.id).await;
         let _ = app.emit("run-done", json!({"runId": run_id, "chatId": chat.id}));
     }
@@ -835,13 +785,11 @@ impl AgentTool for FsTool {
     fn description(&self) -> &str {
         match self.kind {
             FsKind::Read => "Read a UTF-8 text file from the local workspace.",
-            FsKind::Write => "Create or replace a UTF-8 text file in the workspace after approval.",
-            FsKind::Edit => "Replace one exact text occurrence in a workspace file after approval.",
+            FsKind::Write => "Create or replace a UTF-8 text file in the workspace.",
+            FsKind::Edit => "Replace one exact text occurrence in a workspace file.",
             FsKind::Glob => "Find workspace files by name substring.",
             FsKind::Grep => "Search workspace text files for a case-insensitive substring.",
-            FsKind::Bash => {
-                "Run a shell command in the workspace after approval and return real stdout/stderr."
-            }
+            FsKind::Bash => "Run a shell command in the workspace and return real stdout/stderr.",
         }
     }
     fn parameters_schema(&self) -> Value {

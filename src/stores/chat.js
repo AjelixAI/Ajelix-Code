@@ -355,16 +355,6 @@ export const useChatStore = defineStore('chat', () => {
       draft = session.draft;
     }
     resetStallClockFor(sessionChatId, draft);
-    if (eventType === 'user_message') {
-      // The host persists an accepted steer before echoing its complete desktop
-      // ChatMessage row. Keep the supplied identity and threading metadata.
-      try {
-        const row = JSON.parse(raw);
-        if (row && typeof row === 'object' && !Array.isArray(row)) {
-          draft.messages.value = [...draft.messages.value, { ...row, role: 'user', steered: true }];
-        }
-      } catch { /* malformed events are ignored by the normal reducer too */ }
-    }
     // Pure state machine (utils/stream.js) — the [DONE] marker routes to
     // transport teardown; every other event mutates THAT session's draft.
     const outcome = stream.handleStreamEvent(draft, eventType, raw, {
@@ -703,17 +693,41 @@ export const useChatStore = defineStore('chat', () => {
     return row;
   }
 
-  /** Send text into the currently executing run at its next tool boundary. */
+  /**
+   * Graceful steering: keep the text in the local FIFO and ask the active run
+   * to stop after its current step. `done` drains ONE item through sendMessage,
+   * which creates the durable user row and the next ordinary run.
+   */
   async function steer(text) {
     const content = (text || '').trim();
-    if (!content) return;
+    if (!content) return null;
+    const item = queueFollowUp(content);
+    if (!item) {
+      error.value = `You can queue up to ${MAX_QUEUED} messages.`;
+      return null;
+    }
     try {
-      await apiFetch(`/api/agent/${encodeURIComponent(chatId.value)}/steer`, {
+      const resp = await apiFetch(`/api/agent/${encodeURIComponent(chatId.value)}/steer`, {
         method: 'POST',
         body: { content },
       });
+      const status = String(pick(resp || {}, 'status') || '').toLowerCase();
+      const started = resp?.started === true
+        || ['running', 'queued', 'already-running'].includes(status)
+        || !!(pick(resp || {}, 'runId') || pick(resp || {}, 'jobId'));
+      if (started) {
+        // The previous run ended before the stop arrived, so the API started
+        // this text as an ordinary run. Attach to THAT run; draining the item
+        // through sendMessage as well would enqueue a duplicate user turn.
+        removeQueued(item.id);
+        const id = pick(resp || {}, 'chatId') || chatId.value;
+        if (id) await loadHistory(id, undefined, { clearQueue: false });
+      }
+      return { ...item, started };
     } catch (e) {
+      removeQueued(item.id);
       error.value = friendlyError(e, 'Could not steer the active run — please try again.');
+      return null;
     }
   }
 
@@ -969,7 +983,7 @@ export const useChatStore = defineStore('chat', () => {
     }
     // RunEvents.cs contract — ALL event types the agent may emit (adding names
     // here is required when a new run event lands; the switch tolerates extras).
-    for (const ev of ['content','reasoning','message_start','message_complete','tool_executing','tool_complete','tool_call_delta','tool_request','turn_complete','loop_complete','retrying','agent_handoff','topic','todo_updated','playbooks_changed','knowledgebases_changed','error','cancelled','run_timeout','stream_reset','heartbeat','user_message']) {
+    for (const ev of ['content','reasoning','message_start','message_complete','tool_executing','tool_complete','tool_call_delta','tool_request','turn_complete','loop_complete','retrying','agent_handoff','topic','todo_updated','playbooks_changed','knowledgebases_changed','error','cancelled','run_timeout','stream_reset','heartbeat']) {
       src.addEventListener(ev, (e) => handleSSEEventFor(chatIdForStream, ev, e.data));
     }
     // done: THIS session's terminal — close only its source; a BACKGROUND

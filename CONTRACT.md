@@ -87,7 +87,6 @@ Projects/chats:
   clientRequestId, reasoningEffort?}) -> {runId, chatId}`
 - `cancel_run(chatId)`, `steer_run(chatId, content)`
 - `submit_tool_result({requestId, result?, error?})`
-- `approval_resolve({requestId, granted})`
 - `todos_set(chatId, todos)`
 
 Workspace:
@@ -121,7 +120,6 @@ expected by Cloud Chat's `utils/stream.js` reducer. Keep event names exactly:
 `knowledgebases_changed`, `agent_handoff`.
 
 `run-done` payload: `{runId, chatId}`.
-`approval-requested`: `{requestId, chatId, tool, summary}`.
 `auth-changed`: `{signedIn, account?}`.
 `product-changed`: `{kind, id?}` for skills/agents/mcp/playbooks/knowledge/files.
 

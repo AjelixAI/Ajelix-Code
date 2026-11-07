@@ -108,7 +108,7 @@ impl AgentLoop {
                 .rev()
                 .find(|message| message.role == "user")
                 .map(|message| message.id);
-            yield message_start(&agent_id, &context, 0, user_message_id, false);
+            yield message_start(&agent_id, &context, 0, user_message_id);
 
             'loop_iterations: while !is_terminal(state.status) && state.iteration < this.options.max_depth {
                 if loop_token.is_cancelled() {
@@ -128,20 +128,16 @@ impl AgentLoop {
                 }
 
                 if state.iteration > 0 {
-                    let steered_messages = match &context.steering {
-                        Some(inbox) => inbox.claim().await,
-                        None => Vec::new(),
-                    };
-                    for message in steered_messages {
-                        message_list.push(message);
-                        yield message_start(
-                            &agent_id, &context, state.iteration, user_message_id, true,
-                        );
+                    if context
+                        .steering
+                        .as_ref()
+                        .is_some_and(|stop| stop.is_requested())
+                    {
+                        state.status = LoopStatus::Completed;
+                        break;
                     }
                     state.reset();
-                    yield message_start(
-                        &agent_id, &context, state.iteration, user_message_id, false,
-                    );
+                    yield message_start(&agent_id, &context, state.iteration, user_message_id);
                 }
 
                 let max_attempts = this.options.streaming_max_retries + 1;
@@ -406,7 +402,6 @@ fn message_start(
     context: &AgentRunContext,
     iteration: usize,
     user_message_id: Option<uuid::Uuid>,
-    steered: bool,
 ) -> AgentResponseUpdate {
     let mut metadata = BTreeMap::new();
     metadata.insert("chatId".into(), serde_json::json!(context.chat_id));
@@ -414,9 +409,6 @@ fn message_start(
     metadata.insert("iteration".into(), serde_json::json!(iteration));
     if let Some(id) = user_message_id {
         metadata.insert("userMessageId".into(), serde_json::json!(id));
-    }
-    if steered {
-        metadata.insert("steered".into(), serde_json::json!(true));
     }
     AgentResponseUpdate::message_start(agent_id, Some(metadata))
 }

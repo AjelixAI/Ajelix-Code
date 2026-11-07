@@ -1,6 +1,6 @@
 use crate::defaults;
 use crate::observer::LlmCallObserver;
-use crate::steering::SteeringInbox;
+use crate::steering::SteeringStop;
 use crate::tools::AgentTool;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
@@ -157,7 +157,7 @@ pub struct AgentRunContext {
     pub total_cached_tokens: u64,
     pub started_at: DateTime<Utc>,
     pub llm_observer: Option<Arc<dyn LlmCallObserver>>,
-    pub steering: Option<Arc<SteeringInbox>>,
+    pub steering: Option<Arc<SteeringStop>>,
 }
 
 impl fmt::Debug for AgentRunContext {

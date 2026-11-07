@@ -12,7 +12,7 @@
 //! * [`message`] contains provider-neutral messages, multimodal content and
 //!   streamed tool-call data.
 //! * [`context`], [`response`] and [`loop_state`] contain run configuration,
-//!   output and iteration state. [`steering`] holds run-local user corrections.
+//!   output and iteration state. [`steering`] holds the run-local graceful-stop signal.
 //!   [`defaults`] keeps SDK timing and budget parity.
 //! * [`provider`] defines the provider trait and OpenAI-compatible HTTP/SSE
 //!   implementation. [`observer`] receives one accounting record per HTTP call.
@@ -55,5 +55,5 @@ pub use context::{AgentRunContext, AgentRunOptions};
 pub use error::{AgentError, ErrorKind, Result};
 pub use message::{AgentContent, AgentContentPart, AgentMessage, AgentToolCall};
 pub use response::{AgentResponse, AgentResponseUpdate, UpdateStream, UpdateType};
-pub use steering::SteeringInbox;
+pub use steering::SteeringStop;
 pub use tokio_util::sync::CancellationToken;

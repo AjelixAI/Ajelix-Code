@@ -1,4 +1,3 @@
-use crate::approvals::ApprovalBroker;
 use crate::auth::AuthManager;
 use crate::engine_host::EngineHost;
 use crate::error::Result;
@@ -14,7 +13,6 @@ pub struct AppState {
     pub storage: Arc<Storage>,
     pub products: ProductStore,
     pub workspace: Arc<Workspace>,
-    pub approvals: ApprovalBroker,
     pub mcp: McpService,
     pub auth: Arc<AuthManager>,
     pub engine: EngineHost,
@@ -27,12 +25,10 @@ impl AppState {
         let workspace = Arc::new(Workspace::new(storage.clone()));
         let mcp = McpService::new(Arc::new(KeyringSecrets));
         let auth = Arc::new(AuthManager::new(storage.root().to_path_buf()));
-        let approvals = ApprovalBroker::default();
         let engine = EngineHost::new(
             storage.clone(),
             products.clone(),
             workspace.clone(),
-            approvals.clone(),
             mcp.clone(),
             auth.clone(),
         );
@@ -40,7 +36,6 @@ impl AppState {
             storage,
             products,
             workspace,
-            approvals,
             mcp,
             auth,
             engine,

@@ -3,103 +3,37 @@ use ajelix_agent::context::AgentRunContext;
 use ajelix_agent::message::{AgentMessage, AgentToolCall};
 use ajelix_agent::provider::{AIProvider, ProviderResponseChunk, ProviderStream};
 use ajelix_agent::response::{AgentResponse, UpdateType};
-use ajelix_agent::steering::SteeringInbox;
+use ajelix_agent::steering::SteeringStop;
 use ajelix_agent::tools::{
     AgentTool, ToolExecutionContext, ToolExecutor, ToolRegistry, ToolResult,
 };
 use ajelix_agent::CancellationToken;
 use futures::StreamExt;
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-#[tokio::test]
-async fn inbox_starts_empty() {
-    assert!(SteeringInbox::new().claim().await.is_empty());
-    assert!(SteeringInbox::default().claim().await.is_empty());
+#[test]
+fn stop_signal_supports_request_and_clear() {
+    let stop = SteeringStop::new();
+    assert!(!stop.is_requested());
+
+    stop.request();
+    assert!(stop.is_requested());
+
+    stop.clear();
+    assert!(!stop.is_requested());
+    assert!(!SteeringStop::default().is_requested());
 }
 
-#[tokio::test]
-async fn inbox_claims_in_fifo_order_and_drains() {
-    let inbox = SteeringInbox::new();
-    let first = AgentMessage::user("first");
-    let second = AgentMessage::user("second");
-    inbox.push(first.clone()).await;
-    inbox.push(second.clone()).await;
-
-    assert_eq!(inbox.claim().await, vec![first, second]);
-    assert!(inbox.claim().await.is_empty());
-}
-
-#[tokio::test]
-async fn inbox_clear_discards_only_pending_messages() {
-    let inbox = SteeringInbox::new();
-    inbox.push(AgentMessage::user("discard")).await;
-    inbox.clear().await;
-    assert!(inbox.claim().await.is_empty());
-
-    let retained = AgentMessage::user("after clear");
-    inbox.push(retained.clone()).await;
-    assert_eq!(inbox.claim().await, vec![retained]);
-}
-
-#[tokio::test]
-async fn inboxes_are_isolated_per_instance() {
-    let first = SteeringInbox::new();
-    let second = SteeringInbox::new();
-    let message = AgentMessage::user("first run only");
-    first.push(message.clone()).await;
-
-    assert!(second.claim().await.is_empty());
-    assert_eq!(first.claim().await, vec![message]);
-}
-
-#[tokio::test]
-async fn concurrent_producers_deliver_every_message_exactly_once() {
-    const PRODUCERS: usize = 8;
-    const MESSAGES_PER_PRODUCER: usize = 25;
-
-    let inbox = Arc::new(SteeringInbox::new());
-    let mut producers = Vec::new();
-    for producer in 0..PRODUCERS {
-        let inbox = inbox.clone();
-        producers.push(tokio::spawn(async move {
-            for sequence in 0..MESSAGES_PER_PRODUCER {
-                inbox
-                    .push(AgentMessage::user(format!("{producer}:{sequence}")))
-                    .await;
-            }
-        }));
-    }
-    for producer in producers {
-        producer.await.unwrap();
-    }
-
-    let expected = (0..PRODUCERS)
-        .flat_map(|producer| {
-            (0..MESSAGES_PER_PRODUCER).map(move |sequence| format!("{producer}:{sequence}"))
-        })
-        .collect::<HashSet<_>>();
-    let claimed = inbox.claim().await;
-    let actual = claimed
-        .iter()
-        .map(|message| message.content_as_string().unwrap().to_owned())
-        .collect::<HashSet<_>>();
-    assert_eq!(claimed.len(), PRODUCERS * MESSAGES_PER_PRODUCER);
-    assert_eq!(actual, expected);
-    assert!(inbox.claim().await.is_empty());
-}
-
-struct RecordingSteeringProvider {
+struct RecordingProvider {
     requests: Arc<Mutex<Vec<Vec<AgentMessage>>>>,
-    inbox: Arc<SteeringInbox>,
-    steered: AgentMessage,
+    stop: Option<Arc<SteeringStop>>,
 }
 
 #[async_trait::async_trait]
-impl AIProvider for RecordingSteeringProvider {
+impl AIProvider for RecordingProvider {
     fn provider_name(&self) -> &str {
-        "recording-steering"
+        "recording-steering-stop"
     }
 
     async fn send_message(
@@ -122,18 +56,16 @@ impl AIProvider for RecordingSteeringProvider {
             requests.push(messages);
             requests.len() - 1
         };
+        let stop = self.stop.clone();
 
-        if request_index < 2 {
-            let inbox = self.inbox.clone();
-            let steered = self.steered.clone();
-            let call_id = format!("call-{request_index}");
+        if request_index == 0 {
             Ok(Box::pin(async_stream::stream! {
-                if request_index == 0 {
-                    inbox.push(steered).await;
+                if let Some(stop) = stop {
+                    stop.request();
                 }
                 yield Ok(ProviderResponseChunk {
                     tool_calls: Some(vec![AgentToolCall::new(
-                        call_id, 0, "finish_step", "{}",
+                        "call-0", 0, "finish_step", "{}",
                     )]),
                     is_complete: true,
                     finish_reason: Some("tool_calls".into()),
@@ -186,84 +118,121 @@ impl AgentTool for SuccessTool {
     }
 }
 
-#[tokio::test]
-async fn steer_pushed_during_first_response_reaches_next_model_history_once() {
-    let inbox = Arc::new(SteeringInbox::new());
-    let steered = AgentMessage::user("change direction");
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let provider = Arc::new(RecordingSteeringProvider {
-        requests: requests.clone(),
-        inbox: inbox.clone(),
-        steered: steered.clone(),
-    });
+fn agent_loop(provider: Arc<RecordingProvider>) -> AgentLoop {
     let tools = ToolRegistry::new();
     tools.register(Arc::new(SuccessTool));
-    let agent_loop = AgentLoop::new(provider, tools.clone(), Arc::new(ToolExecutor::new(tools)));
+    AgentLoop::new(provider, tools.clone(), Arc::new(ToolExecutor::new(tools)))
+}
+
+#[tokio::test]
+async fn stop_during_first_response_finishes_tool_batch_without_another_model_call() {
+    const QUEUED_CLIENT_TEXT: &str = "change direction after this run";
+
+    let stop = Arc::new(SteeringStop::new());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(RecordingProvider {
+        requests: requests.clone(),
+        stop: Some(stop.clone()),
+    });
     let initial = AgentMessage::user("start");
     let context = AgentRunContext {
-        steering: Some(inbox.clone()),
+        steering: Some(stop),
         ..AgentRunContext::default()
     };
 
     let updates = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        agent_loop
+        agent_loop(provider)
             .execute_streaming(vec![initial.clone()], context, CancellationToken::new())
             .collect::<Vec<_>>(),
     )
     .await
-    .expect("steered loop must complete");
+    .expect("gracefully stopped loop must complete");
 
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests.len(),
+        1,
+        "stop must prevent the next provider call"
+    );
     assert_eq!(requests[0], vec![initial.clone()]);
-    assert_eq!(requests[1].len(), 4);
+    assert!(
+        requests
+            .iter()
+            .flatten()
+            .all(|message| { message.content_as_string() != Some(QUEUED_CLIENT_TEXT) }),
+        "client-queued steering text must not enter active model history"
+    );
+
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| update.kind == UpdateType::ToolCallComplete)
+            .count(),
+        1,
+        "the current tool batch must finish",
+    );
+    assert!(updates
+        .iter()
+        .any(|update| update.kind == UpdateType::TurnComplete));
+    let starts = updates
+        .iter()
+        .filter(|update| update.kind == UpdateType::MessageStart)
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 1, "no next-iteration MessageStart is emitted");
+    let metadata = starts[0].metadata.as_ref().unwrap();
+    assert!(!metadata.contains_key("steered"));
+    assert!(!metadata.contains_key("parentMessageId"));
+    let loop_complete = updates.last().unwrap();
+    assert_eq!(loop_complete.kind, UpdateType::LoopComplete);
+    assert_eq!(
+        loop_complete.metadata.as_ref().unwrap()["status"],
+        json!("Completed")
+    );
+}
+
+#[tokio::test]
+async fn run_without_stop_request_continues_normally() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(RecordingProvider {
+        requests: requests.clone(),
+        stop: None,
+    });
+    let initial = AgentMessage::user("start");
+
+    let updates = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        agent_loop(provider)
+            .execute_streaming(
+                vec![initial.clone()],
+                AgentRunContext::default(),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .expect("ordinary loop must complete");
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], vec![initial]);
     assert_eq!(
         requests[1]
             .iter()
             .map(|message| message.role.as_str())
             .collect::<Vec<_>>(),
-        vec!["user", "assistant", "tool", "user"]
+        vec!["user", "assistant", "tool"]
     );
-    assert_eq!(requests[1][0], initial);
-    assert_eq!(requests[1][3], steered);
-    assert_eq!(requests[2].len(), 6);
+    assert_eq!(requests[1][2].content_as_string(), Some("step complete"));
+    assert!(updates.iter().any(|update| {
+        update.kind == UpdateType::Content && update.content.as_deref() == Some("finished")
+    }));
     assert_eq!(
-        requests[2]
+        updates
             .iter()
-            .filter(|message| message.content_as_string() == Some("change direction"))
+            .filter(|update| update.kind == UpdateType::MessageStart)
             .count(),
-        1,
-        "the steered message must remain in the final model history"
-    );
-    drop(requests);
-    assert!(inbox.claim().await.is_empty());
-
-    let starts = updates
-        .iter()
-        .filter(|update| update.kind == UpdateType::MessageStart)
-        .collect::<Vec<_>>();
-    assert_eq!(starts.len(), 4);
-    assert_eq!(
-        starts
-            .iter()
-            .map(|update| {
-                update
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("steered"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            })
-            .collect::<Vec<_>>(),
-        vec![false, true, false, false]
-    );
-    assert_eq!(
-        starts
-            .iter()
-            .map(|update| update.metadata.as_ref().unwrap()["iteration"].clone())
-            .collect::<Vec<_>>(),
-        vec![json!(0), json!(1), json!(1), json!(2)]
+        2
     );
     assert_eq!(updates.last().unwrap().kind, UpdateType::LoopComplete);
 }

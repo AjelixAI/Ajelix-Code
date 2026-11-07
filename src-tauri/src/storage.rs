@@ -268,12 +268,15 @@ impl Storage {
 
     pub fn append_message(&self, chat_id: &str, message: &ChatMessage) -> Result<()> {
         let summary = self.find_chat(chat_id)?;
-        self.append_record(
+        if !self.append_record(
             &summary,
             &ChatRecord::Message {
                 message: message.clone(),
             },
-        )?;
+            Some(&message.id),
+        )? {
+            return Ok(());
+        }
         let mut summary = summary;
         summary.updated_at = message.created_at.clone();
         summary.last_message_at = Some(message.created_at.clone());
@@ -288,7 +291,9 @@ impl Storage {
                 at: Utc::now().to_rfc3339(),
                 value,
             },
+            None,
         )
+        .map(|_| ())
     }
 
     pub fn delete_chat(&self, chat_id: &str) -> Result<()> {
@@ -298,8 +303,23 @@ impl Storage {
         Ok(())
     }
 
-    fn append_record(&self, summary: &ChatSummary, record: &ChatRecord) -> Result<()> {
+    fn append_record(
+        &self,
+        summary: &ChatSummary,
+        record: &ChatRecord,
+        dedupe_id: Option<&str>,
+    ) -> Result<bool> {
         let _guard = self.lock()?;
+        if let Some(id) = dedupe_id {
+            if self
+                .load_chat(&summary.id)?
+                .messages
+                .iter()
+                .any(|message| message.id == id)
+            {
+                return Ok(false);
+            }
+        }
         let path = self.chat_path(&summary.project_id, &summary.id)?;
         let file = OpenOptions::new().append(true).open(path)?;
         let bytes = json_line(record)?;
@@ -314,7 +334,7 @@ impl Storage {
             .into_inner()
             .map_err(|e| error(e.error().to_string()))?
             .sync_data()?;
-        Ok(())
+        Ok(true)
     }
 
     fn read_chat_summary(&self, path: &Path) -> Result<ChatSummary> {
@@ -462,6 +482,7 @@ mod tests {
             reasoning: None,
             metadata: None,
         };
+        storage.append_message(&chat.id, &message).unwrap();
         storage.append_message(&chat.id, &message).unwrap();
         storage
             .append_update(&chat.id, serde_json::json!({"event": "content"}))

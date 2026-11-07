@@ -1,4 +1,3 @@
-use crate::approvals::ApprovalRequest;
 use crate::error::{error, Result};
 use crate::models::{
     AgentDefinition, BootstrapState, ChatHistory, ChatSummary, KnowledgeBase, McpManifest,
@@ -721,12 +720,11 @@ pub async fn cancel_run(chat_id: String, state: State<'_, HostedState>) -> Comma
 pub async fn steer_run(
     chat_id: String,
     content: String,
-    app: AppHandle,
     state: State<'_, HostedState>,
 ) -> CommandResult<()> {
     state
         .engine
-        .steer_run(&app, &chat_id, &content)
+        .steer_run(&chat_id, &content)
         .await
         .map_err(|e| e.to_string())
 }
@@ -739,17 +737,6 @@ pub async fn submit_tool_result(
     state
         .engine
         .submit_tool_result(request)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn approval_resolve(
-    request: crate::engine_host::ApprovalResolveRequest,
-    state: State<'_, HostedState>,
-) -> CommandResult<()> {
-    state
-        .approvals
-        .resolve(&request.request_id, request.granted)
         .map_err(|e| e.to_string())
 }
 
@@ -792,8 +779,4 @@ fn product_changed(app: &AppHandle, kind: &str, id: Option<&str>) {
         "product-changed",
         serde_json::json!({ "kind": kind, "id": id }),
     );
-}
-
-pub fn approval_notification(app: &AppHandle, request: &ApprovalRequest) {
-    let _ = app.emit("approval-requested", request);
 }

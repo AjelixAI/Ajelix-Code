@@ -1,28 +1,25 @@
-use crate::message::AgentMessage;
-use std::collections::VecDeque;
-use tokio::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Run-local FIFO for user messages accepted while an agent run is active.
+/// Run-local signal requesting completion at the next iteration boundary.
 #[derive(Debug, Default)]
-pub struct SteeringInbox {
-    messages: Mutex<VecDeque<AgentMessage>>,
+pub struct SteeringStop {
+    requested: AtomicBool,
 }
 
-impl SteeringInbox {
+impl SteeringStop {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub async fn push(&self, message: AgentMessage) {
-        self.messages.lock().await.push_back(message);
+    pub fn request(&self) {
+        self.requested.store(true, Ordering::Release);
     }
 
-    /// Returns all currently pending messages in FIFO order and removes them.
-    pub async fn claim(&self) -> Vec<AgentMessage> {
-        self.messages.lock().await.drain(..).collect()
+    pub fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
     }
 
-    pub async fn clear(&self) {
-        self.messages.lock().await.clear();
+    pub fn clear(&self) {
+        self.requested.store(false, Ordering::Release);
     }
 }

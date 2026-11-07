@@ -29,14 +29,14 @@ The C# SDK parity fixtures live in `AJelix_Platform_Core/Ajelix_Unit_Tests/Agent
 ## Architecture
 
 - `crates/ajelix-agent`: provider streaming, agent loop, tool execution, memory and compaction, middleware, resilience, orchestration, and durable-run collection. It has no Tauri dependency.
-- `src-tauri`: authentication, local persistence, workspace-constrained tools, approvals, MCP transports, and Tauri commands/events.
+- `src-tauri`: authentication, local persistence, workspace-constrained tools, MCP transports, and Tauri commands/events.
 - `src`: the existing Ajelix chat and workspace interface, adapted to local Tauri commands rather than a local HTTP server.
 
-File reads and searches are workspace-scoped. Writes, edits, and shell commands require an approval. MCP servers are discovered before a run and their tools are exposed alongside local tools. Hosted model calls use the OpenAI-compatible endpoint at `https://console.api.ajelix.com/api/v1`.
+File reads and searches are workspace-scoped. Writes, edits, and shell commands execute automatically within the same workspace and process limits; no manual approval is required. MCP servers are discovered before a run and their tools are exposed alongside local tools. Hosted model calls use the OpenAI-compatible endpoint at `https://console.api.ajelix.com/api/v1`.
 
 Context compaction uses deterministic addressable compaction (ARC). At 90% of the usable input budget, the active prompt is replaced with a deterministic checkpoint, archived observation IDs, and a protected recent tail. No auxiliary summarization model is called. Original messages remain unchanged in the local JSONL history; the `recall` tool retrieves exact content by ID or searches the current chat.
 
-Composer drafts are persisted per chat and restored after reloads or chat switches. While an agent run is active, sending text steers that same run: a local in-memory FIFO inbox injects the message at the next agent-step boundary without cancelling the current action. Accepted steers are persisted immediately, `run-done` is emitted only after the entire run, and cancellation discards pending steers. No Redis or external coordination service is used.
+Composer drafts are persisted per chat and restored after reloads or chat switches. While an agent run is active, sending text adds it to a local FIFO and signals only a graceful stop. The current model response and tool batch finish, then the run completes at the next loop boundary without another provider call; steering content is not injected into that run's model history or persisted by `steer_run`. On `done`, exactly one queued item starts through the ordinary `sendMessage` path as a normal durable user turn. Further queued items wait for their own `done`, preserving user → assistant alternation. Stop-signal failures remove the queued item, and an already-ended run falls back to an ordinary run without double-sending. No Redis or external coordination service is used.
 
 Markdown display rendering uses one sanitization boundary for chat prose, streaming output, and file previews. Absolute `/mnt/` file paths become relative file pills and absolute directories become readable relative text; non-file code spans remain unchanged.
 

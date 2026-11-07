@@ -1,4 +1,3 @@
-pub mod approvals;
 pub mod auth;
 pub mod commands;
 pub mod engine_host;
@@ -93,7 +92,6 @@ pub fn run() {
             commands::cancel_run,
             commands::steer_run,
             commands::submit_tool_result,
-            commands::approval_resolve,
             preview::open_workspace_preview,
             preview::set_workspace_preview_bounds,
             preview::hide_workspace_preview,

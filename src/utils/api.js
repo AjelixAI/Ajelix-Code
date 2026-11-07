@@ -293,13 +293,19 @@ async function dispatch(path, init = {}) {
     }
     if (action === 'cancel') { await command('cancel_run', { chatId: agent }); return response(null, 204); }
     if (action === 'steer' && method === 'POST') {
-      await command('steer_run', { chatId: agent, content: body.content });
-      return response(null, 202);
+      try {
+        await command('steer_run', { chatId: agent, content: body.content });
+        return response({ status: 'steered' }, 202);
+      } catch (e) {
+        if (e?.message?.includes('no running task')) {
+          const accepted = await command('send_message', { request: {
+            chatId: agent, content: body.content, files: [],
+          } });
+          return response({ ...accepted, status: 'running' });
+        }
+        throw e;
+      }
     }
-  }
-  if (pathname === '/api/agent/approval') {
-    await command('approval_resolve', { request: body });
-    return response({ ok: true });
   }
   if (pathname === '/api/agent/tool-result') {
     await command('submit_tool_result', { request: body });

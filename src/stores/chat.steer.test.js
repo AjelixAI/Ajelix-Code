@@ -1,4 +1,5 @@
-// Active-run steering transport and server-echoed user rows.
+// Graceful steering: the active run receives only a stop signal while text
+// waits in the local FIFO. Each done drains one item as an ordinary user run.
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
@@ -6,6 +7,8 @@ import { createPinia, setActivePinia } from 'pinia';
 let store;
 let calls;
 let sources;
+let steerResponse;
+let historyMessages;
 
 class FakeEventSource {
   constructor(url) {
@@ -17,7 +20,7 @@ class FakeEventSource {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(handler);
   }
-  emit(type, data) {
+  emit(type, data = '{}') {
     for (const handler of this.listeners.get(type) || []) handler({ data });
   }
   close() {}
@@ -27,13 +30,24 @@ beforeEach(async () => {
   vi.resetModules();
   calls = [];
   sources = [];
+  steerResponse = { chatId: 'chat-1', status: 'steered' };
+  historyMessages = [];
   vi.stubGlobal('EventSource', FakeEventSource);
   vi.stubGlobal('fetch', vi.fn(async (url, init) => {
     calls.push({ url, init });
-    const body = url.includes('/messages')
-      ? { chatId: 'chat-1', runId: 'run-1' }
-      : { status: 'steered' };
-    return new Response(JSON.stringify(body), { status: 200 });
+    if (url.includes('/steer')) {
+      return new Response(JSON.stringify(steerResponse), { status: 202 });
+    }
+    if (url.includes('/messages')) {
+      return new Response(JSON.stringify({ chatId: 'chat-1', runId: 'run-1', status: 'running' }), { status: 202 });
+    }
+    if (url === '/api/chats/chat-1') {
+      return new Response(JSON.stringify({
+        id: 'chat-1', topic: 'Chat', messages: historyMessages,
+        isActive: true, hasMore: false, todos: [],
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
   }));
   vi.stubGlobal('crypto', {
     getRandomValues: () => new Uint8Array(16),
@@ -52,12 +66,16 @@ beforeEach(async () => {
 
 afterEach(() => vi.unstubAllGlobals());
 
-describe('chat.steer', () => {
-  it('POSTs trimmed text to the chat steering endpoint', async () => {
+describe('graceful steering queue', () => {
+  it('queues trimmed text and posts only the stop signal, without a premature user row', async () => {
     store.chatId = 'chat-1';
 
-    await store.steer('  use a different layout  ');
+    const result = await store.steer('  use a different layout  ');
 
+    expect(result).toMatchObject({ text: 'use a different layout', started: false });
+    expect(store.queuedMessages.map(q => q.text)).toEqual(['use a different layout']);
+    expect(store.messages).toHaveLength(0);
+    expect(calls.filter(call => call.url.includes('/messages'))).toHaveLength(0);
     const post = calls.find(call => call.url.includes('/steer'));
     expect(post).toBeTruthy();
     expect(post.url).toBe('/api/agent/chat-1/steer');
@@ -65,37 +83,84 @@ describe('chat.steer', () => {
     expect(JSON.parse(post.init.body)).toEqual({ content: 'use a different layout' });
   });
 
-  it('ignores empty messages', async () => {
+  it('ignores empty messages without queueing or posting', async () => {
     store.chatId = 'chat-1';
-    await store.steer('   ');
+
+    expect(await store.steer('   ')).toBeNull();
+
+    expect(store.queuedMessages).toHaveLength(0);
     expect(calls).toHaveLength(0);
   });
 
-  it('surfaces transport failure in the store error', async () => {
+  it('rolls back only its queued item and surfaces a stop-signal failure', async () => {
     store.chatId = 'chat-1';
+    store.queueFollowUp('keep this item');
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'boom' }), { status: 500 })));
 
-    await expect(store.steer('hello')).resolves.toBeUndefined();
+    expect(await store.steer('hello')).toBeNull();
+
+    expect(store.queuedMessages.map(q => q.text)).toEqual(['keep this item']);
+    expect(store.messages).toHaveLength(0);
     expect(store.error).toBe('boom');
   });
 
-  it('appends the complete supplied user_message row with steered=true', async () => {
+  it('attaches to an already-ended fallback run without double-sending', async () => {
     store.chatId = 'chat-1';
-    await store.sendMessage('start the run');
-    const source = sources.at(-1);
-    expect(source).toBeTruthy();
-    const supplied = {
-      id: 'server-steer-1',
-      role: 'user',
-      content: 'actually use the compact layout',
-      createdAt: 12345,
-      parentMessageId: 'server-parent-1',
-      version: null,
-    };
+    steerResponse = { chatId: 'chat-1', runId: 'run-fallback', status: 'running' };
+    historyMessages = [{
+      id: 'server-user-1', role: 'user', content: 'start now',
+      parentMessageId: null, createdAt: 1,
+    }];
 
-    source.emit('user_message', JSON.stringify(supplied));
+    const result = await store.steer('start now');
 
-    expect(store.messages.at(-1)).toEqual({ ...supplied, steered: true });
-    expect(store.messages.at(-1).id).toBe('server-steer-1');
+    expect(result).toMatchObject({ text: 'start now', started: true });
+    expect(store.queuedMessages).toHaveLength(0);
+    expect(calls.filter(call => call.url.includes('/messages'))).toHaveLength(0);
+    expect(calls.some(call => call.url === '/api/chats/chat-1')).toBe(true);
+    expect(store.messages.filter(m => m.role === 'user')).toHaveLength(1);
+    expect(store.messages[0].steered).toBeUndefined();
+    expect(sources).toHaveLength(1);
+    expect(store.isStreaming).toBe(true);
+  });
+
+  it('drains exactly one ordinary user item per done and preserves alternation', async () => {
+    store.chatId = 'chat-1';
+    store.queueFollowUp('first');
+    store.queueFollowUp('second');
+
+    await store.drainQueue();
+
+    expect(store.queuedMessages.map(q => q.text)).toEqual(['second']);
+    expect(store.messages.filter(m => m.role === 'user').map(m => m.content[0].text)).toEqual(['first']);
+    expect(store.messages[0].steered).toBeUndefined();
+    expect(store.isStreaming).toBe(true);
+    expect(JSON.parse(calls.find(call => call.url.includes('/messages')).init.body).steered).toBeUndefined();
+
+    // The same run cannot drain the next item; it waits for its own done.
+    await store.drainQueue();
+    expect(store.queuedMessages.map(q => q.text)).toEqual(['second']);
+    expect(store.messages.filter(m => m.role === 'user')).toHaveLength(1);
+
+    sources[0].emit('content', JSON.stringify({ content: 'answer one' }));
+    sources[0].emit('done');
+    await vi.waitFor(() => {
+      expect(sources).toHaveLength(2);
+      expect(store.queuedMessages).toHaveLength(0);
+    });
+    expect(store.messages.map(m => m.role)).toEqual(['user', 'assistant', 'user']);
+    expect(store.messages[2].content[0].text).toBe('second');
+    expect(store.isStreaming).toBe(true);
+
+    sources[1].emit('content', JSON.stringify({ content: 'answer two' }));
+    sources[1].emit('done');
+    await vi.waitFor(() => expect(store.currentPlaceholder).toBeNull());
+    expect(store.messages.map(m => m.role)).toEqual(['user', 'assistant', 'user', 'assistant']);
+    expect(store.messages.map(m => m.content)).toEqual([
+      [{ type: 'text', text: 'first' }],
+      'answer one',
+      [{ type: 'text', text: 'second' }],
+      'answer two',
+    ]);
   });
 });
