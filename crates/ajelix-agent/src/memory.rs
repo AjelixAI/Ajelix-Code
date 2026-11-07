@@ -264,16 +264,31 @@ impl BranchResolver {
                 break;
             }
             chain.push(message);
-            match message.parent_message_id {
-                None => break,
-                Some(parent) => {
-                    current = by_id.get(&parent).copied();
-                    // Missing parent: fail soft and retain the reachable tail.
-                    if current.is_none() {
-                        break;
-                    }
-                }
+            let Some(parent_id) = message.parent_message_id else {
+                break;
+            };
+            let Some(parent) = by_id.get(&parent_id).copied() else {
+                // Missing parent: fail soft and retain the reachable tail.
+                break;
+            };
+            // A versioned resend replaces its unversioned slot root. Skip the
+            // root row and continue from its parent so only the selected version
+            // and earlier turns enter the model prompt.
+            if message.role == "user"
+                && message.version.is_some()
+                && parent.role == "user"
+                && parent.version.is_none()
+            {
+                let Some(above_id) = parent.parent_message_id else {
+                    break;
+                };
+                let Some(above) = by_id.get(&above_id).copied() else {
+                    break;
+                };
+                current = Some(above);
+                continue;
             }
+            current = Some(parent);
         }
 
         // Legacy multi-root chats: earlier parentless user threads and their
