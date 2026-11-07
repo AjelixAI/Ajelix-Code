@@ -317,6 +317,22 @@ impl BranchResolver {
             }
         }
 
+        // A retry starts at the unversioned slot root even though a version
+        // sibling supersedes it. Drop that root before folding run rows so its
+        // question and answer are not stacked beside the retry branch.
+        let replaced_root = chain.first().is_some_and(|root| {
+            root.role == "user"
+                && root.version.is_none()
+                && all.iter().any(|message| {
+                    message.role == "user"
+                        && message.version.is_some()
+                        && message.parent_message_id == Some(root.id)
+                })
+        });
+        if replaced_root {
+            chain.remove(0);
+        }
+
         let chain_user_ids = chain
             .iter()
             .filter(|message| message.role == "user")

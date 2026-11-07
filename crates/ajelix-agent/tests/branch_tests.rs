@@ -129,3 +129,50 @@ async fn selected_version_preserves_turns_above_the_replaced_root() {
     assert_eq!(user_texts, vec!["earlier", "replacement", "next"]);
     assert!(!result.messages.iter().any(|message| message.id == root.id));
 }
+
+#[tokio::test]
+async fn retry_from_slot_root_does_not_duplicate_the_question() {
+    let store = Arc::new(InMemoryMessageStore::new(Tokenizer::default()));
+    let resolver = BranchResolver::new(store.clone());
+    let chat_id = Uuid::new_v4();
+    let at = Utc::now();
+    let question = "what are previous messages?";
+
+    let root = user(question, None, None, at - Duration::seconds(30));
+    let root_reply = assistant("first answer", root.id, at - Duration::seconds(29));
+    let retry = user(question, Some(root.id), Some(1), at - Duration::seconds(20));
+    let retry_reply = assistant("retry answer", retry.id, at - Duration::seconds(19));
+    store
+        .save_messages(
+            "user",
+            chat_id,
+            vec![root.clone(), root_reply.clone(), retry.clone(), retry_reply],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Production resolves at the slot root before appending the new retry row.
+    let mut result = resolver
+        .resolve("user", chat_id, Some(root.id), CancellationToken::new())
+        .await
+        .unwrap();
+    result
+        .messages
+        .push(user(question, Some(root.id), Some(2), at));
+
+    let question_count = result
+        .messages
+        .iter()
+        .filter(|message| {
+            message.role == "user" && message.content_as_display_text().as_deref() == Some(question)
+        })
+        .count();
+    assert_eq!(question_count, 1);
+    assert!(!result.messages.iter().any(|message| message.id == root.id));
+    assert!(!result
+        .messages
+        .iter()
+        .any(|message| message.id == root_reply.id));
+    assert!(!result.messages.iter().any(|message| message.id == retry.id));
+}
