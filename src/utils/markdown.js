@@ -53,6 +53,28 @@ export function artifactMetaOf(a) {
 }
 
 
+// ── THE display seam ───────────────────────────────────────────────────────
+// Model text → user text. Every markdown surface renders through this so a
+// new surface cannot forget the sandbox-path handling.
+//
+// Order matters:
+//   demoteLatexFences      fenced ```latex → $$ so KaTeX claims it
+//   defuseFilenameAutolinks bare "x.md" → `x.md` ('.md' is a real TLD)
+//   wrapWorkspacePaths     paths → <file-pill> / clean names
+//   hoistArtifacts         large html/svg/mermaid fences → artifact chips
+export function forDisplay(raw) {
+  return hoistArtifacts(wrapWorkspacePaths(defuseFilenameAutolinks(demoteLatexFences(raw || '')), true));
+}
+
+// Fenced ```latex blocks: models often emit math this way, but a code fence
+// renders as CODE — the user wants the math. Rewrite to $$ delimiters before
+// parsing so KaTeX picks it up.
+export function demoteLatexFences(raw) {
+  if (!raw || !raw.includes('```')) return raw;
+  return raw.replace(/(^|\n) {0,3}```\s*(latex|tex|math)\b[^\n]*\n([\s\S]*?)\n {0,3}```(?=\n|$)/gi,
+    (_, pre, _lang, body) => pre + "$$\n" + body + "\n$$");
+}
+
 // ── text-level transforms applied BEFORE the parser (StreamingMarkdown) ──
 
 // GFM autolink-literal defusal: the parser turns bare prose filenames like
@@ -116,6 +138,10 @@ const WS_ANY_PATH_RE = new RegExp(
 // A backticked span is a workspace file when it is a bare filename (or a
 // dir/name.png-style relative path) with a known extension.
 const BT_FILE_RE = new RegExp("^(" + WS_REL_BODY + ")$");
+// Absolute /mnt/… paths are unambiguous, so backticked ones become pills
+// regardless of extension. Trailing-slash paths are directories instead.
+const BT_ABS_PATH_RE = /^\/mnt\/(?!\/)[^`]*$/;
+const BT_DIR_RE = /^\/mnt\/(?!\/)[^`]*\/$/;
 // A markdown-link TARGET is a workspace file when it is an absolute /mnt/…
 // path or a bare workspace-relative path — no scheme, no host: scheme-relative
 // //host/… and absolute URLs stay links.
@@ -143,17 +169,25 @@ function safeDecode(p) {
 function escapeLabel(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
-export function wrapWorkspacePaths(raw) {
+export function wrapWorkspacePaths(raw, forUser = false) {
   const fname = (p) => safeDecode(p).replace(/\\/g, '/').replace('/mnt/workspace/', '').replace('/mnt/', '');
-  const base = (p) => fname(p).split('/').pop();
+  // Strip trailing slashes before splitting so directories cannot produce an
+  // empty basename. Directories are readable relative text, not preview pills.
+  const base = (p) => fname(p).replace(/\/+$/, '').split('/').pop() || fname(p).replace(/\/+$/, '');
+  const isDir = (p) => /\/$/.test(p);
+  const cleanDir = (p) => '`' + escapeLabel(fname(p).replace(/\/+$/, '')) + '/`';
+  // Display surfaces keep the sandbox prefix out of pill attributes as well
+  // as labels. Direct wrapWorkspacePaths callers retain the original target.
+  const displayPath = (p) => p.replace(/^\/mnt\/workspace\//, '').replace(/^\/mnt\//, '');
   const pill = (p, label) => {
+    if (isDir(p)) return cleanDir(p);
     const kind = kindOf(base(p));
-    // NOTE: the path ATTRIBUTE keeps the raw match (quotes are excluded
-    // from every match charset, so no attr breakout is possible; FilePill
-    // decodes it itself). Only the LABEL is escaped — escaping the attr
-    // would let WS_REL_PATH_RE re-match the %xx escapes it introduces and
-    // nest pills inside the tag (verified by probe).
-    return `<file-pill path="${p}" kind="${kind}" accent="${TINT_HEX[kind] || TINT_HEX.file}">${escapeLabel(label)}</file-pill>`;
+    // NOTE: direct transform callers keep the raw path attribute (quotes are
+    // excluded from every match charset, so no attr breakout is possible;
+    // FilePill decodes it itself). Only the LABEL is escaped — escaping the
+    // attr would let WS_REL_PATH_RE re-match the %xx escapes it introduces
+    // and nest pills inside the tag (verified by probe).
+    return `<file-pill path="${forUser ? displayPath(p) : p}" kind="${kind}" accent="${TINT_HEX[kind] || TINT_HEX.file}">${escapeLabel(label)}</file-pill>`;
   };
   return raw.split(/(\[[^\]]*\]\([^()]*(?:\([^)]*\)[^()]*)*\)|`[^`]*`|"[^"]*"|https?:\/\/[^\s)\]"'<>]+)/).map(seg => {
     // Backticked bare filename → pill (shape 3). Quotes and BARE URLs stay
@@ -161,8 +195,18 @@ export function wrapWorkspacePaths(raw) {
     // https://host/?path=/mnt/workspace/x.csv — and pilling inside it
     // would corrupt the link markup).
     const bt = /^`([^`]*)`$/.exec(seg);
-    if (bt && BT_FILE_RE.test(bt[1])) return pill(bt[1], base(bt[1]));
-    if (/^(`|"|https?:\/\/)/.test(seg)) return seg;
+    if (bt) {
+      const inner = bt[1];
+      if (BT_ABS_PATH_RE.test(inner)) {
+        if (BT_DIR_RE.test(inner)) return cleanDir(inner);
+        return pill(inner, base(inner));
+      }
+      if (BT_FILE_RE.test(inner)) return pill(inner, base(inner));
+      // Commands and other non-file code spans stay verbatim, even when the
+      // command itself mentions /mnt/.
+      return seg;
+    }
+    if (/^("|https?:\/\/)/.test(seg)) return seg;
     // Markdown LINK segment (shape 4). The model wraps generated files in
     // links ([name.xlsx](/mnt/workspace/…)); left as anchors they render the
     // external-link affordance + the 'Open external link?' confirm for a

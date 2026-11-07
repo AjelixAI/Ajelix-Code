@@ -179,10 +179,8 @@ async function startCreate() {
 }
 
 // run to the agent with an instruction to execute them in order. While a
-// run is already streaming the instruction queues as a follow-up (the
-// server drains it when the current turn ends). Todo seeding skips when a
-// run is active — a streaming run owns its todo list; the queued directive
-// still executes after it.
+// run is already streaming the instruction steers it at the next tool boundary.
+// Todo seeding skips when a run is active — that run owns its todo list.
 async function play(p) {
   const pid = projectId.value;
   if (!pid || busy.value) return;
@@ -198,8 +196,8 @@ async function play(p) {
     }
     const text = `[PLAYBOOK_PLAY] Play the playbook "${p.name}".`;
     if (chat.isStreaming) {
-      const queued = chat.queueFollowUp(text);
-      if (!queued) throw new Error('The agent is busy — try again when the current reply finishes.');
+      // Steer the live run: the directive lands at the next tool boundary.
+      await chat.steer(text);
     } else {
       await chat.sendMessage(text);
     }

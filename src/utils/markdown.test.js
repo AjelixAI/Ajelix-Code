@@ -205,3 +205,48 @@ describe('wrapWorkspacePaths: security hardening (audit round)', () => {
     expect(out.match(/<\/file-pill>/g)).toHaveLength(2);
   });
 });
+
+// ── Sandbox-path leakage (reported 2026-11-07) ─────────────────────────────
+// The display invariant: covered file and directory shapes never expose the
+// sandbox prefix, while genuine non-file code spans remain untouched.
+describe('workspace path leakage', () => {
+  const w = () => import('./markdown.js').then(m => m.wrapWorkspacePaths);
+
+  it('pills a backticked absolute file path', async () => {
+    const f = await w();
+    const out = f('Manifest: `/mnt/workspace/app/manifest.json`');
+    expect(out).toContain('<file-pill path="/mnt/workspace/app/manifest.json"');
+    expect(out).toContain('>manifest.json</file-pill>');
+  });
+
+  it('renders a backticked absolute directory as a clean name, not a raw path', async () => {
+    const f = await w();
+    const out = f('- **Location:** `/mnt/workspace/ajelix-ai-web/`');
+    expect(out).not.toContain('/mnt/');
+    expect(out).toBe('- **Location:** `ajelix-ai-web/`');
+  });
+
+  it('renders a prose absolute directory as a clean name, never an empty pill', async () => {
+    const f = await w();
+    const out = f('- **Location:** /mnt/workspace/ajelix-ai-web/');
+    expect(out).not.toContain('/mnt/');
+    expect(out).not.toContain('<file-pill');
+    expect(out).toContain('ajelix-ai-web/');
+  });
+
+  it('leaves genuine non-file backticks alone', async () => {
+    const f = await w();
+    expect(f('Run `bash ls /mnt/` first')).toBe('Run `bash ls /mnt/` first');
+    expect(f('Code: `console.log(x)`')).toBe('Code: `console.log(x)`');
+  });
+
+  it('forDisplay — the one seam — removes the sandbox prefix from every shape', async () => {
+    const { forDisplay } = await import('./markdown.js');
+    const src = [
+      '- **Location:** `/mnt/workspace/ajelix-ai-web/`',
+      'Manifest: `/mnt/workspace/ajelix-ai-web/manifest.json`',
+      'See /mnt/workspace/report.xlsx',
+    ].join('\n');
+    expect(forDisplay(src).text).not.toContain('/mnt/');
+  });
+});

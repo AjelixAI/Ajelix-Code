@@ -222,6 +222,14 @@ watch(() => chat.chatId, () => {
 });
 // Discrete structure changes (finalized rows, tool cards, page loads) snap.
 watch(() => chat.messages.length, () => nextTick(scrollToBottom));
+// Sending or steering is explicit intent to see the new turn, even after
+// reading older messages. Re-arm as the supplied user row is appended.
+watch(() => chat.messages.length, (now, before) => {
+  if (now > before && chat.messages[now - 1]?.role === 'user') {
+    userScrolledUp.value = false;
+    stick.value = true;
+  }
+});
 onMounted(() => nextTick(scrollToBottom));
 </script>
 
@@ -239,12 +247,10 @@ onMounted(() => nextTick(scrollToBottom));
          the scroll container itself would scroll away with the content). -->
     <div class="relative flex-1 min-h-0">
       <div ref="scroller" class="absolute inset-0 overflow-y-auto" @scroll.passive="onScroll" @wheel.passive="onUserIntent" @touchstart.passive="onTouchStart" @touchmove.passive="onUserIntent" @keydown="onUserIntent">
-        <div class="max-w-2xl mx-auto py-6 px-4 space-y-6">
-          <div class="conversation-swap">
-            <template v-for="row in displayRows" :key="row.id">
-              <ChatMessageRow :msg="row.m" :live-streaming="chat.isStreaming" @zoom="lightboxSrc = $event" />
-            </template>
-          </div>
+        <div class="max-w-2xl mx-auto py-6 px-4 conversation-rows">
+          <template v-for="row in displayRows" :key="row.id">
+            <ChatMessageRow :msg="row.m" :live-streaming="chat.isStreaming" @zoom="lightboxSrc = $event" />
+          </template>
         </div>
       </div>
             <!-- Jump-to-latest FAB: bare arrow while NOT streaming; while the agent
@@ -330,6 +336,14 @@ onMounted(() => nextTick(scrollToBottom));
 </template>
 
 <style>
+  /* Rows are direct children, so turn boundaries and answer interiors can
+     have distinct rhythm instead of one ineffective wrapper-level gap. */
+  .conversation-rows > .msg-row + .msg-row { margin-top: .75rem; }
+  .conversation-rows > .row-user + .msg-row { margin-top: 2rem; }
+  .conversation-rows > .row-user + .row-assistant { margin-top: .875rem; }
+  .conversation-rows > .row-assistant + .row-assistant { margin-top: .5rem; }
+  .conversation-rows > .row-assistant + .row-user { margin-top: 1.75rem; }
+
   /* RESTORED chat-switch loading bar: hairline overlay at the column top.
      Absolute → no layout shift; purple fill via token. */
   .chat-load-wrap { position: absolute; top: 0; left: 0; right: 0; z-index: 20; pointer-events: none; }

@@ -14,7 +14,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Markdown } from 'vue-stream-markdown';
 import { smComponents as components, smHardenOptions as hardenOptions, smExtensions as extensions, smUiComponents } from '../utils/smConfig.js';
-import { hoistArtifacts, wrapWorkspacePaths, defuseFilenameAutolinks } from '../utils/markdown.js';
+import { forDisplay } from '../utils/markdown.js';
 
 // Stranded teleported overlays: the table-view dropdown (CSV/TSV/Markdown)
 // teleports to <body> with absolute page coordinates and can fail to dismiss
@@ -52,14 +52,6 @@ const props = defineProps({
   live: { type: Boolean, default: false },
 });
 const hoistRef = ref({ text: '', keys: [] });
-// Fenced ```latex blocks: models often emit math this way, but a code
-// fence renders as CODE — the user wants the math. Rewrite the fence to
-// $$ delimiters before parsing so KaTeX picks it up.
-function demoteLatexFences(raw) {
-  if (!raw || !raw.includes('```')) return raw;
-  return raw.replace(/(^|\n) {0,3}```\s*(latex|tex|math)\b[^\n]*\n([\s\S]*?)\n {0,3}```(?=\n|$)/gi,
-    (_, pre, _lang, body) => pre + "$$\n" + body + "\n$$");
-}
 
 // Frame-aligned coalescing (the header comment promised this — the code
 // didn't have it): while LIVE (streaming), SSE content events arrive 30-60/s
@@ -86,7 +78,7 @@ function runTransform() {
   lastRunAt = performance.now();
   const src = pendingSrc;
   pendingSrc = null;
-  hoistRef.value = hoistArtifacts(wrapWorkspacePaths(defuseFilenameAutolinks(demoteLatexFences(src || ''))));
+  hoistRef.value = forDisplay(src);
 }
 watch(() => props.markdown, (src) => {
   pendingSrc = src;

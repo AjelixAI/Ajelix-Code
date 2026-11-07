@@ -28,6 +28,7 @@ vi.mock('../utils/api.js', () => ({
 
 beforeEach(() => {
   setActivePinia(createPinia());
+  localStorage.clear();
   document.body.innerHTML = '';
   vi.clearAllMocks();
 });

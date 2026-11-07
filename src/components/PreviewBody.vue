@@ -19,6 +19,7 @@ import WsIcon from '../ui/WsIcon.vue';
 import { Markdown } from 'vue-stream-markdown';
 import { smComponents, smHardenOptions, smExtensions, smUiComponents } from '../utils/smConfig.js';
 import { highlightSource } from '../utils/highlight.js';
+import { forDisplay } from '../utils/markdown.js';
 import DOMPurify from 'dompurify';
 import CsvGrid from './CsvGrid.vue';
 
@@ -78,7 +79,10 @@ const isSvg    = computed(() => resolvedType.value === 'svg');
 // Wrap a bare mermaid file in a fence so the md pipeline emits the element the
 // renderer expects. Markdown files already carry their own fences — untouched.
 const mdSource = computed(() => {
-  if (isMd.value) return props.content;
+  // Markdown files use the same display boundary as chat prose, including
+  // workspace-path pills and clean relative directory names. Mermaid keeps
+  // its own fence handling below; native previews are unchanged.
+  if (isMd.value) return forDisplay(props.content).text;
   if (!isMermaid.value) return props.content;
   const body = props.content ?? '';
   // Already fenced (someone pasted a full block): don't double-wrap.

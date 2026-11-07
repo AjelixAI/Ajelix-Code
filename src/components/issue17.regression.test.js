@@ -1,6 +1,6 @@
-// Regression tests for issue 17 (two client HIGHs):
-//   1. Follow-up queue overflow must NEVER silently discard the typed
-//      message — the composer restores the text and toasts the overflow warning.
+// Regression tests for composer streaming sends and attachment failures:
+//   1. Text steers the live run immediately (legacy queued items are untouched);
+//      attachment sends still refuse and preserve the typed text.
 //   2. A failed non-image attachment upload must NOT silently vanish from
 //      the sent message — takeForSend re-stages the failed entry (red
 //      "upload failed" chip) instead of clearing it with the staging area.
@@ -24,6 +24,7 @@ function toastCapture() {
 
 beforeEach(() => {
   setActivePinia(createPinia());
+  localStorage.clear();
   document.body.innerHTML = '';
   vi.clearAllMocks();
 });
@@ -53,53 +54,66 @@ function mountComposer(capture) {
   });
 }
 
-describe('follow-up queue overflow (issue 17, HIGH #1)', () => {
-  it('at MAX_QUEUED the text is restored in the composer, not discarded', async () => {
-    const chat = useChatStore();
-    for (let i = 0; i < chat.MAX_QUEUED; i++) chat.queueFollowUp(`queued ${i}`);
-    expect(chat.queuedMessages.length).toBe(chat.MAX_QUEUED);
-    chat.isStreaming = true;   // queue path is only reachable while a run streams
-
-    const wrapper = mountComposer();
-    await typeInto(wrapper, 'this one must survive');
-    await pressEnter(wrapper);
-
-    // NOT queued…
-    expect(chat.queuedMessages.length).toBe(chat.MAX_QUEUED);
-    expect(chat.queuedMessages.some(q => q.text === 'this one must survive')).toBe(false);
-    // …and NOT lost: the text is back in the composer.
-    expect(wrapper.find('textarea').element.value).toBe('this one must survive');
-  });
-
-  it('a full queue toasts a warning explaining why the message was kept', async () => {
+describe('streaming composer steering', () => {
+  it('steers immediately even when the legacy secondary queue is full', async () => {
     const chat = useChatStore();
     for (let i = 0; i < chat.MAX_QUEUED; i++) chat.queueFollowUp(`queued ${i}`);
     chat.isStreaming = true;
+    chat.steer = vi.fn().mockResolvedValue(undefined);
+
+    const wrapper = mountComposer();
+    await typeInto(wrapper, 'change course now');
+    await pressEnter(wrapper);
+
+    expect(chat.steer).toHaveBeenCalledWith('change course now');
+    expect(chat.queuedMessages).toHaveLength(chat.MAX_QUEUED);
+    expect(wrapper.find('textarea').element.value).toBe('');
+  });
+
+  it('announces steering instead of promising a delayed queued send', async () => {
+    const chat = useChatStore();
+    chat.isStreaming = true;
+    chat.steer = vi.fn().mockResolvedValue(undefined);
     const capture = toastCapture();
 
     const wrapper = mountComposer(capture);
-    await typeInto(wrapper, 'overflow message');
+    await typeInto(wrapper, 'use the other approach');
     await pressEnter(wrapper);
 
-    const warn = capture.calls.find(t => t.summary === 'Too many messages waiting');
-    expect(warn).toBeTruthy();
-    expect(warn.severity).toBe('warn');
-    expect(warn.detail).toContain('10');
+    const notice = capture.calls.find(t => t.summary === 'Steering');
+    expect(notice).toBeTruthy();
+    expect(notice.detail).toContain('current action');
+    expect(capture.calls.some(t => t.summary === 'Message saved')).toBe(false);
   });
 
-  it('below the cap a follow-up still queues with the info toast (no regression)', async () => {
+  it('does not alter legacy queued messages used by secondary paths', async () => {
     const chat = useChatStore();
     chat.queueFollowUp('earlier');
     chat.isStreaming = true;
-    const capture = toastCapture();
+    chat.steer = vi.fn().mockResolvedValue(undefined);
 
-    const wrapper = mountComposer(capture);
+    const wrapper = mountComposer();
     await typeInto(wrapper, 'later message');
     await pressEnter(wrapper);
 
-    expect(chat.queuedMessages.length).toBe(2);
-    expect(chat.queuedMessages[1].text).toBe('later message');
-    expect(capture.calls.find(t => t.summary === 'Message saved')).toBeTruthy();
+    expect(chat.steer).toHaveBeenCalledWith('later message');
+    expect(chat.queuedMessages.map(q => q.text)).toEqual(['earlier']);
+  });
+
+  it('refuses attachment steers and keeps the typed text', async () => {
+    const chat = useChatStore();
+    chat.isStreaming = true;
+    chat.steer = vi.fn();
+    chat.pendingFiles.push({ filename: 'data.csv', previewUrl: 'blob:data' });
+    const capture = toastCapture();
+
+    const wrapper = mountComposer(capture);
+    await typeInto(wrapper, 'analyze this attachment');
+    await pressEnter(wrapper);
+
+    expect(chat.steer).not.toHaveBeenCalled();
+    expect(wrapper.find('textarea').element.value).toBe('analyze this attachment');
+    expect(capture.calls.some(t => t.summary === 'Still streaming')).toBe(true);
   });
 });
 

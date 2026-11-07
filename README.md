@@ -36,6 +36,10 @@ File reads and searches are workspace-scoped. Writes, edits, and shell commands 
 
 Context compaction uses deterministic addressable compaction (ARC). At 90% of the usable input budget, the active prompt is replaced with a deterministic checkpoint, archived observation IDs, and a protected recent tail. No auxiliary summarization model is called. Original messages remain unchanged in the local JSONL history; the `recall` tool retrieves exact content by ID or searches the current chat.
 
+Composer drafts are persisted per chat and restored after reloads or chat switches. While an agent run is active, sending text steers that same run: a local in-memory FIFO inbox injects the message at the next agent-step boundary without cancelling the current action. Accepted steers are persisted immediately, `run-done` is emitted only after the entire run, and cancellation discards pending steers. No Redis or external coordination service is used.
+
+Markdown display rendering uses one sanitization boundary for chat prose, streaming output, and file previews. Absolute `/mnt/` file paths become relative file pills and absolute directories become readable relative text; non-file code spans remain unchanged.
+
 ## Local data
 
 On Windows, application data is stored under `%APPDATA%\com.ajelix.desktop`:

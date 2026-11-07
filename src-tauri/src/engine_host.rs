@@ -20,6 +20,7 @@ use ajelix_agent::resilience::{
     DefaultResiliencePipeline, ProviderCircuitBreakerRegistry, ResilienceOptions,
 };
 use ajelix_agent::response::{AgentResponseUpdate, UpdateType};
+use ajelix_agent::steering::SteeringInbox;
 use ajelix_agent::tools::{
     execute_proxy_tool, AgentTool, DynamicDescriptionTool, EmitSseEvent, ToolExecutionContext,
     ToolExecutor, ToolRegistry, ToolRequestRegistry, ToolResult,
@@ -33,7 +34,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -84,11 +85,12 @@ pub struct ApprovalResolveRequest {
 
 struct RunControl {
     cancellation: Mutex<CancellationToken>,
-    steering: mpsc::UnboundedSender<String>,
+    steering: Arc<SteeringInbox>,
 }
 
 #[derive(Clone)]
 struct RunHandle {
+    run_id: String,
     control: Arc<RunControl>,
 }
 
@@ -153,10 +155,9 @@ impl EngineHost {
         });
         let run_id = Uuid::new_v4().to_string();
         let cancellation = CancellationToken::new();
-        let (steering, steering_rx) = mpsc::unbounded_channel();
         let control = Arc::new(RunControl {
             cancellation: Mutex::new(cancellation.clone()),
-            steering,
+            steering: Arc::new(SteeringInbox::new()),
         });
         // Run registration happens only after every attachment is admitted.
         let parent = request
@@ -211,6 +212,7 @@ impl EngineHost {
         self.runs.lock().await.insert(
             chat.id.clone(),
             RunHandle {
+                run_id: run_id.clone(),
                 control: control.clone(),
             },
         );
@@ -230,7 +232,6 @@ impl EngineHost {
                 provider_settings,
                 account,
                 control,
-                steering_rx,
             )
             .await;
         });
@@ -245,11 +246,12 @@ impl EngineHost {
             .get(chat_id)
             .cloned()
             .ok_or_else(|| error("no running task for this chat"))?;
+        handle.control.steering.clear().await;
         handle.control.cancellation.lock().await.cancel();
         self.wait_for_run_removal(chat_id).await
     }
 
-    pub async fn steer_run(&self, chat_id: &str, content: &str) -> Result<()> {
+    pub async fn steer_run(&self, app: &AppHandle, chat_id: &str, content: &str) -> Result<()> {
         let text = content.trim();
         if text.is_empty() {
             return Err(error("steering content cannot be empty"));
@@ -261,12 +263,26 @@ impl EngineHost {
             .get(chat_id)
             .cloned()
             .ok_or_else(|| error("no running task for this chat"))?;
-        handle
-            .control
-            .steering
-            .send(text.to_owned())
-            .map_err(|_| error("the task is no longer running"))?;
-        handle.control.cancellation.lock().await.cancel();
+        if handle.control.cancellation.lock().await.is_cancelled() {
+            return Err(error("the task is stopping and cannot be steered"));
+        }
+        let chat = self.storage.find_chat(chat_id)?;
+        let user = AgentMessage::user(text);
+        let mut row = agent_to_chat(&self.workspace, &chat.project_id, &user);
+        if let Some(metadata) = row.metadata.as_mut() {
+            metadata["steered"] = Value::Bool(true);
+        }
+        self.storage.append_message(chat_id, &row)?;
+        emit_run_event(
+            app,
+            &self.storage,
+            &handle.run_id,
+            chat_id,
+            "user_message".into(),
+            serde_json::to_value(&row)?,
+        )
+        .await;
+        handle.control.steering.push(user).await;
         Ok(())
     }
 
@@ -368,7 +384,6 @@ impl EngineHost {
         provider_settings: crate::auth::ProviderSettings,
         account: Account,
         control: Arc<RunControl>,
-        mut steering: mpsc::UnboundedReceiver<String>,
     ) {
         let project_id = Uuid::parse_str(&chat.project_id).unwrap_or_else(|_| Uuid::new_v4());
         let chat_id = Uuid::parse_str(&chat.id).unwrap_or_else(|_| Uuid::new_v4());
@@ -476,6 +491,7 @@ impl EngineHost {
             project_id,
             model,
             current_agent_id: Some(definition.id),
+            steering: Some(control.steering.clone()),
             ..AgentRunContext::default()
         };
         let mut message = first_message;
@@ -487,7 +503,7 @@ impl EngineHost {
                 base_context.clone(),
             );
             let cancellation = control.cancellation.lock().await.clone();
-            let updates = agent.run_streaming_from_store(message, context, cancellation.clone());
+            let updates = agent.run_streaming_from_store(message, context, cancellation);
             forward_updates(
                 &app,
                 &self.storage,
@@ -497,17 +513,17 @@ impl EngineHost {
                 &definition.name,
             )
             .await;
-            match steering.try_recv() {
-                Ok(text) => {
-                    let next = CancellationToken::new();
-                    *control.cancellation.lock().await = next;
-                    message = AgentMessage::user(text);
-                    continue;
-                }
-                Err(_) => break,
-            }
+            // A steer claimed by the agent loop never reaches this fallback. If
+            // it arrived after the final step, continue in a follow-up turn but
+            // keep the same run and event subscription alive.
+            let pending = control.steering.claim().await;
+            let Some(next) = pending.into_iter().next() else {
+                break;
+            };
+            message = next;
         }
         self.finish_run(&run_id, &chat.id).await;
+        let _ = app.emit("run-done", json!({"runId": run_id, "chatId": chat.id}));
     }
 
     fn run_context(
@@ -1546,7 +1562,6 @@ async fn forward_updates(
         }
     }
     flush_stream_buffer(app, storage, run_id, chat_id, &mut buffered).await;
-    let _ = app.emit("run-done", json!({"runId": run_id, "chatId": chat_id}));
 }
 
 async fn flush_stream_buffer(

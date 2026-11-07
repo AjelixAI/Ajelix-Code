@@ -92,4 +92,22 @@ describe('message retry with stored attachments', () => {
       ],
     });
   });
+
+  it('steers save-as-playbook directives during an active run', async () => {
+    const chat = useChatStore();
+    chat.isStreaming = true;
+    chat.steer = vi.fn();
+    chat.sendMessage = vi.fn();
+    const original = { id: 'a-steer', role: 'assistant', content: 'completed workflow' };
+    chat.messages = [original];
+    const wrapper = mount(MessageActions, {
+      props: { msg: original, variant: 'assistant' },
+      global: { plugins: [ToastService], stubs: { Teleport: true } },
+    });
+
+    await wrapper.find('button[aria-label="Save the full workflow as a reusable playbook"]').trigger('click');
+
+    expect(chat.steer).toHaveBeenCalledWith(expect.stringContaining('[PLAYBOOK_CREATE]'));
+    expect(chat.sendMessage).not.toHaveBeenCalled();
+  });
 });

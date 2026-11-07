@@ -36,7 +36,7 @@ describe('file chip → preview delegation', () => {
 
     const chip = wrapper.find('.file-pill-inline[data-file-path]');
     expect(chip.exists()).toBe(true);
-    expect(chip.attributes('data-file-path')).toBe('/mnt/workspace/report.csv');
+    expect(chip.attributes('data-file-path')).toBe('report.csv');
 
     await chip.trigger('click');
     await nextTick();

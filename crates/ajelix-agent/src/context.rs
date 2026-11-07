@@ -1,5 +1,6 @@
 use crate::defaults;
 use crate::observer::LlmCallObserver;
+use crate::steering::SteeringInbox;
 use crate::tools::AgentTool;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
@@ -156,6 +157,7 @@ pub struct AgentRunContext {
     pub total_cached_tokens: u64,
     pub started_at: DateTime<Utc>,
     pub llm_observer: Option<Arc<dyn LlmCallObserver>>,
+    pub steering: Option<Arc<SteeringInbox>>,
 }
 
 impl fmt::Debug for AgentRunContext {
@@ -169,6 +171,7 @@ impl fmt::Debug for AgentRunContext {
             .field("max_context_tokens", &self.max_context_tokens)
             .field("current_agent_id", &self.current_agent_id)
             .field("state", &self.state)
+            .field("steering", &self.steering)
             .finish_non_exhaustive()
     }
 }
@@ -200,6 +203,7 @@ impl Default for AgentRunContext {
             total_cached_tokens: 0,
             started_at: Utc::now(),
             llm_observer: None,
+            steering: None,
         }
     }
 }

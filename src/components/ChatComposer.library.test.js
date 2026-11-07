@@ -29,7 +29,7 @@ vi.mock('../composables/usePromptLibrary.js', async (orig) => {
 
 describe('slash-reactive prompt library (full chain)', () => {
   let pinia;
-  beforeEach(() => { pinia = createPinia(); setActivePinia(pinia); document.body.innerHTML = ''; });
+  beforeEach(() => { pinia = createPinia(); setActivePinia(pinia); localStorage.clear(); document.body.innerHTML = ''; });
 
   function mountComposer() {
     return mount(ChatComposer, { props: { disabled: false }, global: { plugins: [pinia, ToastService, ConfirmationService] } });

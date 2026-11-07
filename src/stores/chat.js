@@ -355,6 +355,16 @@ export const useChatStore = defineStore('chat', () => {
       draft = session.draft;
     }
     resetStallClockFor(sessionChatId, draft);
+    if (eventType === 'user_message') {
+      // The host persists an accepted steer before echoing its complete desktop
+      // ChatMessage row. Keep the supplied identity and threading metadata.
+      try {
+        const row = JSON.parse(raw);
+        if (row && typeof row === 'object' && !Array.isArray(row)) {
+          draft.messages.value = [...draft.messages.value, { ...row, role: 'user', steered: true }];
+        }
+      } catch { /* malformed events are ignored by the normal reducer too */ }
+    }
     // Pure state machine (utils/stream.js) — the [DONE] marker routes to
     // transport teardown; every other event mutates THAT session's draft.
     const outcome = stream.handleStreamEvent(draft, eventType, raw, {
@@ -693,6 +703,20 @@ export const useChatStore = defineStore('chat', () => {
     return row;
   }
 
+  /** Send text into the currently executing run at its next tool boundary. */
+  async function steer(text) {
+    const content = (text || '').trim();
+    if (!content) return;
+    try {
+      await apiFetch(`/api/agent/${encodeURIComponent(chatId.value)}/steer`, {
+        method: 'POST',
+        body: { content },
+      });
+    } catch (e) {
+      error.value = friendlyError(e, 'Could not steer the active run — please try again.');
+    }
+  }
+
   async function sendMessage(text, opts = {}) {
     // EDIT-RESEND (B2C saveEdit embeddings): forks a branch from the edited
     // message instead of appending a new top-level message.
@@ -945,7 +969,7 @@ export const useChatStore = defineStore('chat', () => {
     }
     // RunEvents.cs contract — ALL event types the agent may emit (adding names
     // here is required when a new run event lands; the switch tolerates extras).
-    for (const ev of ['content','reasoning','message_start','message_complete','tool_executing','tool_complete','tool_call_delta','tool_request','turn_complete','loop_complete','retrying','agent_handoff','topic','todo_updated','playbooks_changed','knowledgebases_changed','error','cancelled','run_timeout','stream_reset','heartbeat']) {
+    for (const ev of ['content','reasoning','message_start','message_complete','tool_executing','tool_complete','tool_call_delta','tool_request','turn_complete','loop_complete','retrying','agent_handoff','topic','todo_updated','playbooks_changed','knowledgebases_changed','error','cancelled','run_timeout','stream_reset','heartbeat','user_message']) {
       src.addEventListener(ev, (e) => handleSSEEventFor(chatIdForStream, ev, e.data));
     }
     // done: THIS session's terminal — close only its source; a BACKGROUND
@@ -1511,6 +1535,6 @@ export const useChatStore = defineStore('chat', () => {
     projectId, activeProject, projects, agents, activeAgent, activeAgentTools, attachTool, loadProjects, loadAgents, switchProject, switchAgent, createChat,
     acceptFiles: attachments.acceptFiles,
     removePendingFile: attachments.removePendingFile,
-    runningChatIds, setChatRunning, queuedMessages, queueFollowUp, removeQueued, drainQueue, MAX_QUEUED, modelCatalog, meta,
+    runningChatIds, setChatRunning, queuedMessages, queueFollowUp, removeQueued, drainQueue, MAX_QUEUED, steer, modelCatalog, meta,
   };
 });

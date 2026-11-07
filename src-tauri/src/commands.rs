@@ -721,11 +721,12 @@ pub async fn cancel_run(chat_id: String, state: State<'_, HostedState>) -> Comma
 pub async fn steer_run(
     chat_id: String,
     content: String,
+    app: AppHandle,
     state: State<'_, HostedState>,
 ) -> CommandResult<()> {
     state
         .engine
-        .steer_run(&chat_id, &content)
+        .steer_run(&app, &chat_id, &content)
         .await
         .map_err(|e| e.to_string())
 }

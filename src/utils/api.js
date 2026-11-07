@@ -23,9 +23,12 @@ const command = async (name, args = {}) => {
   try { return await invoke(name, args); }
   catch (error) {
     const message = typeof error === 'string' ? error : error?.message || String(error);
-    const status = /unauthorized|sign[ -]?in|credential|401/i.test(message) ? 401 : 500;
-    if (status === 401) redirectLogin();
-    throw new ApiError(message, status);
+    // Native errors often contain words like "credential" for non-auth
+    // failures. Structured 401s and explicit native auth markers are the only
+    // auth responses; retry policy lives in api(), not in this dispatcher.
+    const status = Number(error?.status ?? error?.Status)
+      || (/\b401\b|^not signed in$|^unauthorized after one token refresh$/i.test(message) ? 401 : 500);
+    throw new ApiError(message, status, error);
   }
 };
 
@@ -270,7 +273,7 @@ async function dispatch(path, init = {}) {
     if (area === 'todos') { await command('todos_set', { chatId: id, todos: body.todos || [] }); return response(body.todos || []); }
     if (method === 'DELETE') { await command('chat_delete', { chatId: id }); return response(null, 204); }
   }
-  const runMatch = pathname.match(/^\/api\/agent\/([^/]+)\/(messages|cancel|stream)$/);
+  const runMatch = pathname.match(/^\/api\/agent\/([^/]+)\/(messages|cancel|stream|steer)$/);
   if (runMatch) {
     const agent = decodeURIComponent(runMatch[1]);
     const action = runMatch[2];
@@ -289,6 +292,10 @@ async function dispatch(path, init = {}) {
       } }));
     }
     if (action === 'cancel') { await command('cancel_run', { chatId: agent }); return response(null, 204); }
+    if (action === 'steer' && method === 'POST') {
+      await command('steer_run', { chatId: agent, content: body.content });
+      return response(null, 202);
+    }
   }
   if (pathname === '/api/agent/approval') {
     await command('approval_resolve', { request: body });
@@ -563,9 +570,9 @@ async function dispatch(path, init = {}) {
   failure(`No local desktop handler for ${method} ${pathname}`, 404);
 }
 
-export async function api(path, options = {}) {
+export async function api(path, options = {}, retried = false) {
   const init = options.body instanceof FormData || options.body instanceof Blob
-    ? { method: options.method || 'GET', body: options.body, signal: options.signal }
+    ? options
     : options.body != null
       ? {
           method: options.method || 'POST',
@@ -576,8 +583,24 @@ export async function api(path, options = {}) {
       : { method: options.method || 'GET', signal: options.signal };
   // Tests and browser-only rendering may supply their own fetch implementation;
   // the desktop app uses the local dispatcher instead of a network server.
-  const res = hasBridge() ? await dispatch(path, init) : await fetch(path, init);
+  let res;
+  try {
+    res = hasBridge() ? await dispatch(path, init) : await fetch(path, init);
+  } catch (e) {
+    if (e?.status !== 401) throw e;
+    res = { status: 401 };
+  }
   if (res.status === 401) {
+    if (!retried && hasBridge()) {
+      let retry = false;
+      try {
+        const auth = await command('auth_status');
+        retry = auth?.signedIn === true;
+      } catch { /* a failed status probe follows the native sign-in path */ }
+      // Keep the recursive call outside the probe catch: its ApiUnauthorized
+      // is terminal, not a failed auth_status probe, and must not sign in twice.
+      if (retry) return api(path, options, true);
+    }
     redirectLogin();
     throw new ApiUnauthorized();
   }

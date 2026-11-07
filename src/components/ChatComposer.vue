@@ -7,6 +7,7 @@ import MicEqualizer from './MicEqualizer.vue';
 import { useToast } from 'primevue/usetoast';
 import { WsIcon, WsIconButton } from '../ui';
 import FileAttachmentChip from './FileAttachmentChip.vue';
+import { keyedPersisted } from '../utils/persist.js';
 
 const props = defineProps({
   disabled: { type: Boolean, default: false },
@@ -54,6 +55,10 @@ onBeforeUnmount(() => {
   // writing into the dead composer + toasting on every store change.
   if (stopWatchLive) { stopWatchLive(); stopWatchLive = null; }
   if (rts.listening.value) { rts.stopListening().catch(() => {}); }
+  if (box.value?._raf) {
+    cancelAnimationFrame(box.value._raf);
+    box.value._raf = null;
+  }
 });
 const composerStyle = computed(() => kbOffset.value ? { transform: `translateY(-${kbOffset.value}px)` } : {});
 
@@ -148,7 +153,23 @@ const liveBaseline = ref('');
 let stopWatchLive = null;
 
 const box = useTemplateRef('box');
+
+// Drafts are isolated by conversation. Synchronous writes matter when Send
+// clears the text and the store assigns a new chat id in the same tick: the
+// empty value must reach the OLD shard before hydration switches keys.
+const drafts = keyedPersisted('aj.drafts.');
 const text = ref('');
+
+watch(() => chat.chatId, (id) => {
+  drafts.use(id || 'new');
+  text.value = drafts.state.value.text || '';
+  nextTick(() => autosize());
+}, { immediate: true });
+
+watch(text, (value) => {
+  if (!drafts.activeKey) return;
+  drafts.state.value = { ...drafts.state.value, text: value };
+}, { flush: 'sync' });
 
 function autosize() {
   if (!box.value) return;
@@ -158,10 +179,11 @@ function autosize() {
 function onInput(e) {
   text.value = e.target.value;
   // RAF-batched autosize — one layout per frame instead of per keystroke
-  if (box.value._raf) return;
-  box.value._raf = requestAnimationFrame(() => {
-    box.value._raf = null;
-    autosize();
+  const element = box.value;
+  if (element._raf) return;
+  element._raf = requestAnimationFrame(() => {
+    element._raf = null;
+    if (box.value === element) autosize();
   });
 }
 
@@ -253,24 +275,19 @@ async function submit() {
   if (box.value) { box.value.style.height = 'auto'; }
   try {
     if (chat.isStreaming) {
-      // Follow-up queue (item #5): the message STAGES while the run streams
-      // and auto-sends when it completes. Attachments can't ride a queued
-      // send (they belong to the live composer); text-only by design.
+      // Text joins the active run at its next tool boundary. Attachments
+      // cannot ride a steer, so that path still restores the typed text.
       if (chat.pendingFiles.length === 0) {
-        if (chat.queuedMessages.length >= chat.MAX_QUEUED) {
-          // Queue overflow must NEVER silently discard the message: restore
-          // the typed text and tell the user why it didn't queue — un-stage
-          // a bubble (✕) or wait for the current reply to finish.
-          text.value = t;
-          if (box.value) box.value.style.height = Math.min(box.value.scrollHeight, 240) + 'px';
-          toast.add({ severity: 'warn', summary: 'Too many messages waiting', detail: `Up to ${chat.MAX_QUEUED} messages can wait while a reply streams — remove one (✕) or wait for the current reply to finish.`, life: 5000 });
-        } else {
-          const ok = chat.queueFollowUp(t);
-          if (ok) toast.add({ severity: 'info', summary: 'Message saved', detail: 'It will send when the current reply finishes.', life: 3500 });
-        }
+        await chat.steer(t);
+        toast.add({
+          severity: 'info',
+          summary: 'Steering',
+          detail: 'Applied as soon as the agent finishes its current action.',
+          life: 3500,
+        });
       } else {
         toast.add({ severity: 'warn', summary: 'Still streaming', detail: 'Attachments need an idle composer — the text was kept in the input.', life: 5000 });
-        text.value = t;   // restore what the user typed
+        text.value = t;
       }
     } else {
       chat.sendMessage(t);

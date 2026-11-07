@@ -23,7 +23,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Markdown } from 'vue-stream-markdown';
 import { smComponents as components, smHardenOptions as hardenOptions, smExtensions as extensions, smUiComponents } from '../utils/smConfig.js';
-import { hoistArtifacts, wrapWorkspacePaths, defuseFilenameAutolinks } from '../utils/markdown.js';
+import { forDisplay } from '../utils/markdown.js';
 import { useProseDelegation } from '../composables/useProseDelegation.js';
 
 const { onProseClick, onChipKeydown } = useProseDelegation();
@@ -61,15 +61,6 @@ let dismissRaf = null;
 // nodes; security posture (null raw HTML + protocol allowlist) lives in
 // smConfig.js — one place for every markdown surface.
 
-// Fenced ```latex blocks: models often emit math this way, but a code
-// fence renders as CODE — the user wants the math. Rewrite the fence to
-// $$ delimiters before parsing so KaTeX picks it up.
-function demoteLatexFences(raw) {
-  if (!raw || !raw.includes('```')) return raw;
-  return raw.replace(/(^|\n) {0,3}```\s*(latex|tex|math)\b[^\n]*\n([\s\S]*?)\n {0,3}```(?=\n|$)/gi,
-    (_, pre, _lang, body) => pre + "$$\n" + body + "\n$$");
-}
-
 // Frame-aligned coalescing: while LIVE, SSE content events arrive 30-60/s.
 // Minimum interval between transforms while live: rAF alone caps at display
 // refresh (60/s), but the EXPENSIVE consumer downstream is the parser's code
@@ -99,7 +90,7 @@ function runTransform() {
   lastRunAt = performance.now();
   const src = pendingSrc;
   pendingSrc = null;
-  hoistRef.value = hoistArtifacts(wrapWorkspacePaths(defuseFilenameAutolinks(demoteLatexFences(src || ''))));
+  hoistRef.value = forDisplay(src);
 }
 watch(() => props.markdown, (src) => {
   pendingSrc = src;
