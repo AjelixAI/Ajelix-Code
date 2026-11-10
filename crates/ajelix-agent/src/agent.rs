@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::StreamExt;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
@@ -379,6 +380,7 @@ impl AgentRunner for Agent {
         let agent_id = self.id.clone();
         Box::pin(async_stream::stream! {
             let (sender, mut receiver) = mpsc::unbounded_channel::<AgentResponseUpdate>();
+            let terminal_sent = Arc::new(AtomicBool::new(false));
             let producer = {
                 let this = this.clone_for_run();
                 let agent_id = agent_id.clone();
@@ -386,14 +388,17 @@ impl AgentRunner for Agent {
                 let sender = sender.clone();
                 let cancellation = cancellation.clone();
                 let inner_cancellation = cancellation.clone();
+                let terminal_sent = terminal_sent.clone();
                 async move {
                     let middleware_context = crate::middleware::AgentMiddlewareContext::new(messages, context.clone(), agent_id.clone());
                     let result = this.middleware.execute(middleware_context, {
                         let this = this.clone_for_run();
                         let sender = sender.clone();
+                        let terminal_sent = terminal_sent.clone();
                         move |ctx| {
                             let this = this.clone_for_run();
                             let sender = sender.clone();
+                            let terminal_sent = terminal_sent.clone();
                             let resilience = this.resilience.clone();
                             let cancellation = inner_cancellation.clone();
                             Box::pin(async move {
@@ -401,11 +406,14 @@ impl AgentRunner for Agent {
                                     let this = this.clone_for_run();
                                     let ctx = ctx.clone();
                                     let sender = sender.clone();
+                                    let terminal_sent = terminal_sent.clone();
                                     Box::pin(async move {
                                         let prepared = this.prepare_messages(ctx.messages.clone(), ctx.run_context.clone(), token.clone()).await?;
                                         let mut stream = this.agent_loop.execute_streaming(prepared, ctx.run_context.clone(), token.clone());
                                         while let Some(update) = stream.next().await {
-                                            if token.is_cancelled() { break; }
+                                            if update.kind == crate::response::UpdateType::LoopComplete {
+                                                terminal_sent.store(true, Ordering::Release);
+                                            }
                                             if sender.send(update).is_err() { break; }
                                         }
                                         Ok(AgentResponse::empty(ctx.run_context.current_agent_id.clone().unwrap_or_else(|| this.id.clone())))
@@ -415,27 +423,39 @@ impl AgentRunner for Agent {
                             })
                         }
                     }, cancellation.clone()).await;
+                    let mut terminal_status = "Completed";
+                    let mut terminal_summary = "Completed".to_owned();
                     match result {
-                        Ok(_) => this.hook(AgentResponse::empty(context.current_agent_id.clone().unwrap_or_else(|| agent_id.clone())), context.clone(), cancellation.clone()).await,
-                        Err(error) if error.kind != crate::ErrorKind::Cancelled => {
+                        Ok(_) => {
+                            this.hook(AgentResponse::empty(context.current_agent_id.clone().unwrap_or_else(|| agent_id.clone())), context.clone(), cancellation.clone()).await;
+                            if cancellation.is_cancelled() {
+                                terminal_status = "Cancelled";
+                                terminal_summary = "Cancelled".into();
+                            }
+                        }
+                        Err(_) if terminal_sent.load(Ordering::Acquire) => {}
+                        Err(error) if error.kind == crate::ErrorKind::Cancelled => {
+                            terminal_status = "Cancelled";
+                            terminal_summary = "Cancelled".into();
+                            let _ = sender.send(AgentResponseUpdate::cancellation(&agent_id, error.message));
+                        }
+                        Err(error) => {
+                            terminal_status = "Error";
+                            terminal_summary = error.message.clone();
                             let _ = sender.send(AgentResponseUpdate::error_update(&agent_id, error.message, Some("STREAMING_FAILED".into()), false));
                         }
-                        _ => {}
+                    }
+                    if !terminal_sent.swap(true, Ordering::AcqRel) {
+                        let metadata = Metadata::from([("status".into(), serde_json::json!(terminal_status))]);
+                        let _ = sender.send(AgentResponseUpdate::loop_complete(&agent_id, Some(terminal_summary), Some(metadata)));
                     }
                     drop(sender);
                 }
             };
             let producer_handle = tokio::spawn(producer);
             drop(sender);
-            loop {
-                let next = tokio::select! {
-                    _ = cancellation.cancelled() => break,
-                    update = receiver.recv() => update,
-                };
-                match next {
-                    Some(update) => yield update,
-                    None => break,
-                }
+            while let Some(update) = receiver.recv().await {
+                yield update;
             }
             producer_handle.abort();
         })
@@ -545,12 +565,7 @@ impl AgentRunner for Agent {
             let collector = Arc::new(Mutex::new(RunCollector::new(agent_id.clone(), context.model.clone())));
             let guard = PersistenceGuard::new(this.message_store.clone(), context.user_id.clone(), context.chat_id, parent, collector.clone());
             let mut stream = this.run_streaming(messages, context.clone(), cancellation.clone());
-            loop {
-                let next = tokio::select! {
-                    _ = cancellation.cancelled() => break,
-                    update = stream.next() => update,
-                };
-                let Some(update) = next else { break; };
+            while let Some(update) = stream.next().await {
                 collector.lock().await.apply(&update);
                 yield update;
             }

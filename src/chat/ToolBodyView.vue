@@ -18,7 +18,8 @@ import { computed, ref } from 'vue';
 import WsStatusIcon from '../ui/WsStatusIcon.vue';
 import { WsIcon } from '../ui/index.js';
 import WsCodeBlock from '../ui/WsCodeBlock.vue';
-import { isToolError } from '../utils/toolVerbs.js';
+import { isToolError, scrubSandboxPaths } from '../utils/toolVerbs.js';
+
 // @wheel.passive/@touchmove.passive compile to onWheelPassive /
 // onTouchmovePassive props — the plain 'wheel'/'touchmove' emits never
 // matched, so the listeners leaked as fallthrough attrs on the fragment
@@ -64,11 +65,13 @@ const kind = computed(() => {
   if (n === 'skill') return 'skill';
   return 'code';
 });
-// bash command: full multi-line command from the arguments JSON
+// bash command: full multi-line command from the arguments JSON.
+// scrubSandboxPaths hides the /mnt/workspace mount exactly as the compact chip
+// does — the expanded body is still user-facing text.
 const fullCmd = computed(() => {
-  if (props.cmd && !props.cmd.trimStart().startsWith('{')) return props.cmd;
+  if (props.cmd && !props.cmd.trimStart().startsWith('{')) return scrubSandboxPaths(props.cmd);
   const obj = parseLoose(props.tool.arguments);
-  return obj && typeof obj.command === 'string' ? obj.command : props.cmd;
+  return scrubSandboxPaths(obj && typeof obj.command === 'string' ? obj.command : props.cmd);
 });
 const codeFile = computed(() => {
   const f = props.file || '';

@@ -224,6 +224,45 @@ impl ajelix_agent::provider::AIProvider for OneResponseProvider {
     }
 }
 
+struct PartialThenPendingProvider;
+
+#[async_trait::async_trait]
+impl ajelix_agent::provider::AIProvider for PartialThenPendingProvider {
+    fn provider_name(&self) -> &str {
+        "test-partial-pending"
+    }
+
+    async fn send_message(
+        &self,
+        _messages: Vec<AgentMessage>,
+        _context: AgentRunContext,
+        _cancellation: ajelix_agent::CancellationToken,
+    ) -> ajelix_agent::Result<AgentResponse> {
+        Ok(AgentResponse::success("test", "partial", None))
+    }
+
+    async fn send_message_streaming(
+        &self,
+        _messages: Vec<AgentMessage>,
+        _context: AgentRunContext,
+        cancellation: ajelix_agent::CancellationToken,
+    ) -> ajelix_agent::Result<ajelix_agent::provider::ProviderStream> {
+        use ajelix_agent::provider::ProviderResponseChunk;
+        Ok(Box::pin(async_stream::stream! {
+            yield Ok(ProviderResponseChunk {
+                content: Some("partial".into()),
+                ..ProviderResponseChunk::default()
+            });
+            cancellation.cancelled().await;
+            std::future::pending::<()>().await;
+        }))
+    }
+
+    fn get_tools(&self) -> Vec<ajelix_agent::tools::ProviderTool> {
+        Vec::new()
+    }
+}
+
 #[tokio::test]
 async fn streaming_run_finishes_and_persists_assistant_response() {
     use ajelix_agent::agent::{Agent, AgentConfig, AgentRunner};
@@ -305,5 +344,93 @@ async fn streaming_run_finishes_and_persists_assistant_response() {
     assert_eq!(
         history[1].content_as_display_text().as_deref(),
         Some("saved")
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_provider_stream_emits_one_terminal_and_persists_partial() {
+    use ajelix_agent::agent::{Agent, AgentConfig, AgentRunner};
+    use ajelix_agent::agent_loop::AgentLoop;
+    use ajelix_agent::memory::{InMemoryMessageStore, MessageStore};
+    use ajelix_agent::tools::{ToolExecutor, ToolRegistry};
+    use ajelix_agent::CancellationToken;
+    use futures::StreamExt;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let store = Arc::new(InMemoryMessageStore::new(Tokenizer::default()));
+    let tools = ToolRegistry::new();
+    let agent_loop = AgentLoop::new(
+        Arc::new(PartialThenPendingProvider),
+        tools.clone(),
+        Arc::new(ToolExecutor::new(tools.clone())),
+    );
+    let agent = Agent::new(
+        AgentConfig::new("test", "test"),
+        agent_loop,
+        store.clone(),
+        Vec::new(),
+        tools,
+        None,
+        None,
+        ajelix_agent::middleware::AgentMiddlewarePipeline::default(),
+    );
+    let chat_id = uuid::Uuid::new_v4();
+    let context = AgentRunContext {
+        user_id: "user".into(),
+        chat_id,
+        project_id: uuid::Uuid::new_v4(),
+        model: "test-model".into(),
+        current_agent_id: Some(agent.id().into()),
+        ..AgentRunContext::default()
+    };
+    let cancellation = CancellationToken::new();
+    let mut stream =
+        agent.run_streaming_from_store(AgentMessage::user("hello"), context, cancellation.clone());
+    let mut updates = Vec::new();
+    while let Some(update) = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("cancelled streaming run must drain its terminal update")
+    {
+        let received_partial =
+            update.kind == UpdateType::Content && update.content.as_deref() == Some("partial");
+        updates.push(update);
+        if received_partial {
+            cancellation.cancel();
+        }
+    }
+    drop(stream);
+
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| update.kind == UpdateType::Cancellation)
+            .count(),
+        1
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| update.kind == UpdateType::LoopComplete)
+            .count(),
+        1
+    );
+    let terminal = updates.last().unwrap();
+    assert_eq!(terminal.kind, UpdateType::LoopComplete);
+    assert_eq!(
+        terminal.metadata.as_ref().unwrap()["status"],
+        json!("Cancelled")
+    );
+
+    let history = store
+        .get_history("user", chat_id, None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].role, "user");
+    assert_eq!(history[1].role, "assistant");
+    assert_eq!(
+        history[1].content_as_display_text().as_deref(),
+        Some("partial")
     );
 }

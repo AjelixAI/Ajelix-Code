@@ -219,6 +219,40 @@ describe('walkDisplay', () => {
   });
 });
 
+describe('walkDisplay — off-page run rows keep chronological order', () => {
+  // Reported 2026-11-09: opening a long chat pinned to the bottom showed a turn
+  // from an hour earlier, with the real last message one row ABOVE it. A
+  // paginated window's oldest row is typically the reply to a user turn on the
+  // previous page, so it is an orphan; the walk appended orphans AFTER every
+  // anchored turn, putting the oldest message last.
+  const t = (m) => Date.parse(`2026-11-09T${m}Z`);
+
+  it('places an orphan older than every anchored turn FIRST, not last', () => {
+    const rows = [
+      // Orphan: its parent user row lives on the previous page.
+      { id: 'orphan', role: 'assistant', content: 'old reply', parentMessageId: 'off-page', createdAt: t('13:23:08') },
+      { id: 'u1', role: 'user', content: 'q1', parentMessageId: 'off-page', createdAt: t('13:28:37') },
+      { id: 'a1', role: 'assistant', content: 'answer 1', parentMessageId: 'u1', createdAt: t('13:28:57') },
+      { id: 'u2', role: 'user', content: 'q2', parentMessageId: 'u1', createdAt: t('14:26:19') },
+      { id: 'a2', role: 'assistant', content: 'final answer', parentMessageId: 'u2', createdAt: t('14:26:35') },
+    ];
+    const out = walkDisplay(rows, {});
+    expect(out.map(m => m.id)).toEqual(['orphan', 'u1', 'a1', 'u2', 'a2']);
+    // The whole point: the last row is the real last message.
+    expect(out[out.length - 1].id).toBe('a2');
+  });
+
+  it('keeps an orphan newer than the anchored turns at the end', () => {
+    const rows = [
+      { id: 'u1', role: 'user', content: 'q1', parentMessageId: 'off-page', createdAt: t('13:00:00') },
+      { id: 'a1', role: 'assistant', content: 'answer', parentMessageId: 'u1', createdAt: t('13:00:05') },
+      { id: 'late', role: 'assistant', content: 'late orphan', parentMessageId: 'off-page', createdAt: t('15:00:00') },
+    ];
+    const out = walkDisplay(rows, {});
+    expect(out.map(m => m.id)).toEqual(['u1', 'a1', 'late']);
+  });
+});
+
 describe('normalizeHistoryRows', () => {
   it('picks PascalCase persisted fields and maps toolCalls to cards', () => {
     const rows = [{

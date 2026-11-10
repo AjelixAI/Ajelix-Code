@@ -17,6 +17,7 @@
 import { ref, computed, nextTick, useTemplateRef } from 'vue';
 import { useChatStore } from '../stores/chat.js';
 import { parsePlaybookTag } from '../utils/playbookTags.js';
+import { parseEditRequestTag } from '../utils/editRequestTag.js';
 import { WsIcon, WsIconButton } from '../ui/index.js';
 import MessageActions from './MessageActions.vue';
 import FileAttachmentChip from '../components/FileAttachmentChip.vue';
@@ -30,6 +31,10 @@ const emit = defineEmits(['zoom']);
 
 const chat = useChatStore();
 const playbookTag = computed(() => parsePlaybookTag(props.contentText));
+// Edit-with-AI directive: the chat sends a tagged one-liner, not prose, so this
+// renders as a chip exactly like a playbook run (reported 2026-11-09: the raw
+// "Work on the file …" paragraph was shown instead).
+const editTag = computed(() => parseEditRequestTag(props.contentText));
 const files = computed(() => Array.isArray(props.msg.files) ? props.msg.files : []);
 const images = computed(() => {
   const c = props.msg.content;
@@ -106,6 +111,17 @@ function saveEdit() {
       </div>
     </div>
   </div>
+  <!-- Edit-with-AI directive: same chip treatment as a playbook run. The
+       instruction text is plumbing, not something the user typed. -->
+  <div v-else-if="editTag && !editing" class="user-col">
+    <div class="playbook-chip" :title="`Edit ${editTag.kind} ${editTag.path}`">
+      <WsIcon name="pencil" :size="14" class="pb-glyph" />
+      <div class="pb-body">
+        <span class="pb-title">{{ editTag.name || editTag.path }}</span>
+        <span class="pb-meta">{{ editTag.what || 'Reading it, then asking what to change' }}</span>
+      </div>
+    </div>
+  </div>
   <div v-else class="user-col">
     <div class="user-bubble">
       <div v-if="files.length" class="user-files" aria-label="Attached files">
@@ -140,7 +156,8 @@ function saveEdit() {
         <WsIconButton icon="chevron-right" small label="Next message"
                       :disabled="versionIndex >= versionCount - 1" @click="chat.goToVersion(versionRoot, 1)" />
       </template>
-      <MessageActions :msg="msg" variant="user" :streaming="streaming" :text="contentText" />
+      <MessageActions :msg="msg" variant="user" :streaming="streaming" :run-active="chat.isStreaming" :text="contentText"
+                      @edit="startEdit" />
     </div>
   </div>
 </template>

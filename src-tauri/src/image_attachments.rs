@@ -207,6 +207,7 @@ mod tests {
             path: temp.path().display().to_string(),
             created_at: now.clone(),
             updated_at: now,
+            extra: Default::default(),
         };
         storage.save_project(&project).unwrap();
         let workspace = Workspace::new(storage);

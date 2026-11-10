@@ -23,6 +23,16 @@ export function persistedMessageId(msg) {
   return (msg && (msg.serverId || msg.id)) || null;
 }
 
+/** Persisted timestamps are ISO strings; live rows carry epoch ms. One numeric
+ *  space for every ordering comparison (0 when absent, so the stable sort keeps
+ *  arrival order rather than inventing a time). */
+function toEpochMs(value) {
+  if (value == null) return 0;
+  if (typeof value === 'number') return value;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 /** Children of a message that count as VERSION siblings (edits): USER rows
  *  under one parent carrying a version stamp — the exact classification the
  *  walk (walkDisplay editSlots / walkTipRow editSlots) applies. A USER child
@@ -200,6 +210,24 @@ export function walkDisplay(messages, selectedVersions) {
   // long chat's newest activity renders instead of a blank column. They stay
   // parented to an id that is not on the page, which is exactly what the
   // older-page append path expects.
+  //
+  // They are inserted at their CHRONOLOGICAL position, not appended. A
+  // paginated window's oldest row is usually such an orphan (the reply to a
+  // user turn on the previous page), so appending put the OLDEST message last:
+  // opening the chat pinned to the bottom showed a stale turn, and the real
+  // final message sat one row above it (reported 2026-11-09 — a 249-row chat
+  // whose last rendered row was an hour older than its actual last message).
+  // `result` is chronological, so a linear insert restores the true order.
+  const stampOf = (m) => (Number.isFinite(m.createdAt) ? m.createdAt : Number.POSITIVE_INFINITY);
+  const insertChronological = (row) => {
+    const t = stampOf(row);
+    let at = result.length;
+    for (let i = result.length - 1; i >= 0; i--) {
+      if (stampOf(result[i]) <= t) break;   // everything before this is <= t
+      at = i;
+    }
+    result.splice(at, 0, row);
+  };
   for (const msg of messages) {
     if (msg.role === 'user' || emitted.has(msg.id)) continue;
     // No parent at all: a run row persisted without its producing turn's id.
@@ -208,7 +236,7 @@ export function walkDisplay(messages, selectedVersions) {
     if (msg.parentMessageId && inPage.has(msg.parentMessageId)) continue;
     if (++_guard > GUARD_LIMIT) break;
     emitted.add(msg.id);
-    result.push(msg);
+    insertChronological(msg);
   }
   return result;
 }
@@ -379,6 +407,12 @@ export function normalizeHistoryRows(rawRows) {
       toolCalls: field('toolCalls') || [],
       parentMessageId: field('parentMessageId') || null,
       version: field('version') ?? null,
+      // Persisted rows carry `CreatedAt` (PascalCase). Without this mapping
+      // every restored row has createdAt === undefined, so any merge or sort
+      // treats it as time 0: live rows sort ABOVE restored history, and
+      // mergeHistoryWithLiveRows reorders the transcript instead of appending.
+      // Normalize to epoch ms so ordering compares numerically, like live rows.
+      createdAt: toEpochMs(field('createdAt') ?? field('CreatedAt')),
     };
     if (m.role === 'user') {
       const split = splitAgentFileNote(m.content);

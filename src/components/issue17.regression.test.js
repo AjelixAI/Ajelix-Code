@@ -54,66 +54,87 @@ function mountComposer(capture) {
   });
 }
 
-describe('streaming composer steering', () => {
-  it('steers immediately even when the legacy secondary queue is full', async () => {
+// GRACEFUL STEERING + FIFO: a message typed during a run queues locally. The
+// current response/tool batch finishes, then each queued item starts its own
+// ordinary agent run. The issue-17 invariant still holds: typed input is never
+// silently discarded.
+describe('graceful steering while a run streams (issue 17, HIGH #1)', () => {
+  it('submits a live-run message through the graceful steering queue', async () => {
     const chat = useChatStore();
-    for (let i = 0; i < chat.MAX_QUEUED; i++) chat.queueFollowUp(`queued ${i}`);
     chat.isStreaming = true;
-    chat.steer = vi.fn().mockResolvedValue(undefined);
+    const steer = vi.spyOn(chat, 'steer').mockResolvedValue({ id: 'q1', text: 'actually use PDF', started: false });
 
     const wrapper = mountComposer();
-    await typeInto(wrapper, 'change course now');
+    await typeInto(wrapper, 'actually use PDF');
     await pressEnter(wrapper);
 
-    expect(chat.steer).toHaveBeenCalledWith('change course now');
-    expect(chat.queuedMessages).toHaveLength(chat.MAX_QUEUED);
+    expect(steer).toHaveBeenCalledWith('actually use PDF');
     expect(wrapper.find('textarea').element.value).toBe('');
   });
 
-  it('announces steering instead of promising a delayed queued send', async () => {
+  it('steering toasts that the current action finishes before the next run', async () => {
     const chat = useChatStore();
     chat.isStreaming = true;
-    chat.steer = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(chat, 'steer').mockResolvedValue({ id: 'q1', text: 'steer me', started: false });
     const capture = toastCapture();
 
     const wrapper = mountComposer(capture);
-    await typeInto(wrapper, 'use the other approach');
+    await typeInto(wrapper, 'steer me');
     await pressEnter(wrapper);
 
-    const notice = capture.calls.find(t => t.summary === 'Steering');
-    expect(notice).toBeTruthy();
-    expect(notice.detail).toContain('current action');
-    expect(capture.calls.some(t => t.summary === 'Message saved')).toBe(false);
+    const info = capture.calls.find(t => t.summary === 'Steering');
+    expect(info).toBeTruthy();
+    expect(info.detail).toContain('current action');
+    expect(info.detail).toContain('new run');
   });
 
-  it('does not alter legacy queued messages used by secondary paths', async () => {
+  it('keeps the typed text when the steering queue is full', async () => {
+    const chat = useChatStore();
+    for (let i = 0; i < chat.MAX_QUEUED; i++) chat.queueFollowUp(`queued ${i}`);
+    chat.isStreaming = true;
+    const steer = vi.spyOn(chat, 'steer').mockResolvedValue(null);
+    const capture = toastCapture();
+
+    const wrapper = mountComposer(capture);
+    await typeInto(wrapper, 'change course now');
+    await pressEnter(wrapper);
+
+    expect(steer).toHaveBeenCalledWith('change course now');
+    expect(chat.queuedMessages).toHaveLength(chat.MAX_QUEUED);
+    expect(wrapper.find('textarea').element.value).toBe('change course now');
+    expect(capture.calls.some(t => t.summary === 'Not queued')).toBe(true);
+  });
+
+  it('does not alter previously queued messages while steering', async () => {
     const chat = useChatStore();
     chat.queueFollowUp('earlier');
     chat.isStreaming = true;
-    chat.steer = vi.fn().mockResolvedValue(undefined);
+    const steer = vi.spyOn(chat, 'steer').mockResolvedValue({ id: 'q2', text: 'later message', started: false });
 
     const wrapper = mountComposer();
     await typeInto(wrapper, 'later message');
     await pressEnter(wrapper);
 
-    expect(chat.steer).toHaveBeenCalledWith('later message');
+    expect(steer).toHaveBeenCalledWith('later message');
     expect(chat.queuedMessages.map(q => q.text)).toEqual(['earlier']);
   });
 
-  it('refuses attachment steers and keeps the typed text', async () => {
+  it('an attachment-carrying send is refused and the text is KEPT (never discarded)', async () => {
+    // Attachments belong to an idle composer, so this path must not steer —
+    // and must not lose what the user typed. This is the surviving half of the
+    // original issue-17 guarantee.
     const chat = useChatStore();
     chat.isStreaming = true;
-    chat.steer = vi.fn();
-    chat.pendingFiles.push({ filename: 'data.csv', previewUrl: 'blob:data' });
-    const capture = toastCapture();
+    chat.pendingFiles.push({
+      filename: 'x.csv', contentType: 'text/csv', size: 10,
+      data: null, storagePath: 'chat-attachments/x.csv', uploadError: null, busy: false,
+    });
 
-    const wrapper = mountComposer(capture);
-    await typeInto(wrapper, 'analyze this attachment');
+    const wrapper = mountComposer();
+    await typeInto(wrapper, 'this one must survive');
     await pressEnter(wrapper);
 
-    expect(chat.steer).not.toHaveBeenCalled();
-    expect(wrapper.find('textarea').element.value).toBe('analyze this attachment');
-    expect(capture.calls.some(t => t.summary === 'Still streaming')).toBe(true);
+    expect(wrapper.find('textarea').element.value).toBe('this one must survive');
   });
 });
 

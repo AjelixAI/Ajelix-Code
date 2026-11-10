@@ -279,6 +279,7 @@ mod tests {
                 path: root.to_string_lossy().into_owned(),
                 created_at: "now".to_owned(),
                 updated_at: "now".to_owned(),
+                extra: Default::default(),
             })
             .unwrap();
         fs::write(

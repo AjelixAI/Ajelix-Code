@@ -124,8 +124,8 @@ const pageCount = computed(() => Math.ceil(totalRows.value / pageSize.value));
     </div>
 
     <div v-else class="px-4 pb-4 pt-2 min-h-0 flex flex-col" style="gap:.6rem">
-      <div v-if="hiddenCols > 0" class="flex-shrink-0 text-[12px] text-gray-500">
-        <span class="bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded-md font-medium">+{{ hiddenCols }} more columns</span>
+      <div v-if="hiddenCols > 0" class="flex-shrink-0 text-[12px] text-gray-500 dark:text-gray-400">
+        <span class="bg-gray-100 dark:bg-white/10 text-gray-500 dark:text-gray-300 px-1.5 py-0.5 rounded-md font-medium">+{{ hiddenCols }} more columns</span>
       </div>
 
       <!-- Native-PrimeVue anatomy (Aura semantics): bordered/radius chrome on
@@ -174,7 +174,7 @@ const pageCount = computed(() => Math.ceil(totalRows.value / pageSize.value));
                   @click="toggleSize">
             <WsIcon name="table" :size="14" />
             {{ pageSize }} rows
-            <WsIcon name="chevron-down" :size="12" class="text-gray-500" :class="sizeOpen ? 'rotate-180' : ''" />
+            <WsIcon name="chevron-down" :size="12" class="text-gray-500 dark:text-gray-400" :class="sizeOpen ? 'rotate-180' : ''" />
           </button>
           <button class="pv-pager-btn" :disabled="page === 0" @click="prevPage" aria-label="Previous page">
             <WsIcon name="chevron-left" :size="14" />

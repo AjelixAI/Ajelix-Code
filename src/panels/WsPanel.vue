@@ -64,6 +64,10 @@ const props = defineProps({
   ghosts: { type: Boolean, default: true },
   /** Column width, desktop only (legacy dock width = 272). */
   width: { type: Number, default: 272 },
+  /** Optional explanation shown as an info affordance beside the title.
+      The SAME pattern the agent editor uses for its Skills tab, so the two
+      surfaces teach the same rule. */
+  hint: { type: String, default: '' },
 });
 
 // Registry is the single icon source: panel head glyph matches the rail and
@@ -165,6 +169,13 @@ export default { components: {} };
         <WsIcon v-if="iconResolved" :name="iconResolved" :size="14" class="ws-panel-head-icon" />
         <h2 class="ws-panel-title">{{ title }}</h2>
         <span v-if="count" class="ws-panel-count">{{ count }}</span>
+        <!-- PrimeVue tooltip, the app's ONE tooltip affordance (WsIconButton).
+             A native `title=` renders an OS tooltip: different font, different
+             delay, no theme tokens — visibly not part of the design system. -->
+        <span v-if="hint" class="ws-panel-hint" tabindex="0" :aria-label="hint"
+              v-tooltip.top="{ value: hint, showDelay: 0 }">
+          <WsIcon name="info-circle" :size="13" />
+        </span>
         <span class="ws-panel-head-actions">
           <slot name="actions" />
           <WsIconButton v-if="hasRefresh" icon="refresh" label="Refresh"
@@ -242,6 +253,11 @@ export default { components: {} };
   display: flex; align-items: center; gap: 8px; min-width: 0;
 }
 .ws-panel-head-icon { color: var(--ws-muted); flex: none; }
+.ws-panel-hint {
+  display: inline-flex; align-items: center; flex: none;
+  color: var(--ws-faint); cursor: help; outline: none;
+}
+.ws-panel-hint:hover, .ws-panel-hint:focus-visible { color: var(--ws-muted); }
 .ws-panel-title {
   margin: 0; font-size: var(--ws-fs-11); font-weight: 600;
   text-transform: uppercase; letter-spacing: .05em;

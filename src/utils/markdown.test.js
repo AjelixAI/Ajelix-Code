@@ -175,6 +175,56 @@ describe('wrapWorkspacePaths: file mentions become clickable pills', () => {
   });
 });
 
+describe('wrapWorkspacePaths: folders with spaces', () => {
+  // Reported 2026-11-09: a path inside a folder with a space rendered HALF as a
+  // pill and half as a link, and clicking it offered "Open external link?".
+  // The path charset had no space, so the matcher split the path — and in a
+  // markdown link it pill'd the LABEL while leaving the TARGET an anchor.
+  const w = async () => (await import('./markdown.js')).wrapWorkspacePaths;
+
+  it('pill the whole absolute path, not one fragment per word', async () => {
+    const f = await w();
+    const out = f('See /mnt/workspace/My Folder/notes.md here.');
+    expect(out).toContain('<file-pill path="/mnt/workspace/My Folder/notes.md"');
+    // The old bug produced a second pill for the tail.
+    expect(out.match(/<file-pill/g)).toHaveLength(1);
+  });
+
+  it('claim a markdown link whose TARGET has a space (no external-link prompt)', async () => {
+    const f = await w();
+    const out = f('See [notes.md](My Folder/notes.md) for details.');
+    expect(out).toContain('<file-pill path="My Folder/notes.md"');
+    // An anchor would make the app ask about opening an external link.
+    expect(out).not.toContain('](');
+    expect(out).not.toContain('[');
+  });
+
+  it('claim a backticked path with a space', async () => {
+    const f = await w();
+    const out = f('See `My Folder/notes.md` here.');
+    expect(out).toContain('<file-pill path="My Folder/notes.md"');
+  });
+
+  it('does NOT swallow ordinary prose words into a relative pill', async () => {
+    const f = await w();
+    const out = f('please read the notes.md file');
+    expect(out).toContain('<file-pill path="notes.md"');
+    expect(out).not.toContain('the notes.md');
+  });
+
+  it('leaves extensionless absolute paths working', async () => {
+    const f = await w();
+    const out = f('See /mnt/workspace/Makefile here.');
+    expect(out).toContain('<file-pill path="/mnt/workspace/Makefile"');
+  });
+
+  it('never pills inside a URL query', async () => {
+    const f = await w();
+    const out = f('see https://host/?path=/mnt/workspace/x.csv now');
+    expect(out).not.toContain('<file-pill');
+  });
+});
+
 describe('wrapWorkspacePaths: security hardening (audit round)', () => {
   const w = async () => (await import('./markdown.js')).wrapWorkspacePaths;
 
@@ -207,8 +257,14 @@ describe('wrapWorkspacePaths: security hardening (audit round)', () => {
 });
 
 // ── Sandbox-path leakage (reported 2026-11-07) ─────────────────────────────
-// The display invariant: covered file and directory shapes never expose the
-// sandbox prefix, while genuine non-file code spans remain untouched.
+//
+// An agent message showed `- **Location:** /mnt/workspace/ajelix-ai-web/`
+// verbatim in the chat bubble. Two holes in wrapWorkspacePaths let it through:
+// a backticked ABSOLUTE path failed the extension-anchored file pattern and
+// was returned untouched, and a DIRECTORY produced an empty pill label because
+// base() split a trailing slash into an empty segment.
+//
+// The invariant these pin: the string "/mnt/" never reaches the user.
 describe('workspace path leakage', () => {
   const w = () => import('./markdown.js').then(m => m.wrapWorkspacePaths);
 
@@ -236,6 +292,7 @@ describe('workspace path leakage', () => {
 
   it('leaves genuine non-file backticks alone', async () => {
     const f = await w();
+    // A command that happens to mention /mnt/ must stay code, un-pilled.
     expect(f('Run `bash ls /mnt/` first')).toBe('Run `bash ls /mnt/` first');
     expect(f('Code: `console.log(x)`')).toBe('Code: `console.log(x)`');
   });

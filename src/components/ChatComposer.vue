@@ -154,21 +154,36 @@ let stopWatchLive = null;
 
 const box = useTemplateRef('box');
 
-// Drafts are isolated by conversation. Synchronous writes matter when Send
-// clears the text and the store assigns a new chat id in the same tick: the
-// empty value must reach the OLD shard before hydration switches keys.
+// ── Draft persistence ──────────────────────────────────────────────────
+// The composer's text lived only in a component ref, so ANY reload lost it —
+// and reloads are not hypothetical: the BFF re-challenges to /api/auth/login
+// when an access token expires mid-send (api.js navigates on 401), so a user
+// who typed a long prompt could lose it by pressing Send.
+//
+// Per-chat shards (keyedPersisted) rather than one key: switching chats must
+// not leak a half-written message into another conversation, and each chat
+// keeps its own draft. Cleared on successful send.
 const drafts = keyedPersisted('aj.drafts.');
 const text = ref('');
 
 watch(() => chat.chatId, (id) => {
+  // Hydrate the shard for the chat now on screen. The previous chat's text is
+  // already on disk (the write watch below is flush:'sync').
   drafts.use(id || 'new');
   text.value = drafts.state.value.text || '';
   nextTick(() => autosize());
 }, { immediate: true });
 
-watch(text, (value) => {
+// SYNCHRONOUS, deliberately. A default (pre) watcher defers to the next flush,
+// and submit() changes TWO things in one tick: `text` → '' and (via the send)
+// `chat.chatId` → the new server id. The chatId watcher re-points `drafts` at
+// the new shard FIRST, so the deferred '' write landed on the NEW key while the
+// OLD key kept the sent text — which a refresh then restored as a draft
+// (reported 2026-11-07: "send a message in a new chat, refresh, it's back").
+// Writing on the same tick keeps the shard in step with the key it belongs to.
+watch(text, (v) => {
   if (!drafts.activeKey) return;
-  drafts.state.value = { ...drafts.state.value, text: value };
+  drafts.state.value = { ...drafts.state.value, text: v };
 }, { flush: 'sync' });
 
 function autosize() {
@@ -275,16 +290,29 @@ async function submit() {
   if (box.value) { box.value.style.height = 'auto'; }
   try {
     if (chat.isStreaming) {
-      // Text joins the active run at its next tool boundary. Attachments
-      // cannot ride a steer, so that path still restores the typed text.
+      // ── GRACEFUL STEER + FIFO FOLLOW-UP ────────────────────────────────
+      // The current response/tool batch completes, then this run closes at the
+      // next loop boundary. Each queued message drains ONE AT A TIME through
+      // the ordinary sendMessage path, so every user turn has an agent run
+      // before the next queued turn starts.
+      // Attachments can't ride a steer (they belong to an idle composer), so
+      // that case still restores the text and says why.
       if (chat.pendingFiles.length === 0) {
-        await chat.steer(t);
-        toast.add({
-          severity: 'info',
-          summary: 'Steering',
-          detail: 'Applied as soon as the agent finishes its current action.',
-          life: 3500,
-        });
+        const queued = await chat.steer(t);
+        if (queued) {
+          toast.add({
+            severity: 'info',
+            summary: 'Steering',
+            detail: queued.started
+              ? 'The previous run had already finished — starting your message now.'
+              : 'The current action will finish, then your message will start a new run.',
+            life: 3500,
+          });
+        } else {
+          // Queue full or transport failure: never silently discard the text.
+          text.value = t;
+          toast.add({ severity: 'warn', summary: 'Not queued', detail: chat.error || 'Please try again.', life: 5000 });
+        }
       } else {
         toast.add({ severity: 'warn', summary: 'Still streaming', detail: 'Attachments need an idle composer — the text was kept in the input.', life: 5000 });
         text.value = t;

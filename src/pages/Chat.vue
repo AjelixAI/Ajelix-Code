@@ -168,7 +168,9 @@ function closePanel() { docks.value = dockClose(); }
 //    versioning layer records every change it makes. ──
 async function startEditAi({ path, name, kind, instruction }) {
   closePanel();
-  await chat.newChatForPath(path, name, instruction);
+  // Forward `kind`: the row already knows folder-vs-file, and re-deriving it
+  // from the path (any dot = file) misclassified extensionless files.
+  await chat.newChatForPath(path, name, instruction, kind);
 }
 
 // ── Tasks panel re-docks when NEW work arrives ──
@@ -310,8 +312,14 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
     </template>
 
     <template #preview>
+      <!-- `scope` rides the preview payload: a workspace file defaults to the
+           project, a skill's SKILL.md names its own scope (org / workspace). -->
       <FilePreview v-if="chat.previewFile" :file="chat.previewFile"
                    :project-id="chat.activeProject?.id || ''"
+                   :scope="chat.previewFile.scope || ''"
+                   :read-only="chat.previewFile.readOnly === true"
+                   :fork-for-edit="chat.previewFile.forkForEdit || null"
+                   :save-override="chat.previewFile.saveOverride || null"
                    @close="chat.previewFile = null" />
     </template>
   </WsAppShell>

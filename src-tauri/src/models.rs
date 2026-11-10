@@ -24,6 +24,61 @@ pub struct Project {
     pub path: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(flatten)]
+    pub extra: JsonObject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl RunState {
+    pub fn is_terminal(self) -> bool {
+        self != Self::Running
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSnapshot {
+    pub run_id: String,
+    pub state: RunState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEvent {
+    pub run_id: String,
+    pub chat_id: String,
+    pub event: String,
+    pub data: String,
+    pub sequence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<RunState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunDone {
+    pub run_id: String,
+    pub chat_id: String,
+    pub sequence: String,
+    pub state: RunState,
+}
+
+impl RunDone {
+    pub fn from_event(event: &RunEvent) -> Option<Self> {
+        Some(Self {
+            run_id: event.run_id.clone(),
+            chat_id: event.chat_id.clone(),
+            sequence: event.sequence.clone(),
+            state: event.state?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,6 +92,8 @@ pub struct ChatSummary {
     pub created_at: String,
     pub updated_at: String,
     pub last_message_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

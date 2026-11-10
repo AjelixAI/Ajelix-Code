@@ -18,7 +18,7 @@ import { useConfirm } from 'primevue/useconfirm';
 import { api, ApiError, ApiUnauthorized, friendlyError } from '../utils/api.js';
 import { usePanelFeed } from '../composables/usePanelFeed.js';
 import { openGooglePicker, PICKER_MIME } from '../utils/googlePicker.js';
-import { WsChip, WsDialog, WsIcon, WsIconButton, WsInput, WsButton } from '../ui/index.js';
+import { WsDialog, WsIcon, WsIconButton, WsInput, WsButton } from '../ui/index.js';
 import WsPanel from '../panels/WsPanel.vue';
 import WsPanelEmpty from '../panels/WsPanelEmpty.vue';
 import { useSessionStore } from '../stores/session.js';
@@ -64,24 +64,6 @@ const hostedFiltered = computed(() => {
 // Hosted servers grouped by the gateway's category, in the gateway's declared
 // order; unknown/uncategorized fall into "Other" at the end. When searching,
 // categories with no matches disappear naturally.
-const DEFAULT_CATEGORY = 'Other';
-const hostedGroups = computed(() => {
-  const rows = hostedFiltered.value;
-  const order = categoryOrder.value;
-  const map = new Map();
-  for (const h of rows) {
-    const c = h.category || DEFAULT_CATEGORY;
-    if (!map.has(c)) map.set(c, []);
-    map.get(c).push(h);
-  }
-  return [...map.entries()]
-    .sort((a, b) => {
-      const ia = order.indexOf(a[0]); const ib = order.indexOf(b[0]);
-      return (ia === -1 ? order.length : ia) - (ib === -1 ? order.length : ib);
-    })
-    .map(([category, servers]) => ({ category, servers }));
-});
-const categoryOrder = ref([]);
 const busy = ref('');        // row name in flight (test / remove)
 const busyHosted = ref('');  // hosted key in flight
 // The server persists the discovery cache (full tool definitions) inside the
@@ -105,23 +87,6 @@ function connectConnector(h) {
   }, 700);
   // Safety net: providers can take a while on consent.
   setTimeout(() => { clearInterval(poll); busyHosted.value = ''; hostedFeed.scheduleRefresh(); }, 300_000);
-}
-
-async function disconnectConnector(h) {
-  if (busyHosted.value) return;
-  busyHosted.value = h.key;
-  try {
-    await api(`/api/connections/oauth/${h.connectionType}`, { method: 'DELETE' });
-    // Provider-level: clear connected on EVERY row of this type, then force
-    // reload for server truth (the TTL gate would swallow a plain loadHosted()).
-    hosted.value.forEach(r => { if (r.connectionType === h.connectionType) r.connected = false; });
-    hostedFeed.scheduleRefresh();
-    toast.add({ severity: 'info', summary: `${h.name} disconnected`, detail: 'The Google account and its stored token were removed', life: 4000 });
-  } catch (e) {
-    toast.add({ severity: 'error', summary: 'Disconnect failed', detail: String(e?.message || e), life: 5000 });
-  } finally {
-    busyHosted.value = '';
-  }
 }
 
 // ── Google Picker: hand existing Drive files to the org's connection ──────
@@ -269,7 +234,6 @@ const hostedFeed = usePanelFeed({
   fetch: async () => {
     const rows = await api('/api/mcp/hosted');
     hosted.value = Array.isArray(rows) ? rows : (rows?.servers ?? []);
-    if (Array.isArray(rows?.categoryOrder)) categoryOrder.value = rows.categoryOrder;
     return rows;
   },
 });
@@ -278,7 +242,6 @@ const error = serversFeed.error;
 // Exposed load = the servers feed (the externally-called contract); a local
 // wrapper so template Retry binds to the same function.
 function load(opts) { return serversFeed.load(opts); }
-function loadHosted(opts) { return hostedFeed.load(opts); }
 
 function shortUrl(raw) {
   try {
@@ -407,10 +370,8 @@ function toolsAge(ts) {
 // panel itself lists only YOUR servers (enabled hosted + external) — the
 // official catalog surfaces at the moment of adding, not as a permanent
 // section.
-const galleryOpen = ref(false);
 // Official servers NOT yet enabled (enabled ones already sit in "Your
 // servers" via the /mcp/servers listing).
-const galleryRows = computed(() => hostedFiltered.value.filter(h => !h.enabled));
 // The hosted catalog entry behind a "Your servers" row (matched by key).
 function hostedEntryOf(name) {
   return hosted.value.find(h => h.key === name) || null;
@@ -430,18 +391,6 @@ function removeHosted(s) {
   });
 }
 
-async function addHostedFromGallery(h) {
-  if (busyHosted.value) return;
-  if (h.requiresConnection && !h.connected) {
-    // The connection OAuth is the prerequisite — open it straight from the
-    // card (the old panel row's Connect affordance, relocated).
-    connectConnector(h);
-    return;
-  }
-  await toggleHosted(h);   // existing enable path: discovers tools, lands in Your servers
-  if (h.enabled) galleryOpen.value = false;
-}
-
 // "Add server" for everyone, but members cannot complete it. Telling them WHY
 // up front is better than letting them fill a form that 403s on save.
 function startAdd() {
@@ -454,7 +403,9 @@ function startAdd() {
     });
     return;
   }
-  galleryOpen.value = true;
+  // No gallery step: hosted servers are not surfaced in this panel, so "+"
+  // goes straight to the custom-server form.
+  openForm();
 }
 
 function openForm() {
@@ -641,36 +592,6 @@ defineExpose({ load, saveable });
       </ul>
     </template>
   </WsPanel>
-
-  <!-- Add server: the gallery (agent-gallery pattern). Official hosted
-       servers as cards — click enables (copy lands in Your servers, tools
-       discovered); connector cards open the OAuth. Custom = the dashed
-       quiet default that opens the existing add form. -->
-  <WsDialog :open="galleryOpen" width="640px" @close="galleryOpen = false">
-    <template #title>
-      <span>Add server</span>
-      <span class="dialog-sub">Enable a hosted server or connect your own</span>
-    </template>
-    <div class="dlg-col">
-      <div class="card-grid">
-        <button v-for="h in galleryRows" :key="h.key" type="button"
-                :disabled="busyHosted === h.key"
-                class="card"
-                @click="addHostedFromGallery(h)">
-          <span class="card-head">
-            <WsIcon name="server" :size="14" :class="h.requiresConnection && !h.connected ? 'led-off' : 'led-on'" />
-            <span class="card-name ws-truncate">{{ h.name }}</span>
-            <WsChip v-if="h.requiresConnection && !h.connected" title="OAuth connection required" class="oauth-chip">OAuth</WsChip>
-          </span>
-          <span class="card-desc">{{ h.description || 'Hosted MCP server — tools discovered on enable.' }}</span>
-        </button>
-      </div>
-      <button type="button" class="src-card" @click="galleryOpen = false; openForm()">
-        <WsIcon name="plus" :size="14" />
-        Connect a custom MCP server
-      </button>
-    </div>
-  </WsDialog>
 
   <!-- Picked files: what the agent may open on this connection. Removing a row
        drops it from the list; the Google-side grant is per-file and remains

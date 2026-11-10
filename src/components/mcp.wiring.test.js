@@ -203,3 +203,34 @@ describe('McpPanel wiring', () => {
     expect(api.mock.calls.filter(([p]) => p === '/api/mcp/hosted').length).toBe(1);
   });
 });
+
+/**
+ * "+" goes straight to the custom-server form.
+ *
+ * The Add-server gallery was removed: hosted servers are not surfaced in this
+ * panel, and the gallery was a second screen in front of a form the user
+ * already knew they wanted.
+ */
+describe('add server flow', () => {
+  it('opens the form directly, with no gallery step', async () => {
+    const w = mountPanel();
+    await new Promise(r => setTimeout(r, 30));
+    const vm = w.vm.$.setupState;
+    // startAdd gates on the manage capability (members get an explainer toast
+    // instead of a form that would 403 on save). canManage is a computed over
+    // the session, so grant it there rather than assigning the computed.
+    const { useSessionStore } = await import('../stores/session.js');
+    useSessionStore().user = { capabilities: { 'connection:manage': true } };
+    await new Promise(r => setTimeout(r, 10));
+
+    expect(vm.formOpen).toBe(false);
+    vm.startAdd();
+    await new Promise(r => setTimeout(r, 10));
+
+    expect(vm.formOpen).toBe(true);
+    expect(vm.formMode).toBe('add');
+    // No gallery state survives.
+    expect('galleryOpen' in vm).toBe(false);
+    w.unmount();
+  });
+});

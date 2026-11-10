@@ -76,7 +76,14 @@ const currentWorkspace = computed(() =>
 const workspaceInitial = computed(() => ((currentWorkspace.value?.name || 'W')).charAt(0).toUpperCase());
 const workspaceName = computed(() => currentWorkspace.value?.name || 'Workspace');
 const profileOpen = ref(false);
+// Identity footer: NAME on top, EMAIL beneath. /api/me returns both —
+// `userName` is the IdP display name (ClaimTypes.GivenName/Name, falling back
+// to the email) and `email` is the address. Reading only userName rendered the
+// display name on BOTH lines ("Samanta Mansurova" twice, reported 2026-11-09).
 const userName = computed(() => (session.user && (session.user.userName || session.user.email)) || '');
+const userEmail = computed(() => (session.user && session.user.email) || '');
+/** True when the second line would repeat the first — don't print it twice. */
+const showEmail = computed(() => !!userEmail.value && userEmail.value !== userName.value);
 function openWorkspaces() { profileOpen.value = false; manageWsOpen.value = true; }
 function openNewWorkspace() {
   profileOpen.value = false;
@@ -309,8 +316,8 @@ function openMembers(w) { membersDialog.value?.open(w); }
           </div>
           <!-- Identity as a quiet footer row — not the menu's headline. -->
           <div class="tn-identity">
-            <p class="tn-id-name ws-truncate">{{ userName.split('@')[0] }}</p>
-            <p class="tn-id-mail ws-truncate">{{ userName }}</p>
+            <p class="tn-id-name ws-truncate">{{ userName }}</p>
+            <p v-if="showEmail" class="tn-id-mail ws-truncate">{{ userEmail }}</p>
           </div>
           <WsMenuDivider />
           <!-- shell is a plain object holding refs: nested members do NOT

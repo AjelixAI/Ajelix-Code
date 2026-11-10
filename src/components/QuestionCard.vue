@@ -1,5 +1,5 @@
 <script setup>
-import { computed, useId, ref, onMounted, onBeforeUnmount } from 'vue';
+import { computed, useId, ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
 import { useChatStore } from '../stores/chat.js';
 import UiSpinner from './UiSpinner.vue';
 import { WsIcon, WsButton, WsIconButton } from '../ui';
@@ -64,23 +64,31 @@ const allowCustom = computed(() => {
 const selections = computed(() => props.entry.selections[qIdx.value] || []);
 const customText = computed(() => props.entry.customText[qIdx.value] || '');
 
-// "Type your own" is a CHOICE, not an additional field.
-//
-// It used to sit below the options as an always-on textarea, so a user could
-// tick "Option C" AND type text, and the formatter sent both joined with " / "
-// — an ambiguous string the model cannot disambiguate ("did they pick C, or
-// type C plus something else?"). In single-select the two are now mutually
-// exclusive: picking an option clears the text, typing clears the picks.
-//
-// Multi-select keeps the additive behaviour on purpose: there, options are a
-// set and free text is an extra member of that set, which the formatter joins
-// without ambiguity.
+// "Type your own" is a CHOICE with an on-demand editor, not an additional
+// always-visible field. Opening it selects the custom answer immediately;
+// picking another option closes and clears it in single-select mode.
+const customOpen = ref(false);
+watch(qIdx, () => { customOpen.value = false; });
+
 function pick(label) {
   chat.toggleQuestionOption(props.entry, qIdx.value, label);
   if (!multiple.value) {
     // eslint-disable-next-line vue/no-mutating-props -- store-owned entry, designed contract
     props.entry.customText[qIdx.value] = '';
+    customOpen.value = false;
   }
+}
+
+function openCustom() {
+  customOpen.value = true;
+  if (!multiple.value) {
+    // Selecting the custom choice supersedes the normal option immediately.
+    // eslint-disable-next-line vue/no-mutating-props -- store-owned entry, designed contract
+    props.entry.selections[qIdx.value] = [];
+  }
+  nextTick(() => {
+    document.getElementById(`qc-${props.entry.requestId}-${qIdx.value}`)?.focus();
+  });
 }
 
 function onCustomInput(e) {
@@ -135,12 +143,6 @@ function skipThis() {
   // eslint-disable-next-line vue/no-mutating-props -- store-owned entry, designed contract
   props.entry.currentIdx++;
 }
-
-// On the LAST step, surface how many earlier questions will go as "Unanswered"
-// — skipping is legitimate, doing it silently is not.
-const unansweredCount = computed(() =>
-  props.entry.questions.filter((_, i) => !canAnswer(i)).length);
-
 </script>
 
 <template>
@@ -182,18 +184,19 @@ const unansweredCount = computed(() =>
       </button>
     </div>
 
-    <!-- Own answer = a CHOICE, so it is rendered as one: same row grammar as the
-         options, with the radio filled when text is present. Single-select: it
-         is mutually exclusive with the options (picking one clears the other).
-         Multi-select: it joins the selected set, which the formatter can express
-         without ambiguity. -->
-    <div v-if="allowCustom && !expired" class="qc-custom"
-         :data-on="customText.trim() ? 'true' : 'false'">
-      <label class="qc-custom-choice" :for="'qc-' + props.entry.requestId + '-' + qIdx">
+    <!-- Own answer = an OPTION ROW. The editor is hidden until this choice is
+         selected, then opens inside the same row and receives focus. -->
+    <div v-if="allowCustom && !expired" class="qc-custom q-opt"
+         :data-on="customOpen || customText.trim() ? 'true' : 'false'">
+      <button type="button" class="qc-custom-choice"
+              :aria-expanded="customOpen ? 'true' : 'false'"
+              @click="openCustom">
         <span class="q-opt-radio" aria-hidden="true"></span>
         <span class="q-opt-label">{{ multiple ? 'Or add your own answer' : 'Or write your own answer' }}</span>
-      </label>
-      <textarea :id="'qc-' + props.entry.requestId + '-' + qIdx" rows="2"
+      </button>
+      <textarea v-if="customOpen"
+                :id="'qc-' + props.entry.requestId + '-' + qIdx"
+                rows="2"
                 :value="customText"
                 :placeholder="multiple ? 'Adds to the options you picked…' : 'Your answer — replaces any option you picked'"
                 aria-label="Your own answer"
@@ -216,10 +219,6 @@ const unansweredCount = computed(() =>
       <div class="qc-footer-spacer"></div>
 
       <div class="qc-footer-actions">
-        <!-- On the last step, warn about earlier questions left unanswered. -->
-        <span v-if="isLast && unansweredCount" class="qc-unanswered" role="status">
-          {{ unansweredCount }} question{{ unansweredCount === 1 ? '' : 's' }} will be sent as “Unanswered”
-        </span>
         <WsButton variant="secondary" size="sm"
                   :disabled="props.entry.submitting" @click="skipThis">
           {{ isLast ? 'Skip & finish' : 'Skip' }}
@@ -311,13 +310,12 @@ const unansweredCount = computed(() =>
   .q-opt { padding: 11px 10px; }
 }
 
-/* Own answer — same row grammar as the options so it reads as a CHOICE.
-   The radio fills when text is present (data-on), matching .q-opt[data-on]. */
-.qc-custom { padding: 0 16px 12px; }
+/* Own answer — the SAME option row, with the editor nested only when open. */
+.qc-custom { display: block; margin: 0 16px 12px; }
 .qc-custom-choice {
-  display: flex; align-items: center; gap: 8px;
-  margin-bottom: 6px; cursor: text;
-  font-size: var(--ws-fs-13); color: var(--ws-ink);
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 0; border: 0; background: none; text-align: left;
+  cursor: pointer; font-family: inherit; font-size: var(--ws-fs-13); color: var(--ws-ink);
 }
 /* Same filled-dot treatment as .q-opt[data-on], so "own answer" reads as one of
    the choices rather than a separate input. */
@@ -326,7 +324,7 @@ const unansweredCount = computed(() =>
   content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--ws-primary);
 }
 .qc-custom-input {
-  display: block; width: 100%;
+  display: block; width: 100%; margin-top: 8px; box-sizing: border-box;
   background: var(--ws-surface);
   border: 1px solid var(--ws-border); border-radius: var(--ws-radius-md);
   padding: 7px 10px;
@@ -343,7 +341,6 @@ const unansweredCount = computed(() =>
 .qc-footer-spacer { flex: 1; }
 .qc-footer-actions { display: flex; align-items: center; gap: 8px; }
 .qc-next { width: 28px; padding: 0; }
-.qc-unanswered { font-size: var(--ws-fs-11); color: var(--ws-error); margin-right: auto; }
 .qc-send-error {
   margin: 0; padding: 0 16px 10px;
   font-size: var(--ws-fs-11); color: var(--ws-error);

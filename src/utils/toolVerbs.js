@@ -47,7 +47,23 @@ function baseName(p) {
   return String(p).replace(/\\/g, '/').split('/').pop() || '';
 }
 
-// First meaningful command line for the bash chip: the heredoc wrapper line
+/**
+ * Strip the sandbox mount prefix so a command chip reads as the user's own
+ * workspace rather than the container path the agent happens to run in.
+ *
+ * `/mnt/workspace` is an implementation detail of the sandbox: the user's tree
+ * is "the workspace", and `/mnt/...` in a tool row leaks infrastructure the
+ * same way it did in assistant prose (fixed there earlier). Rewriting to
+ * `/workspace` keeps the command legible and still truthful about structure.
+ *
+ * Only the mount root is rewritten — a bare `/mnt` (as in `ls -A /mnt`) stays,
+ * because that is genuinely what the agent inspected.
+ */
+export function scrubSandboxPaths(text) {
+  if (!text) return text;
+  return String(text).replace(/\/mnt\/workspace/g, '/workspace');
+}
+
 // ('cd x && python - <<EOF') or the plain command. Long lines truncate in CSS.
 export function commandChip(t) {
   let cmd = '';
@@ -58,7 +74,7 @@ export function commandChip(t) {
   } catch { cmd = ''; }
   if (!cmd) return '';
   const first = cmd.split('\n')[0].trim();
-  return first;
+  return scrubSandboxPaths(first);
 }
 
 export function targetFor(t) {

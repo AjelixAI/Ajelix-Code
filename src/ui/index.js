@@ -4,6 +4,7 @@ export { default as WsButton } from './WsButton.vue';
 export { default as WsChip } from './WsChip.vue';
 export { default as WsCodeBlock } from './WsCodeBlock.vue';
 export { default as WsCollapse } from './WsCollapse.vue';
+export { default as WsContextMenu } from './WsContextMenu.vue';
 export { default as WsDialog } from './WsDialog.vue';
 export { default as WsIcon } from './WsIcon.vue';
 export { default as WsIconButton } from './WsIconButton.vue';

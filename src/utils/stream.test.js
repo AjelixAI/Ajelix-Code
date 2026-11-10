@@ -9,6 +9,39 @@ import { walkDisplay } from './history.js';
 
 const content = (raw) => JSON.stringify({ content: raw });
 
+describe('finalize settles tools the run never finished', () => {
+  // Reported 2026-11-09: stopping a run mid-tool left the group header spinner
+  // and "Asking you · step 5 of 5" animating forever. The group derives
+  // 'running' from a tool's status, and a cancelled run leaves its last tool in
+  // 'executing' — finalize cleared the placeholder's own flags but not those.
+  it('marks executing and pending tools as cancelled', () => {
+    const d = createStreamDraft();
+    handleStreamEvent(d, 'message_start', JSON.stringify({}));
+    const p = d.currentPlaceholder.value;
+    p.tools = [
+      { id: 'a', name: 'read_file', status: 'completed' },
+      { id: 'b', name: 'bash', status: 'executing' },
+      { id: 'c', name: 'write_file', status: 'pending' },
+    ];
+    finalizePlaceholder(d);
+    const row = d.messages.value.at(-1);
+    expect(row.tools.map(t => t.status)).toEqual(['completed', 'cancelled', 'cancelled']);
+    // The live flag is off, so nothing renders as streaming either.
+    expect(row.isStreaming).toBe(false);
+  });
+
+  it('leaves already-settled tools untouched', () => {
+    const d = createStreamDraft();
+    handleStreamEvent(d, 'message_start', JSON.stringify({}));
+    d.currentPlaceholder.value.tools = [
+      { id: 'a', name: 'bash', status: 'error' },
+      { id: 'b', name: 'read_file', status: 'completed' },
+    ];
+    finalizePlaceholder(d);
+    expect(d.messages.value.at(-1).tools.map(t => t.status)).toEqual(['error', 'completed']);
+  });
+});
+
 describe('stream reducer — buffer invariants', () => {
   it('never writes tokens into messages — only the stream buffer', () => {
     const d = createStreamDraft();

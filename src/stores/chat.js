@@ -2,10 +2,11 @@ import { defineStore } from 'pinia';
 import { useQuestions } from '../composables/useQuestions.js';
 import { useAttachments } from '../composables/useAttachments.js';
 import { pick } from '../utils/format.js';
-import { ref, computed } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { api as apiFetch, ApiUnauthorized, friendlyError } from '../utils/api.js';
 import { artifactOf } from '../utils/markdown.js';
 import * as history from '../utils/history.js';
+import { buildEditRequestTag } from '../utils/editRequestTag.js';
 import * as stream from '../utils/stream.js';
 import { persisted, keyedPersisted } from '../utils/persist.js';
 
@@ -75,43 +76,138 @@ export const useChatStore = defineStore('chat', () => {
   const loadingHistory = ref(false);
   const chatsLoading = ref(false);
   const chatsError = ref('');
-  // Chats with an actively RUNNING agent run (server truth: AgentRuns.State
-  // == 'Running'). Set by loadHistory (per-chat isActive) + SSE open/done;
-  // consumed by the sidebar's running-spinner rows. Reactive Set swapped by
-  // value (never mutated in place) so computed consumers fire.
-  const runningChatIds = ref(new Set());
-  function setChatRunning(id, running) {
-    if (!id) return;
-    const next = new Set(runningChatIds.value);
-    if (running) next.add(id); else next.delete(id);
-    runningChatIds.value = next;
+  // Authoritative run identity/state, keyed by chat. Terminal state is
+  // absorbing for the SAME run; a different runId starts a new record.
+  // A null runId is the rolling-deploy legacy fallback driven by isActive.
+  const chatRuns = ref({});
+  const TERMINAL_RUN_STATES = new Set(['Completed', 'Failed', 'Cancelled']);
+  const RUN_STATES = new Set(['Running', ...TERMINAL_RUN_STATES]);
+  const sameRun = (a, b) => String(a ?? '') === String(b ?? '');
+  function recordRun(id, runId, state) {
+    if (!id || !RUN_STATES.has(state)) return false;
+    const previous = chatRuns.value[id];
+    if (previous && runId != null && sameRun(previous.runId, runId)
+      && TERMINAL_RUN_STATES.has(previous.state)) return false;
+    chatRuns.value = { ...chatRuns.value, [id]: { runId: runId ?? null, state } };
+    return true;
   }
+  function runSnapshot(row) {
+    const run = pick(row, 'run');
+    if (!run) return null;
+    const runId = pick(run, 'runId');
+    const state = pick(run, 'state');
+    return runId && RUN_STATES.has(state) ? { runId, state } : null;
+  }
+  function reconcileRunSnapshot(id, row, { legacyAbsentIsActive = false } = {}) {
+    const snapshot = runSnapshot(row);
+    if (snapshot) {
+      recordRun(id, snapshot.runId, snapshot.state);
+      return chatRuns.value[id];
+    }
+    const current = chatRuns.value[id];
+    // isActive is only a legacy fallback. It must never override a real
+    // run-scoped record (including a terminal record with a live source).
+    if (!current || current.runId == null) {
+      const active = pick(row, 'isActive') === true;
+      if (active || legacyAbsentIsActive || pick(row, 'isActive') === false) {
+        recordRun(id, null, active ? 'Running' : 'Completed');
+      }
+    }
+    return null;
+  }
+  const runningChatIds = computed(() => new Set(
+    Object.entries(chatRuns.value)
+      .filter(([, run]) => run.state === 'Running')
+      .map(([id]) => id),
+  ));
 
-  // ── Follow-up queue (typed while a run streams) ──
-  // The composer accepts messages while isStreaming and stages them here;
-  // each drains FIFO when the CURRENT run completes ('done'). Scope:
-  // conversation-session — newChat() and loadHistory() (chat switch) CLEAR
-  // it: the user typed the follow-up for the chat they were looking at, and
-  // silently re-homing it into another chat would misdirect the message.
-  // Edit-resends and question answers keep the hard isStreaming block.
-  const queuedMessages = ref([]);   // [{ id, text }]
+  // ── Durable per-chat follow-up FIFO ──
+  // Queued text survives reloads and chat switches. The queue item's UUID is
+  // also its eventual clientRequestId, so a crash between acceptance and local
+  // dequeue cannot produce a second provider run or durable user row.
+  const QUEUE_STORAGE_KEY = 'aj.steerQueues';
+  const queuedMessages = ref([]);   // active chat: [{ id, text }]
+  const queueOwnerId = ref(null);
   const MAX_QUEUED = 10;
+  function readQueues() {
+    try {
+      const value = JSON.parse(localStorage.getItem(QUEUE_STORAGE_KEY) || '{}');
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    } catch { return {}; }
+  }
+  function persistQueue() {
+    const owner = queueOwnerId.value;
+    if (!owner) return;
+    const queues = readQueues();
+    if (queuedMessages.value.length) queues[owner] = queuedMessages.value.map(({ id, text }) => ({ id, text }));
+    else delete queues[owner];
+    try { localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queues)); } catch { /* in-memory queue remains usable */ }
+  }
+  function activateQueueFor(id) {
+    if (queueOwnerId.value === id) return;
+    const previousOwner = queueOwnerId.value;
+    const previousLength = queuedMessages.value.length;
+    queueOwnerId.value = id;
+    const rows = id ? readQueues()[id] : [];
+    queuedMessages.value = Array.isArray(rows)
+      ? rows.filter(item => item && typeof item.id === 'string' && typeof item.text === 'string').slice(0, MAX_QUEUED)
+      : [];
+    if (previousOwner && previousOwner !== id && previousLength === 0) syncSteerFlag(previousOwner, false);
+    if (id) syncSteerFlag(id, queuedMessages.value.length > 0);
+  }
   function queueFollowUp(text) {
     const t = (text || '').trim();
+    activateQueueFor(chatId.value);
     if (!t || queuedMessages.value.length >= MAX_QUEUED) return null;
     const item = { id: crypto.randomUUID(), text: t };
     queuedMessages.value = [...queuedMessages.value, item];
+    persistQueue();
     return item;
   }
+
+  // Stop flags are independent per chat. Switching views does NOT clear an
+  // old chat's flag: its run must still stop so its durable FIFO can advance.
+  const steerFlag = new Map();
+  const steerSyncChains = new Map();
+  function syncSteerFlag(id, pending) {
+    if (!id || steerFlag.get(id) === pending || (!steerFlag.has(id) && !pending)) return;
+    steerFlag.set(id, pending);
+    const previous = steerSyncChains.get(id) || Promise.resolve();
+    const task = previous.then(() => apiFetch(`/api/agent/${id}/steer`, {
+      method: 'PUT', body: { pending },
+    })).catch(() => { /* ordinary sends also clear/re-arm their run's stop flag */ });
+    steerSyncChains.set(id, task);
+  }
+  watch(() => queuedMessages.value.length, (len) => {
+    if (queueOwnerId.value) syncSteerFlag(queueOwnerId.value, len > 0);
+  }, { flush: 'post' });
   function removeQueued(id) {
     queuedMessages.value = queuedMessages.value.filter(q => q.id !== id);
+    persistQueue();
   }
+  // FIFO drain through the NORMAL send path. The native flag only stops the
+  // run; delivery is this — the same call a manual send makes. `draining`
+  // prevents concurrent terminal events from sending the same item twice.
+  let draining = false;
   async function drainQueue() {
-    if (isStreaming.value || !queuedMessages.value.length) return;
-    const next = queuedMessages.value[0];
-    queuedMessages.value = queuedMessages.value.slice(1);
-    try { await sendMessage(next.text); }
-    catch { /* sendMessage surfaced the error; the queued item is dropped (plain-send parity) */ }
+    if (draining || isStreaming.value || !queuedMessages.value.length || !chatId.value) return;
+    draining = true;
+    try {
+      const next = queuedMessages.value[0];
+      // Tell the server whether MORE steers are still waiting behind this one,
+      // so the run it starts stops at its first boundary and the next message
+      // goes out too. Without it only the first queued message ever interrupts.
+      const more = queuedMessages.value.length > 1;
+      const ok = await sendMessage(next.text, { steerAfter: more, clientRequestId: next.id });
+      if (ok) removeQueued(next.id);
+      else if (error.value) {
+        // Transient failure: retry once the run row settles. Bounded — the
+        // retry only re-runs while a queue item is pending and nothing streams.
+        error.value = null;
+        setTimeout(() => { void drainQueue(); }, 700);
+      }
+    } catch { /* sendMessage surfaced it; the item stays queued */ }
+    finally { draining = false; }
   }
 
   // ── Message branching (B2C selectedVersions + branch walk) ──
@@ -260,6 +356,11 @@ export const useChatStore = defineStore('chat', () => {
       },
       draft: null,       // ACTIVE: null (public refs own the data); background: bound to refs
       eventSource: null,
+      runId: null,
+      lastEventId: null,
+      terminalHint: null,
+      finalizedRunId: null,
+      finalizedLegacy: false,
       stallTimer: null,
       isStreaming: false,   // background-phase flag (active phase reads the public ref)
     };
@@ -335,11 +436,49 @@ export const useChatStore = defineStore('chat', () => {
   // The stall clock resets on EVERY stream event — folded directly into the
   // handler (no alias/wrapper indirection).
 
+  function parseEventPayload(raw) {
+    if (typeof raw !== 'string' || raw === '[DONE]') return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch { return null; }
+  }
+  function compareRedisIds(a, b) {
+    const left = /^(\d+)-(\d+)$/.exec(String(a));
+    const right = /^(\d+)-(\d+)$/.exec(String(b));
+    if (!left || !right) return null;
+    const ms = BigInt(left[1]) - BigInt(right[1]);
+    if (ms) return ms < 0n ? -1 : 1;
+    const seq = BigInt(left[2]) - BigInt(right[2]);
+    return seq < 0n ? -1 : seq > 0n ? 1 : 0;
+  }
+  function acceptEventSequence(session, sequence) {
+    if (sequence == null || sequence === '') return true;
+    const id = String(sequence);
+    if (session.lastEventId) {
+      const order = compareRedisIds(id, session.lastEventId);
+      if (order != null && order <= 0) return false;
+      if (order == null) return true;
+    }
+    session.lastEventId = id;
+    return true;
+  }
+
   // Session-scoped handler: events from ANY chat's EventSource mutate THAT
   // chat's session draft (public refs when it's the active one). This is the
   // core of parallel runs: a background chat's stream never touches the
   // active session's state.
-  function handleSSEEventFor(sessionChatId, eventType, raw) {
+  function handleSSEEventFor(sessionChatId, eventType, raw, src, event) {
+    const sourceSession = sessions.get(sessionChatId);
+    if (!sourceSession || sourceSession.eventSource !== src) return;
+    const payload = parseEventPayload(raw);
+    const eventRunId = pick(payload, 'runId');
+    const expectedRunId = chatRuns.value[sessionChatId]?.runId ?? sourceSession.runId;
+    if (eventRunId && expectedRunId && !sameRun(eventRunId, expectedRunId)) return;
+    if (eventRunId && !sourceSession.runId) {
+      sourceSession.runId = eventRunId;
+      recordRun(sessionChatId, eventRunId, 'Running');
+    }
     const isActive = sessionChatId === chatId.value;
     let draft, session;
     if (isActive) {
@@ -354,6 +493,9 @@ export const useChatStore = defineStore('chat', () => {
       if (!session.draft) return;
       draft = session.draft;
     }
+    if (!acceptEventSequence(sourceSession, event?.lastEventId)) return;
+    if (eventType === 'cancelled') sourceSession.terminalHint = 'Cancelled';
+    else if (eventType === 'error' || eventType === 'run_timeout') sourceSession.terminalHint = 'Failed';
     resetStallClockFor(sessionChatId, draft);
     // Pure state machine (utils/stream.js) — the [DONE] marker routes to
     // transport teardown; every other event mutates THAT session's draft.
@@ -475,6 +617,10 @@ export const useChatStore = defineStore('chat', () => {
         method: 'PUT',
         body: { todos: todos.value.map(t => ({ id: t.id, content: t.content, status: t.status, priority: t.priority ?? 'medium' })) },
       });
+      // The sidebar badge for OTHER rows reads the `/chats` snapshot, so a
+      // manual toggle must refresh it too — otherwise the count the user just
+      // changed stays stale everywhere but this chat's own badge.
+      void loadChats();
     } catch (e) {
       if (!(e instanceof ApiUnauthorized)) error.value = 'Could not save tasks';
     } finally { todosSaving.value = false; }
@@ -521,7 +667,8 @@ export const useChatStore = defineStore('chat', () => {
     if (serverCancel && target) {
       // Stop = the run ends: drop the sidebar spinner immediately (the server
       // flips AgentRuns.State shortly after; loadChats reconciles).
-      setChatRunning(target, false);
+      const runId = chatRuns.value[target]?.runId ?? sessions.get(target)?.runId ?? null;
+      recordRun(target, runId, 'Cancelled');
       try {
         cancelRequest = fetch(`/api/agent/${target}/cancel`, { method: 'POST', keepalive: true })
           .catch(() => { /* stream teardown below still finalizes the UI */ });
@@ -598,7 +745,7 @@ export const useChatStore = defineStore('chat', () => {
   // the transport + teardown contract lives here, once. Callers stash the
   // request fields on the row (`enqueueContent`/`enqueueParentId`/
   // `enqueueFiles`) — history.loadHistoryRows strips them before persist.
-  async function enqueue(text, { row, agentName } = {}) {
+  async function enqueue(text, { row, agentName, steerAfter } = {}) {
     // Capture BEFORE any await: by completion time the user may have switched
     // away — both the no-chat first send AND an existing-chat send straddling
     // a switch. sendChatIdAtStart is the view at entry; the completion path
@@ -630,6 +777,7 @@ export const useChatStore = defineStore('chat', () => {
       ...(row.enqueueVersion != null ? { version: row.enqueueVersion } : {}),
       files: row.enqueueFiles || [],
       ...(reasoningEffort.value ? { reasoningEffort: reasoningEffort.value } : {}),
+      ...(steerAfter ? { steerAfter: true } : {}),
     };
     try {
       let resp; try {
@@ -646,7 +794,7 @@ export const useChatStore = defineStore('chat', () => {
           finalisePlaceholder();
           isStreaming.value = false;
           clearBuffers();
-          return row;
+          return false;   // not sent — the caller must not consume its input
         }
         throw e;
       }
@@ -660,12 +808,24 @@ export const useChatStore = defineStore('chat', () => {
       // straddles a switch — capture the originating id at enqueue ENTRY
       // (sendChatIdAtStart) so any later view change is detected, not just
       // the no-chat one (which can never observe a switch by construction).
+      // A normal send that the API read as a STEER means the previous run's row
+      // had not been deleted yet. No run started, so this must report failure:
+      // the FIFO retries instead of silently dropping the message.
+      if (pick(resp || {}, 'status') === 'steered') {
+        finalisePlaceholder();
+        isStreaming.value = false;
+        clearBuffers();
+        messages.value = messages.value.filter(m => m !== row);
+        return false;
+      }
       const serverChatId = pick(resp || {}, 'chatId') || chatId.value;
+      const runId = pick(resp || {}, 'runId') || pick(resp || {}, 'jobId');
+      if (serverChatId) recordRun(serverChatId, runId ?? null, 'Running');
       const switchedAway = chatId.value !== null && chatId.value !== serverChatId
         && chatId.value !== sendChatIdAtStart;
       if (serverChatId && !switchedAway) {
         if (serverChatId !== chatId.value) chatId.value = serverChatId;
-        openEventStream(serverChatId);
+        openEventStream(serverChatId, runId);
       } else if (switchedAway) {
         // The optimistic row + placeholder live in the PUBLIC refs, which
         // the switch already rebound to the NEW chat's arrays — capturing
@@ -678,7 +838,7 @@ export const useChatStore = defineStore('chat', () => {
         bg.draft = buildDraft(ref(serverChatId), bg.refs.messages, bg.refs.currentPlaceholder,
           bg.refs.streamContent, bg.refs.streamReasoning, bg.refs.error, bg.refs.todos);
         sessions.set(serverChatId, bg);
-        openEventStream(serverChatId);
+        openEventStream(serverChatId, runId);
         // The RUN is background now — the VIEW (the chat the user switched
         // to) is not streaming.
         isStreaming.value = false;
@@ -690,43 +850,50 @@ export const useChatStore = defineStore('chat', () => {
       clearBuffers();
       throw e;
     }
-    return row;
+    return true;   // accepted: the run exists server-side
   }
 
   /**
-   * Graceful steering: keep the text in the local FIFO and ask the active run
-   * to stop after its current step. `done` drains ONE item through sendMessage,
-   * which creates the durable user row and the next ordinary run.
+   * Graceful steering: queue the text, then ask the CURRENT run to finish at
+   * its next safe loop boundary. `done` drains exactly ONE queued item through
+   * sendMessage, which creates the durable user row and the next normal run.
+   * No user row is appended here — strict user/agent alternation is preserved.
    */
   async function steer(text) {
-    const content = (text || '').trim();
-    if (!content) return null;
-    const item = queueFollowUp(content);
+    const t = (text || '').trim();
+    if (!t) return null;
+    const item = queueFollowUp(t);
     if (!item) {
       error.value = `You can queue up to ${MAX_QUEUED} messages.`;
       return null;
     }
     try {
-      const resp = await apiFetch(`/api/agent/${encodeURIComponent(chatId.value)}/steer`, {
+      const resp = await apiFetch(`/api/agent/${activeAgent.value?.key || 'general-agent'}/messages`, {
         method: 'POST',
-        body: { content },
+        body: {
+          chatId: chatId.value,
+          content: t,
+          model: model.value,
+          mode: activeAgent.value?.key,
+          clientRequestId: item.id,
+          // Declare the intent: the server must not GUESS "steer" from a live
+          // run, because the finished run's row outlives the run by a moment
+          // and a follow-up send would be misread as another steer.
+          steer: true,
+        },
       });
-      const status = String(pick(resp || {}, 'status') || '').toLowerCase();
-      const started = resp?.started === true
-        || ['running', 'queued', 'already-running'].includes(status)
-        || !!(pick(resp || {}, 'runId') || pick(resp || {}, 'jobId'));
+      const started = resp?.status !== 'steered';
       if (started) {
-        // The previous run ended before the stop arrived, so the API started
-        // this text as an ordinary run. Attach to THAT run; draining the item
-        // through sendMessage as well would enqueue a duplicate user turn.
+        // The run had already ended, so the API accepted this as an ordinary
+        // new run instead of a steer. Attach to it and drop the chip.
         removeQueued(item.id);
-        const id = pick(resp || {}, 'chatId') || chatId.value;
+        const id = resp?.chatId || chatId.value;
         if (id) await loadHistory(id, undefined, { clearQueue: false });
       }
       return { ...item, started };
     } catch (e) {
       removeQueued(item.id);
-      error.value = friendlyError(e, 'Could not steer the active run — please try again.');
+      error.value = friendlyError(e);
       return null;
     }
   }
@@ -741,13 +908,17 @@ export const useChatStore = defineStore('chat', () => {
     // (the previous layout had a real await gap between check and set — the
     // comment claimed otherwise; only the composer's local flag masked it).
     // The early-return paths below reset it.
-    if (isStreaming.value) return;
+    // `false` = nothing was sent (busy, or nothing to send), so the caller must
+    // NOT treat the input as consumed. The FIFO drain depends on this: a silent
+    // early return used to be indistinguishable from success and ate the
+    // message outright.
+    if (isStreaming.value) return false;
     isStreaming.value = true;
     const staged = opts.staged ?? await attachments.takeForSend();
     const hasText = !!text?.trim();
     if (!hasText && staged.length === 0) {
       isStreaming.value = false;
-      return;
+      return false;
     }
     error.value = null;
     const parts = [];
@@ -790,7 +961,7 @@ export const useChatStore = defineStore('chat', () => {
     const tipRow = history.walkTipRow(messages.value, selectedVersions.value);
     const sendReplyTo = tipRow ? persistedMessageId(tipRow) : null;
     const userMessage = {
-      id: crypto.randomUUID(),
+      id: opts.clientRequestId || crypto.randomUUID(),
       role: 'user',
       ...(parts.length ? { content: parts } : { content: text }),
       // Agent-facing only — prepended to the wire `content` in enqueue().
@@ -829,19 +1000,21 @@ export const useChatStore = defineStore('chat', () => {
       // nonexistent id (blank fork). The send didn't happen; the selection
       // it created must not survive either.
       messages.value = messages.value.filter(m => m !== userMessage);
-      return userMessage;
+      return false;   // no chat, no run — the input was not consumed
     }
 
     startStreamPlaceholder(userMessage);
     const agentName = opts.agentName || activeAgent.value || DEFAULT_AGENT_KEY;
     try {
-      return await enqueue(text, { row: userMessage, agentName });
+      return await enqueue(text, { row: userMessage, agentName, steerAfter: opts.steerAfter });
     } catch {
       // enqueue already surfaced the error + tore down stream state; the
       // rethrow is only for fork-owning callers (sendEdit rolls back its
       // optimistic branch). The plain path keeps the optimistic row — it
       // becomes the visible "message sent but failed" bubble the user can retry from.
-      return userMessage;
+      // `false` tells the FIFO drain to KEEP the queued item rather than
+      // treating a failed send as delivered.
+      return false;
     }
   }
 
@@ -960,20 +1133,32 @@ export const useChatStore = defineStore('chat', () => {
     return s?.eventSource || null;
   }
 
-  function openEventStream(chatIdForStream) {
-    // One source per chat: a re-open (reconnect path) replaces THAT chat's
-    // source; other chats' sources are untouched.
-    // A first send from the landing view has no session record yet — CREATE
-    // and register one. `if (session)` used to drop the fresh source on the
-    // floor: no stall indicator, Stop couldn't close the transport, and a
-    // switch-away-and-back mid-run attached a SECOND source whose replayed
-    // events duplicated the streamed reply.
+  function openEventStream(chatIdForStream, runId) {
+    // One source per chat. A manual reconnect retains both run identity and
+    // the replay cursor; a different run starts a fresh cursor.
     const session = sessions.get(chatIdForStream) || createSession(chatIdForStream);
     sessions.set(chatIdForStream, session);
-    if (session.eventSource) { session.eventSource.close(); session.eventSource = null; }
-    const src = new EventSource(`/api/agent/${chatIdForStream}/stream?t=${Date.now()}`);
+    const currentRun = chatRuns.value[chatIdForStream];
+    const requestedRunId = runId ?? (currentRun ? currentRun.runId : session.runId) ?? null;
+    const newIdentity = !sameRun(requestedRunId, session.runId);
+    if (newIdentity || (requestedRunId == null && session.finalizedLegacy
+      && chatRuns.value[chatIdForStream]?.state === 'Running')) {
+      session.lastEventId = null;
+      session.terminalHint = null;
+      session.finalizedRunId = null;
+      session.finalizedLegacy = false;
+    }
+    session.runId = requestedRunId;
+    if (requestedRunId != null || !chatRuns.value[chatIdForStream]) {
+      recordRun(chatIdForStream, requestedRunId, 'Running');
+    }
+    if (session.eventSource) session.eventSource.close();
+    const query = new URLSearchParams({ t: String(Date.now()) });
+    if (session.lastEventId) query.set('after', session.lastEventId);
+    if (session.runId) query.set('runId', String(session.runId));
+    const src = new EventSource(`/api/agent/${chatIdForStream}/stream?${query}`);
+    src.ajRunId = session.runId;
     session.eventSource = src;
-    setChatRunning(chatIdForStream, true);
     // Run-identity hygiene: drop PENDING delta slots from any previous run
     // (a chat switch mid-compose can leave them on the new placeholder) —
     // a replayed tool_executing from the OLD run must never mutate THIS
@@ -983,21 +1168,44 @@ export const useChatStore = defineStore('chat', () => {
     }
     // RunEvents.cs contract — ALL event types the agent may emit (adding names
     // here is required when a new run event lands; the switch tolerates extras).
-    for (const ev of ['content','reasoning','message_start','message_complete','tool_executing','tool_complete','tool_call_delta','tool_request','turn_complete','loop_complete','retrying','agent_handoff','topic','todo_updated','playbooks_changed','knowledgebases_changed','error','cancelled','run_timeout','stream_reset','heartbeat']) {
-      src.addEventListener(ev, (e) => handleSSEEventFor(chatIdForStream, ev, e.data));
+    for (const ev of ['user_message','content','reasoning','message_start','message_complete','tool_executing','tool_complete','tool_call_delta','tool_request','turn_complete','loop_complete','retrying','agent_handoff','topic','todo_updated','playbooks_changed','knowledgebases_changed','error','cancelled','run_timeout','stream_reset','heartbeat']) {
+      src.addEventListener(ev, (e) => handleSSEEventFor(chatIdForStream, ev, e.data, src, e));
     }
     // done: THIS session's terminal — close only its source; a BACKGROUND
     // session finalizes into its own rows (its messages array lives in the
     // session), so reopening that chat later shows the completed reply.
-    src.addEventListener('done', () => {
-      src.close();
+    src.addEventListener('done', (e) => {
       const s2 = sessions.get(chatIdForStream);
-      if (s2) s2.eventSource = null;
-      setChatRunning(chatIdForStream, false);
+      if (!s2 || s2.eventSource !== src) return;
+      const payload = parseEventPayload(e.data);
+      const payloadRunId = pick(payload, 'runId');
+      const terminalRunId = payloadRunId || s2.runId || null;
+      const currentRunId = chatRuns.value[chatIdForStream]?.runId;
+      if ((payloadRunId && s2.runId && !sameRun(payloadRunId, s2.runId))
+        || (currentRunId && terminalRunId && !sameRun(currentRunId, terminalRunId))) return;
+      if (!acceptEventSequence(s2, e.lastEventId || pick(payload, 'sequence'))) return;
+      if (terminalRunId ? s2.finalizedRunId && sameRun(s2.finalizedRunId, terminalRunId) : s2.finalizedLegacy) return;
+      const wireState = pick(payload, 'state');
+      const state = TERMINAL_RUN_STATES.has(wireState) ? wireState : (s2.terminalHint || 'Completed');
+      recordRun(chatIdForStream, terminalRunId, state);
+      if (terminalRunId) s2.finalizedRunId = terminalRunId;
+      else s2.finalizedLegacy = true;
+      src.close();
+      if (s2.eventSource === src) s2.eventSource = null;
       finalizeStreamFor(chatIdForStream, s2);
-      // Queued follow-ups belong to the VIEWED chat: drain only when the
-      // finished run is the one the user is looking at.
-      if (chatIdForStream === chatId.value) void drainQueue();
+      // The run stopped (possibly because a steer flag was raised). Send the
+      // next queued message through the ORDINARY send path — the exact same
+      // call a manual send makes — so there is one delivery path and nothing to
+      // duplicate. FIFO: each queued message becomes its own run.
+      if (chatIdForStream === chatId.value && queuedMessages.value.length) {
+        void drainQueue();
+      }
+      // The run may have closed (or left open) tasks. Other rows' badges read
+      // the `/chats` snapshot, which nothing refreshed after a run — so a chat's
+      // badge could disagree with its own panel for the rest of the tab's life.
+      // One refetch per finished run keeps the snapshot honest; the viewed chat
+      // reads live state regardless.
+      void loadChats();
     });
     // EventSource reconnects natively on network blips (readyState CONNECTING),
     // but a non-200 response (401 stale session, 5xx upstream) FAILS the
@@ -1007,23 +1215,31 @@ export const useChatStore = defineStore('chat', () => {
     // Auth expiry redirects to login via apiFetch's 401 contract.
     let errStreak = 0;
     src.onerror = async () => {
+      if (sessions.get(chatIdForStream)?.eventSource !== src) return;
       const isActive = chatIdForStream === chatId.value;
       const stillStreaming = isActive ? isStreaming.value : (sessions.get(chatIdForStream)?.isStreaming ?? false);
-      if (!stillStreaming && src) { src.close(); if (sessions.get(chatIdForStream)) sessions.get(chatIdForStream).eventSource = null; return; }
+      if (!stillStreaming) {
+        src.close();
+        const current = sessions.get(chatIdForStream);
+        if (current?.eventSource === src) current.eventSource = null;
+        return;
+      }
       errStreak++;
       const detach = () => {
         src.close();
         const s2 = sessions.get(chatIdForStream);
-        if (s2) s2.eventSource = null;
+        if (s2?.eventSource === src) s2.eventSource = null;
         // Failed (non-200) sources fail PERMANENTLY — EventSource does not
         // auto-retry. Mark the session reconnect-due; its loadHistory (now or
-        // when the user returns to it) reattaches via the isActive path.
+        // when the user returns to it) reattaches via the run snapshot path.
         if (s2) s2.needsReconnect = true;
       };
       if (src.readyState === EventSource.CLOSED || errStreak >= 4) {
         // CLOSED = permanent failure (non-200); errStreak>=4 = back off hard.
         // Both recover identically: detach, surface, probe auth, resume.
         detach();
+        // Transport failure is not a run outcome. Keep the Running record;
+        // the run-scoped history snapshot reconciles it on reconnect.
         if (isActive) {
           isStreaming.value = false;
           finalisePlaceholder();
@@ -1037,7 +1253,8 @@ export const useChatStore = defineStore('chat', () => {
           // during the await — recovering into the NEW chat under the OLD
           // chat's error banner was the stale-guard miss.
           await apiFetch('/api/me');
-          if (isActive && chatIdForStream === chatId.value && !isStreaming.value && chatId.value) {
+          if (isActive && chatIdForStream === chatId.value && !isStreaming.value && chatId.value
+            && !sessions.get(chatIdForStream)?.eventSource) {
             await loadHistory(chatId.value, activeTopic.value, { clearQueue: false });
           }
         } catch { /* 401 already redirected; outage → user can resend */ }
@@ -1118,6 +1335,10 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function switchProject(p) {
+    // Unsent attachments are view-local; durable text queues remain owned by
+    // their original chats and resume when those chats are reopened.
+    activateQueueFor(null);
+    attachments.discardAll();
     activeProject.value = p;
     projectId.value = p?.id ?? null;
     meta.value.projectId = p?.id ?? null;
@@ -1260,15 +1481,12 @@ export const useChatStore = defineStore('chat', () => {
   // chat B's chatId.
   let historySeq = 0;
 
-  // `clearQueue: false` for the automatic reconnect path (same chat, from
-  // onerror): the user queued follow-ups while watching the run — wiping
-  // them on a connection blip silently lost user input. Only a real chat
-  // switch (different chat) clears the queue.
+  // `clearQueue: false` keeps the active queue untouched during automatic
+  // reconnect. A real chat open activates that chat's durable FIFO instead.
   async function loadHistory(id, topic, { clearQueue = true } = {}) {
     if (clearQueue) {
-      // Chat switch: the queued follow-ups belonged to the chat the user was
-      // reading — carrying them into a different chat would misdirect them.
-      queuedMessages.value = [];
+      activateQueueFor(id);
+      attachments.discardAll();
     }
     // ── Chat switch = view change ONLY ──
     // Stash the old chat's state into its session; if it was streaming, its
@@ -1325,6 +1543,9 @@ export const useChatStore = defineStore('chat', () => {
       const data = await apiFetch('/api/chats/' + chatId.value);   // → /cloud/v1/chats/{id}; 401 → redirect to login
       if (seq !== historySeq) return;   // superseded by a newer chat switch
       activeTopic.value = pick(data, 'topic') || activeTopic.value;
+      // Run snapshots reconcile immediately, regardless of transport age or
+      // readiness. Legacy isActive is consulted only without a run record.
+      const snapshot = reconcileRunSnapshot(targetId, data);
       // Pure pipeline (utils/history.js): normalize wire casing + fold tool
       // rows, then consolidate persisted per-iteration rows into display turns.
       // MERGE, never overwrite, when the chat is streaming: a refresh must
@@ -1336,7 +1557,6 @@ export const useChatStore = defineStore('chat', () => {
         ? history.mergeHistoryWithLiveRows(restored, messages.value)
         : restored;
       hasMoreAtStart.value = data.hasMore === true;
-
       // Persisted task list — ALWAYS hydrated, including mid-run.
       //
       // It used to sit inside the !streamingNow block, so opening a chat whose
@@ -1365,18 +1585,23 @@ export const useChatStore = defineStore('chat', () => {
       // session (normal reconnect), OR the active send still in flight
       // (isStreaming with no source yet — the pre-openEventStream window).
       // A background chat streaming elsewhere must NOT block this attach.
-      const alreadyStreaming = wasStreamingHere
-        || !!sessions.get(chatId.value)?.eventSource;
-      if ((data.isActive === true) && !alreadyStreaming && chatId.value) {
+      const currentRun = chatRuns.value[chatId.value];
+      const runIsActive = snapshot
+        ? snapshot.state === 'Running'
+        : (!currentRun || currentRun.runId == null) && data.isActive === true;
+      const source = sessions.get(chatId.value)?.eventSource;
+      const expectedRunId = snapshot?.runId ?? currentRun?.runId;
+      const sourceMatches = !!source && (!expectedRunId || sameRun(source.ajRunId, expectedRunId));
+      const alreadyStreaming = sourceMatches || (wasStreamingHere && !source);
+      if (runIsActive && !alreadyStreaming && chatId.value) {
         // Server truth: a run IS executing for this chat. isStreaming gates the
         // composer's Stop button + Esc-to-cancel — without this a refresh
         // mid-run left the run unstoppable from the UI (the run kept going
         // server-side while the composer showed Send).
         isStreaming.value = true;
-        setChatRunning(chatId.value, true);
-        openEventStream(chatId.value);
-      } else if (data.isActive === false) {
-        setChatRunning(chatId.value, false);
+        openEventStream(chatId.value, snapshot?.runId);
+      } else if ((snapshot && TERMINAL_RUN_STATES.has(snapshot.state))
+        || (!snapshot && (!currentRun || currentRun.runId == null) && data.isActive === false)) {
         // Run over (or never started): any snapshot question card for THIS chat can no longer be answered — the agent already timed out.
         // Prune them so rehydrate can't resurrect dead cards.
         questions.pruneFor(chatId.value);
@@ -1384,6 +1609,9 @@ export const useChatStore = defineStore('chat', () => {
       // Suspended-question rehydration: cards snapshotted before the page
       // went away re-show as resumed cards (chat-scoped inside the composable).
       questions.rehydrate(chatId.value);
+      // A terminal run may have finished while this chat was closed or the app
+      // was restarted. Its durable FIFO resumes from the original queue IDs.
+      if (!runIsActive && queuedMessages.value.length && !isStreaming.value) void drainQueue();
     } catch {
       if (seq === historySeq) error.value = 'Failed to load chat history';
     } finally {
@@ -1440,12 +1668,20 @@ export const useChatStore = defineStore('chat', () => {
       if (projectId.value != null ? projectId.value !== target : projectsLoaded.value) return;
       chats.value = rows;
       chatsError.value = '';
-      // Server truth on which chats hold a live run (AgentRuns.State ==
-      // 'Running', ChatsEndpoints.ListChats). Union with the tab-local set
-      // (this tab's live SSE markers) and drop ids no longer listed.
+      // Run snapshots are authoritative and reconcile immediately. A terminal
+      // snapshot wins even while its EventSource is still open; isActive is
+      // only the legacy fallback when no run-scoped record exists.
       const listed = new Set(chats.value.map(c => (c.id || c.Id)));
-      const server = new Set(chats.value.filter(c => c.isActive === true).map(c => (c.id || c.Id)));
-      runningChatIds.value = new Set([...runningChatIds.value, ...server].filter(id => listed.has(id)));
+      for (const row of chats.value) {
+        const id = row.id || row.Id;
+        if (id) reconcileRunSnapshot(id, row, { legacyAbsentIsActive: true });
+      }
+      const staleIds = Object.keys(chatRuns.value).filter(id => !listed.has(id));
+      if (staleIds.length) {
+        const next = { ...chatRuns.value };
+        for (const id of staleIds) delete next[id];
+        chatRuns.value = next;
+      }
       // Session eviction: sessions retain message arrays + draft refs for
       // EVERY chat ever opened this tab (previously unbounded — long-lived
       // tabs grew linearly). Drop sessions for chats the server no longer
@@ -1463,8 +1699,8 @@ export const useChatStore = defineStore('chat', () => {
     finally { chatsLoading.value = false; }
   }
   function newChat() {
-    // Leaving for a fresh chat drops staged follow-ups with the session.
-    queuedMessages.value = [];
+    // The previous chat's durable FIFO remains available on reopen.
+    activateQueueFor(null);
     // Stash the old chat (background run keeps streaming into its session);
     // pure view reset for the landing view — no source is closed.
     if (chatId.value) stashActiveSession(chatId.value);
@@ -1485,15 +1721,29 @@ export const useChatStore = defineStore('chat', () => {
   // project storage — the anchored first message gives it the target, and
   // the versioning layer tracks every change it makes. Works for a single
   // file AND a whole folder (a folder = "the app") — same contract.
-  async function newChatForPath(targetPath, name, instruction = '') {
+  async function newChatForPath(targetPath, name, instruction = '', kind = '') {
+    // A caller that forgets `.value` on its ref hands us undefined; fail with a
+    // message that names the problem instead of "cannot read properties of
+    // undefined (reading 'replace')" from deep inside this function.
+    if (typeof targetPath !== 'string' || !targetPath) {
+      throw new Error('newChatForPath: targetPath is required (got ' + typeof targetPath + ')');
+    }
     newChat();
     const clean = targetPath.replace(/\/+$/, '');
-    const isFolder = !clean.includes('.') || clean.endsWith('/');
-    const subject = isFolder ? `the folder ${clean}` : `the file ${clean}`;
+    // The CALLER knows whether this is a folder (it has the row). Guessing from
+    // "does the path contain a dot" misclassified every extensionless file —
+    // Makefile, Dockerfile, LICENSE, README all came out as folders.
+    const isFolder = kind ? kind === 'folder' : (clean.endsWith('/') || !clean.split('/').pop().includes('.'));
     activeTopic.value = `Edit: ${name || clean.split('/').pop()}`;
-    const text = instruction.trim()
-      ? `Work on ${subject} in this project's workspace. Read it before making changes. ${instruction.trim()}`
-      : `Work on ${subject} in this project's workspace. Read it first, then ask what I'd like to change.`;
+    // A TAGGED one-liner, exactly like the playbook directives: the user
+    // clicked "Edit with AI", they did not type a paragraph. UserRow renders
+    // the tag as a chip and the model still gets an unambiguous target.
+    const text = buildEditRequestTag({
+      path: clean,
+      name: name || clean.split('/').pop(),
+      kind: isFolder ? 'folder' : 'file',
+      instruction,
+    });
     await sendMessage(text);
   }
 
@@ -1549,6 +1799,6 @@ export const useChatStore = defineStore('chat', () => {
     projectId, activeProject, projects, agents, activeAgent, activeAgentTools, attachTool, loadProjects, loadAgents, switchProject, switchAgent, createChat,
     acceptFiles: attachments.acceptFiles,
     removePendingFile: attachments.removePendingFile,
-    runningChatIds, setChatRunning, queuedMessages, queueFollowUp, removeQueued, drainQueue, MAX_QUEUED, steer, modelCatalog, meta,
+    runningChatIds, queuedMessages, queueFollowUp, removeQueued, drainQueue, MAX_QUEUED, steer, modelCatalog, meta,
   };
 });

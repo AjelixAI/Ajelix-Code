@@ -41,9 +41,25 @@ const headerState = () => {
   if (s.tcgState.value === 'error') return 'error';
   if (s.tcgState.value === 'running') return 'running';
   if (props.streaming && (s.toolSpinning.value || props.msg.awaitingNextTurn)) return 'running';
+  // A group containing a tool the run never finished (Stop mid-tool) must not
+  // claim completion either — same lie as the per-row checkmark.
+  if (tools().some(t => t.status === 'cancelled')) return 'cancelled';
   return 'done';
 };
 const showHeaderSpinner = () => headerState() === 'running';
+/**
+ * Row glyph. 'cancelled' (a tool the run never finished — set on stop) must not
+ * fall through to 'done': a checkmark would claim a result the run never got.
+ * WsStatusIcon's unknown-state fallback is a hollow circle, which reads as
+ * "not completed" — exactly right here.
+ */
+const rowState = (t) => {
+  if (t.status === 'executing') return 'running';
+  if (t.status === 'pending') return 'pending';
+  if (t.status === 'error') return 'error';
+  if (t.status === 'cancelled') return 'cancelled';
+  return 'done';
+};
 
 function onLiveWheel(t, e) {
   if (e.deltaY < 0) s.releaseLivePin(t); else s.rearmLivePin(t);
@@ -63,7 +79,8 @@ function onLiveWheel(t, e) {
           <b>{{ s.runningTool.value ? liveVerbFor(s.runningTool.value) : 'Working' }}</b><template v-if="s.runningTool.value && targetFor(s.runningTool.value)"> <WsChip class="tcg-target" :title="targetFor(s.runningTool.value)">{{ targetFor(s.runningTool.value) }}</WsChip></template><span class="tcg-sub">step {{ (s.runningIndex.value >= 0 ? s.runningIndex.value : tools().length - 1) + 1 }} of {{ tools().length }}</span>
         </template>
         <template v-else>
-          <template v-if="s.groupTotalSecs.value"><b>Worked for {{ s.groupTotalSecs.value }}</b><span class="tcg-sub">{{ tools().length }} step{{ tools().length === 1 ? '' : 's' }}</span></template><span v-else class="tcg-sub tcg-sub--solo">{{ tools().length }} step{{ tools().length === 1 ? '' : 's' }}</span>
+          <template v-if="headerState() === 'cancelled'"><b>Stopped</b><span class="tcg-sub">{{ tools().length }} step{{ tools().length === 1 ? '' : 's' }}</span></template>
+          <template v-else-if="s.groupTotalSecs.value"><b>Worked for {{ s.groupTotalSecs.value }}</b><span class="tcg-sub">{{ tools().length }} step{{ tools().length === 1 ? '' : 's' }}</span></template><span v-else class="tcg-sub tcg-sub--solo">{{ tools().length }} step{{ tools().length === 1 ? '' : 's' }}</span>
         </template>
       </span>
       <WsIcon name="chevron-right" :size="14" class="tcg-chev ws-chev" :data-open="String(s.groupOpen.value)" />
@@ -78,13 +95,14 @@ function onLiveWheel(t, e) {
           <button class="tcg-row" type="button" :aria-expanded="String(s.isRowOpen(t))"
                   :aria-controls="gid + '-body-' + i"
                   :disabled="t.status === 'pending'" @click="s.onRowToggle(t)">
-            <WsStatusIcon :state="t.status === 'executing' ? 'running' : t.status === 'pending' ? 'pending' : (t.status === 'error' ? 'error' : 'done')" :size="14" class="tcg-status" />
+            <WsStatusIcon :state="rowState(t)" :size="14" class="tcg-status" />
             <span class="tcg-verb">{{ verbFor(t) }}</span>
             <WsChip v-if="targetFor(t)" class="tcg-target" :title="targetFor(t)">{{ targetFor(t) }}</WsChip>
             <span v-if="metaFor(t)" class="tcg-meta">{{ metaFor(t) }}</span>
             <span v-else-if="t.status === 'executing'" class="tcg-meta">running…</span>
             <span class="tcg-spacer"></span>
             <span v-if="t.status === 'pending'" class="tcg-meta">composing…</span>
+            <span v-else-if="t.status === 'cancelled'" class="tcg-meta">stopped</span>
             <span v-if="s.toolDuration(t)" class="tcg-dur">{{ s.toolDuration(t) }}</span>
             <WsIcon v-if="t.status !== 'pending' && s.toolHasDetail(t)" name="chevron-right" :size="14" class="tcg-chev ws-chev" :data-open="String(s.isRowOpen(t))" />
             <span v-else class="tcg-chev-spacer" aria-hidden="true"></span>

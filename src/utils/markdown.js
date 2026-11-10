@@ -53,9 +53,15 @@ export function artifactMetaOf(a) {
 }
 
 
+
 // ── THE display seam ───────────────────────────────────────────────────────
-// Model text → user text. Every markdown surface renders through this so a
-// new surface cannot forget the sandbox-path handling.
+// Model text → user text. EVERY markdown surface renders through this.
+//
+// It exists because the transform chain was copy-pasted per renderer, and a
+// surface that forgot one step leaked sandbox internals straight into the UI:
+// the file-preview pane called none of them, and a backticked `/mnt/workspace/…`
+// slipped past wrapWorkspacePaths anyway (reported 2026-11-07). Redaction is a
+// property of the BOUNDARY, not a step each caller must remember.
 //
 // Order matters:
 //   demoteLatexFences      fenced ```latex → $$ so KaTeX claims it
@@ -126,21 +132,47 @@ export function defuseFilenameAutolinks(raw) {
 const KNOWN_EXT = '(?:png|jpe?g|gif|webp|svg|pdf|csv|tsv|xlsx?|xlsm|docx?|pptx?|ppt|odt|ods|odp|json|xml|ya?ml|toml|md|txt|html?|css|js|jsx|ts|tsx|mjs|py|ipynb|sql|sh|zip)';
 // Workspace-relative body: dir-prefixed filename with a known extension.
 // The combined pass below alternates it with absolute /mnt/… paths.
+//
+// SPACES are excluded here on purpose. In PROSE a space is the only delimiter,
+// so allowing one would let the matcher swallow ordinary words ("see the file
+// My Folder/x.md" would claim "the file My Folder/x.md"). Delimited contexts —
+// markdown link targets and backticks — use WS_REL_BODY_SP below, where the
+// closing delimiter removes that ambiguity.
 const WS_REL_BODY = "(?:[\\w@.-]+\\/)*[\\w@-]+(?:\\([^)]*\\))?[\\w@.-]*\\." + KNOWN_EXT;
+// Same shape but space-tolerant, for DELIMITED contexts only. A folder with a
+// space ("My Folder/notes.md") is a real path the model writes constantly; the
+// old no-space body split it, so a markdown link [notes.md](My Folder/notes.md)
+// pill'd the LABEL while leaving the target an anchor — clicking it raised
+// "Open external link?" for a local file (reported 2026-11-09).
+const WS_REL_BODY_SP = "(?:[\\w@.-][\\w@. -]*\\/)*[\\w@-][\\w@ -]*\\." + KNOWN_EXT;
 // Single-pass combined matcher (absolute | relative). Chained replaces let
 // the second re-match the %-escapes inside the first's emitted pill markup
 // (nested-pill corruption, probe: /mnt/workspace/Q3%sales.csv) — an
 // alternation never rescans replaced output. The trailing-context check
 // delimits both branches; the ':'-preceded guard (call site) keeps URL tails.
+// ABSOLUTE paths in prose may contain spaces ("/mnt/workspace/My Folder/x.md")
+// — the old [^\s…]+ branch split that into two pills ("…/My" + "Folder/x.md").
+// Where such a path ENDS in prose is the only ambiguity, and a known extension
+// followed by a delimiter settles it. Extensionless absolute paths keep the
+// no-space branch (they cannot be delimited any other way).
+const WS_ABS_PROSE_SP = "\\/mnt\\/(?!\\/)(?:[^\\s)\\]\"']|\\s(?=[\\w@.-]))*?\\.(?:" + KNOWN_EXT + ")(?=$|[\\s.,;:!?)\\]\"'])";
+const WS_ABS_PROSE = "\\/mnt\\/[^\\s)\\]\"']+";
 const WS_ANY_PATH_RE = new RegExp(
-  "(\\/mnt\\/[^\\s)\\]\"']+|(?<![\\w/.\\\\-])" + WS_REL_BODY + ")(?=$|[\\s.,;:!?)\\]\"'])",
+  "(" + WS_ABS_PROSE_SP + "|" + WS_ABS_PROSE + "|(?<![\\w/.\\\\-])" + WS_REL_BODY + ")(?=$|[\\s.,;:!?)\\]\"'])",
   "g");
 // A backticked span is a workspace file when it is a bare filename (or a
 // dir/name.png-style relative path) with a known extension.
-const BT_FILE_RE = new RegExp("^(" + WS_REL_BODY + ")$");
-// Absolute /mnt/… paths are unambiguous, so backticked ones become pills
-// regardless of extension. Trailing-slash paths are directories instead.
+const BT_FILE_RE = new RegExp("^(" + WS_REL_BODY_SP + ")$");
+// A backticked ABSOLUTE /mnt/… path. Extension-agnostic for the same reason
+// WS_ABS_TARGET_RE is (below): /mnt/… is unambiguous by construction — it can
+// only be a sandbox path. The anchored file pattern above rejects it (it has
+// no leading slash), and the backtick early-return meant the prose pass never
+// saw it either, so `` `/mnt/workspace/app/manifest.json` `` rendered as raw
+// path text in the user's message (reported 2026-11-07).
 const BT_ABS_PATH_RE = /^\/mnt\/(?!\/)[^`]*$/;
+// A backticked DIRECTORY (trailing slash, or an /mnt/… path with no file
+// extension). Not pillable — a directory has nothing to preview — but it must
+// still stop showing the sandbox prefix.
 const BT_DIR_RE = /^\/mnt\/(?!\/)[^`]*\/$/;
 // A markdown-link TARGET is a workspace file when it is an absolute /mnt/…
 // path or a bare workspace-relative path — no scheme, no host: scheme-relative
@@ -154,7 +186,7 @@ const BT_DIR_RE = /^\/mnt\/(?!\/)[^`]*\/$/;
 // raised "Open external link?" for a file that never leaves the sandbox.
 const WS_ABS_TARGET_RE = /^\/mnt\/(?!\/)[^)\]"']*(?:\([^)]*\)[^)\]"']*)*$/;
 const WS_TARGET_RE = new RegExp(
-  "^(?:\\/mnt\\/(?!\\/)[^)\\]\"']*(?:\\([^)]*\\)[^)\\]\"']*)*|(?:" + WS_REL_BODY + "))$");
+  "^(?:\\/mnt\\/(?!\\/)[^)\\]\"']*(?:\\([^)]*\\)[^)\\]\"']*)*|(?:" + WS_REL_BODY_SP + "))$");
 // Percent-decode that cannot throw: a bare '%' (non-hex escape) in a
 // workspace path is ordinary model output ("Q3%sales.csv"), and an
 // unguarded decodeURIComponent blanks the ENTIRE message row (the throw
@@ -171,9 +203,16 @@ function escapeLabel(s) {
 }
 export function wrapWorkspacePaths(raw, forUser = false) {
   const fname = (p) => safeDecode(p).replace(/\\/g, '/').replace('/mnt/workspace/', '').replace('/mnt/', '');
-  // Strip trailing slashes before splitting so directories cannot produce an
-  // empty basename. Directories are readable relative text, not preview pills.
+  // Trailing slashes are stripped BEFORE splitting: `a/b/` split on '/' ends
+  // in an empty segment, so base() returned '' and a directory mention
+  // rendered as a pill with no text at all.
   const base = (p) => fname(p).replace(/\/+$/, '').split('/').pop() || fname(p).replace(/\/+$/, '');
+  // A DIRECTORY is a path the model wrote with a TRAILING SLASH — nothing
+  // else. An extensionless /mnt/… path is a real file the pill must claim
+  // (pinned by "pills /mnt paths with no extension at all"), so extension
+  // absence can never mean "directory". A directory is not previewable, so a
+  // pill would open a not-found; show the clean relative name instead. Either
+  // way the sandbox prefix never reaches the user.
   const isDir = (p) => /\/$/.test(p);
   const cleanDir = (p) => '`' + escapeLabel(fname(p).replace(/\/+$/, '')) + '/`';
   // Display surfaces keep the sandbox prefix out of pill attributes as well
@@ -197,7 +236,14 @@ export function wrapWorkspacePaths(raw, forUser = false) {
     const bt = /^`([^`]*)`$/.exec(seg);
     if (bt) {
       const inner = bt[1];
+      // Absolute /mnt/… inside backticks: the anchored file pattern above
+      // rejects it (no leading slash) and the early-return below would have
+      // left it raw, so `` `/mnt/workspace/app/manifest.json` `` reached the
+      // user as sandbox path text. Absolute paths are unambiguous, so the
+      // pill claims them whatever the extension.
       if (BT_ABS_PATH_RE.test(inner)) {
+        // A directory has nothing to preview: show the clean relative name
+        // (prefix stripped) instead of a pill that would open a not-found.
         if (BT_DIR_RE.test(inner)) return cleanDir(inner);
         return pill(inner, base(inner));
       }

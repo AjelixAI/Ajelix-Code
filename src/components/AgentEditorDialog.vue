@@ -157,7 +157,19 @@ async function loadAgentSkills(key) {
   agentSkills.value = [];
   catalogSkills.value = [];
   skillsError.value = '';
-  if (!key) return;
+  // CREATE mode has no key yet, but the DIRECTORY does not depend on the agent:
+  // it is the org catalog. Loading it here too is what lets the skills tab work
+  // before the agent exists — it used to bail on `!key` and leave the tab with
+  // nothing but "Skills attach after the agent exists".
+  if (!key) {
+    skillsLoading.value = true;
+    try {
+      const dir = await api('/api/skills/directory?limit=200').catch(() => null);
+      catalogSkills.value = Array.isArray(dir) ? dir : (dir?.items ?? []);
+      seedSkillDraft();
+    } finally { skillsLoading.value = false; }
+    return;
+  }
   skillsLoading.value = true;
   try {
     // A FAILED installed-list read must NOT be treated as "this agent has no
@@ -170,7 +182,7 @@ async function loadAgentSkills(key) {
     let inst = [];
     let skillsUnavailable = false;
     const [instResult, dir] = await Promise.all([
-      api(`/api/skills/agent/${encodeURIComponent(key)}/installed`).catch((e) => { skillsUnavailable = true; return null; }),
+      api(`/api/skills/agent/${encodeURIComponent(key)}/installed`).catch(() => { skillsUnavailable = true; return null; }),
       api('/api/skills/directory?limit=200').catch(() => null),
     ]);
     if (Array.isArray(instResult)) inst = instResult;
@@ -216,20 +228,24 @@ async function applySkillDelta(key) {
   const attached = new Set(agentSkills.value.map(s => s.name));
   const toAttach = [...desired].filter(n => !attached.has(n));
   const toRemove = [...attached].filter(n => !desired.has(n));
-  const byName = new Map(catalogSkills.value.map(c => [c.name, c.id]));
+  // ONE request with the desired END STATE. The per-skill endpoints were
+  // read-modify-write on the same CSV column, so firing them in parallel lost
+  // updates — 4 toggles on, 2 saved (reported 2026-11-09).
   let failed = 0;
-  for (const name of toAttach) {
-    const id = byName.get(name);
-    if (!id) { failed++; continue; }
-    try { await api(`/api/skills/agent/${encodeURIComponent(key)}/install`, { method: 'POST', body: { skillId: id } }); }
-    catch { failed++; }
-  }
-  for (const name of toRemove) {
-    try { await api(`/api/skills/agent/${encodeURIComponent(key)}/uninstall/${encodeURIComponent(name)}`, { method: 'DELETE' }); }
-    catch { failed++; }
+  if (toAttach.length || toRemove.length) {
+    try {
+      await api(`/api/skills/agent/${encodeURIComponent(key)}/skills`, {
+        method: 'PUT',
+        body: { names: [...desired] },
+      });
+      // Reflect the server's canonical list so a second Save in the same
+      // dialog does not re-send a delta computed from stale state.
+      agentSkills.value = [...desired].map(name => ({ name, fileCount: 0 }));
+      seedSkillDraft();
+    } catch { failed = 1; }
   }
   if (toAttach.length || toRemove.length) window.dispatchEvent(new CustomEvent('aj:skills-changed'));
-  if (failed) toast.add({ severity: 'warn', summary: 'Some skills could not be updated', detail: `${failed} skill change${failed === 1 ? '' : 's'} failed — reopen the agent to retry.`, life: 5000 });
+  if (failed) toast.add({ severity: 'warn', summary: 'Skills could not be saved', detail: 'Reopen the agent and try again.', life: 5000 });
 }
 
 // ── Pick-list model: one tab per resource KIND ────────────────────────────
@@ -369,7 +385,10 @@ async function save() {
         throw e;
       }
     }
-    if (editing) await applySkillDelta(finalKey);   // checkbox draft → agent scope
+    // Apply on CREATE as well: the PUT above already minted the key, and the
+    // skills draft is independent of it. Gating this on `editing` is why the
+    // skills tab could only be used after a second visit.
+    await applySkillDelta(finalKey);
     window.dispatchEvent(new CustomEvent('aj:agents-changed'));
     emit('saved');
     open.value = false;
@@ -489,13 +508,11 @@ async function save() {
 
       <!-- ── Skills: same pick-list anatomy as every other tab ────────── -->
       <div v-show="activeTab === 'skills'" class="tab-panel">
-        <template v-if="agent?.key">
-          <div class="pick-col">
+        <div class="pick-col">
             <p v-if="skillsError" class="skills-unavailable">{{ skillsError }}</p>
             <div class="pick-bar">
-              <span class="microlabel hint-host"
-                    title="Selected skills travel with this agent into every project. A project-installed skill of the same name wins."
-                    tabindex="0" aria-label="Skills help">
+              <span class="microlabel hint-host" tabindex="0" aria-label="Skills help"
+                    v-tooltip.top="{ value: 'Skills added here follow this agent into every project it works in — set them once, no need to re-add them per project.', showDelay: 0 }">
                 Skills
                 <WsIcon name="info-circle" :size="13" class="hint-icon" />
               </span>
@@ -522,11 +539,7 @@ async function save() {
                         :aria-label="`Skill ${s.name}`" />
               </label>
             </div>
-          </div>
-        </template>
-        <!-- Create mode: no key yet, nothing to attach to. -->
-        <WsPanelEmpty v-else icon="lightbulb" label="Skills attach after the agent exists."
-                      hint="Create the agent first, then open it to attach skills." />
+        </div>
       </div>
 
       <!-- ── Advanced: sampling + guardrails ─────────────────────────── -->

@@ -12,6 +12,7 @@
 //   POST   /transfer {fromScope,from,toScope,to,mode}  (cross-scope move|copy)
 // Client-side renames are MoveAsync via /move (rename = same-dir move).
 import { ref, computed } from 'vue';
+import { api as apiFetch } from '../utils/api.js';
 
 /**
  * Resolve where ONE picked file should land, given the open folder and the
@@ -44,23 +45,27 @@ export function resolveUploadTarget(dir, relativePath) {
   }
   const name = parts[parts.length - 1];
   const subDir = parts.slice(0, -1).join('/');
+  // Dropping a folder ONTO a row of the same name would nest it inside itself
+  // ("mic-latvia" dropped on the "mic-latvia" row gave "mic-latvia/mic-latvia").
+  // The relative path already starts with the folder being dropped, so when the
+  // target IS that folder the relative prefix is redundant — strip it.
+  if (root && subDir && (subDir === root || subDir.startsWith(root + '/'))) {
+    const trimmed = subDir.slice(root.length).replace(/^\/+/, '');
+    return { targetDir: trimmed ? `${root}/${trimmed}` : root, name, subDir: trimmed };
+  }
   return { targetDir: root ? `${root}/${subDir}` : subDir, name, subDir };
 }
 
 /**
- * Keep every batch request under the server's request-body cap.
+ * Bounded requests, not one folder-sized request.
  *
- * The API and the BFF both raise Kestrel's default 30 MB to
- * `Storage:MaxUploadBytes` (2 GiB unless configured). Chunking stays well under
- * that rather than at it: a request near the cap is the one most likely to hit a
- * proxy timeout, and several files in flight in parallel is friendlier than one
- * enormous body. A file that alone exceeds the budget still gets its own
- * request — never silently dropped.
- *
- * This is a TRANSPORT split, not a product limit: a single file is bounded by
- * the server (and ultimately the tenant quota), not by this number.
+ * A 938 MiB folder in one body takes minutes and loses everything on a single
+ * proxy/network failure. Small sequential batches keep each failure local and
+ * retryable. File count is bounded too: multipart framing and per-file server
+ * work otherwise grow without limit.
  */
-export const MAX_BATCH_BYTES = 256 * 1024 * 1024;   // 256 MB per request
+export const MAX_BATCH_BYTES = 64 * 1024 * 1024 - (256 * 1024);
+export const MAX_BATCH_FILES = 200;
 
 /**
  * Destination path for a same-parent rename.
@@ -76,16 +81,14 @@ export function renameTarget(from, newName) {
   return (dir ? dir + '/' : '') + newName.trim();
 }
 
-/** Split a plan into chunks whose summed file size stays under `budget`. */
-export function chunkByBytes(plan, budget = MAX_BATCH_BYTES) {
+/** Split a plan by bytes AND file count; an oversized file gets its own request. */
+export function chunkByBytes(plan, budget = MAX_BATCH_BYTES, maxFiles = MAX_BATCH_FILES) {
   const out = [];
   let cur = [];
   let bytes = 0;
   for (const p of plan) {
     const size = p.file?.size || 0;
-    // A file bigger than the whole budget gets its own request: splitting is
-    // impossible, and refusing it here would lose a file the user can send.
-    if (cur.length && bytes + size > budget) {
+    if (cur.length && (bytes + size > budget || cur.length >= maxFiles)) {
       out.push(cur);
       cur = [];
       bytes = 0;
@@ -139,6 +142,90 @@ export function useFileOps(projectId, onChanged) {
       busy.value = Math.max(0, busy.value - 1);
     }
   }
+  /**
+   * POST a multipart body with upload-progress reporting.
+   *
+   * Returns a fetch-shaped { ok, status, json() } so the caller's error handling
+   * is unchanged. `onProgress(loadedBytes)` fires as the body goes out.
+   */
+  /**
+   * POST a multipart body, reporting BOTH phases.
+   *
+   * `onProgress(loadedBytes)`  — bytes leaving the browser (phase 1).
+   * `onServerProgress(n, total)` — files the server has WRITTEN (phase 2).
+   *
+   * Phase 2 rides an NDJSON response: the server appends one line per completed
+   * file, and XHR exposes the response incrementally through `onprogress` on the
+   * DOWNLOAD side. That is what makes a 1000-file folder show a steadily rising
+   * number in ONE request instead of four separate save cycles.
+   */
+  const uploadBatchXhr = (body, onProgress, onServerProgress) => new Promise((resolve, reject) => {
+    if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+      // Native writes have no browser network stream. Report real completed
+      // file bytes/saves from the adapter instead of sending XHR to
+      // tauri.localhost, which has no HTTP server.
+      apiFetch(`/api/storage/upload-batch?scope=${scope.value}`, {
+        method: 'POST', body, onProgress, onServerProgress,
+      }).then(data => resolve({
+        ok: true,
+        status: 200,
+        json: async () => data,
+      })).catch(error => {
+        const status = Number(error?.status) || 0;
+        if (status >= 400) {
+          resolve({
+            ok: false,
+            status,
+            json: async () => ({ error: error?.message || `Upload failed (${status})` }),
+          });
+          return;
+        }
+        reject(error);
+      });
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/api/storage/upload-batch?scope=${scope.value}`);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Ajelix-Upload-Progress', '1');
+    if (onProgress) {
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded); };
+    }
+    // Parse only the NEW bytes each time the response grows.
+    let seen = 0;
+    let buffered = '';
+    let final = null;
+    const drain = (flush = false) => {
+      const text = xhr.responseText || '';
+      if (text.length > seen) {
+        buffered += text.slice(seen);
+        seen = text.length;
+      }
+      const lines = buffered.split('\n');
+      if (flush) buffered = '';
+      else buffered = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let obj = null;
+        try { obj = JSON.parse(line); } catch { continue; }
+        if (obj?.done) final = obj;
+        else if (obj?.written != null) onServerProgress?.(obj.written, obj.total);
+      }
+    };
+    if (onServerProgress) xhr.onprogress = () => drain(false);
+    xhr.onload = () => {
+      drain(true);
+      resolve({
+        ok: xhr.status >= 200 && xhr.status < 300,
+        status: xhr.status,
+        json: async () => final || (() => { try { return JSON.parse(xhr.responseText); } catch { return {}; } })(),
+      });
+    };
+    xhr.onerror = () => reject(new Error('Upload failed — connection lost.'));
+    xhr.onabort = () => reject(new Error('Upload cancelled.'));
+    xhr.send(body);
+  });
+
   const parentOf = (p) => { const i = p.lastIndexOf('/'); return i < 0 ? '' : p.slice(0, i); };
   const baseOf = (p) => { const i = p.lastIndexOf('/'); return i < 0 ? p : p.slice(i + 1); };
 
@@ -174,26 +261,38 @@ export function useFileOps(projectId, onChanged) {
    * "I dropped a folder and nothing appeared until I refreshed" report
    * (2026-11-01). Both entry points (picker and drop) must call this.
    */
-  const ensureFolders = async (files, dir = '') => {
-    const seen = new Set();
+  /**
+   * Every ancestor folder of the upload's resolved targets.
+   *
+   * Returned so the caller can (a) PATCH the tree — a folder with no row renders
+   * no children, which was the "uploaded and nothing appeared until refresh"
+   * bug (2026-11-01) — and (b) put only the genuinely EMPTY ones in the batch's
+   * `dirs` field.
+   *
+   * No network here. The server creates a file's ancestors when it writes the
+   * file (`UploadAsync` → `EnsureDirectory`, verified against the live API), so
+   * one POST per directory was pure latency: a 425-folder tree awaited 425
+   * sequential round trips before the first byte, which is what made a large
+   * upload look hung (reported 2026-11-09).
+   */
+  const foldersForUpload = (files, dir = '') => {
+    const withFiles = new Set();
+    const all = new Set();
     for (const f of files) {
       const rel = (f.webkitRelativePath || '').replace(/\\/g, '/');
-      const parts = rel.split('/').filter(Boolean);
-      // Every ancestor directory of this file, shallowest first.
-      for (let i = 1; i < parts.length; i++) {
-        const sub = parts.slice(0, i).join('/');
-        const full = dir ? `${dir}/${sub}` : sub;
-        if (seen.has(full)) continue;
-        seen.add(full);
-        try {
-          await call(`/api/storage/folder?scope=${scope.value}`,
-            { method: 'POST', body: JSON.stringify({ path: full }) },
-            { type: 'create', dir: parentOf(full), to: full, entry: { name: baseOf(full) } });
-        } catch { /* already exists — the upload will report real failures */ }
-      }
+      const target = resolveUploadTarget(dir, rel).targetDir;
+      const parts = target.split('/').filter(Boolean);
+      for (let i = 1; i <= parts.length; i++) all.add(parts.slice(0, i).join('/'));
+      if (target) withFiles.add(target);
     }
-    return [...seen];
+    // Shallowest first, so the panel's patches build parents before children.
+    const ordered = [...all].sort((a, b) => a.split('/').length - b.split('/').length);
+    // "Empty" = no file lands in it or below it, so nothing else will create it.
+    const empty = ordered.filter(p => ![...withFiles].some(w => w === p || w.startsWith(p + '/')));
+    return { all: ordered, empty };
   };
+  // Back-compat: callers that only want the declared set.
+  const ensureFolders = async (files, dir = '') => foldersForUpload(files, dir).empty;
 
   /**
    * Upload files into `dir` — ONE request for the whole batch.
@@ -216,6 +315,20 @@ export function useFileOps(projectId, onChanged) {
    * batch endpoint cannot express (an older API that has no /upload-batch), so a
    * client/server version skew degrades to "slow but working".
    */
+
+/**
+ * Re-wrap a File so the multipart part is named with the BARE basename.
+ *
+ * The browser takes the part name from `File.name`. A File built from a folder
+ * pick can carry the relative path in that field, which sent the directory
+ * twice — once inside the filename and once in `filePath` — and the server had
+ * to guess between them. One source of truth: `filePath`.
+ */
+function bareNamed(file, name) {
+  const base = name || (file.name || '').split('/').pop();
+  return file.name === base ? file : new File([file], base, { type: file.type, lastModified: file.lastModified });
+}
+
   const uploadFiles = async (files, dir = '') => {
     const list = [...files];
     if (!list.length) return { uploaded: [], failed: [] };
@@ -223,53 +336,82 @@ export function useFileOps(projectId, onChanged) {
     // Resolve every destination up front: the batch needs the full picture
     // (dirs to declare, per-file target dirs) before the first byte is sent.
     const plan = list.map(f => ({ file: f, ...resolveUploadTarget(dir, f.webkitRelativePath) }));
-    const dirs = [...new Set(plan.map(p => p.targetDir).filter(Boolean))];
     const bytesTotal = plan.reduce((n, p) => n + (p.file.size || 0), 0);
 
     busy.value++;
-    progress.value = { total: list.length, done: 0, bytesSent: 0, bytesTotal, label: list.length === 1 ? list[0].name : `${list.length} files` };
+    progress.value = { total: list.length, done: 0, serverDone: 0, bytesSent: 0, bytesTotal, label: list.length === 1 ? list[0].name : `${list.length} files` };
     try {
-      // Folders FIRST, so the tree has rows to receive the file patches below.
-      await ensureFolders(list, dir);
-      const dfd = new FormData();
-      dfd.append('path', dir || '');
-      for (const d of dirs) dfd.append('dirs', d);
-      for (const p of plan) {
-        dfd.append('file', p.file);
-        dfd.append('filePath', p.targetDir);
+      // NO per-folder requests. Every folder still gets a TREE PATCH so the
+      // panel can render the new rows; only genuinely EMPTY folders are
+      // declared to the server (the batch's `dirs` field, same request as the
+      // files) because nothing else would create them. This used to await one
+      // POST per directory — 425 sequential round trips before the first byte.
+      const { all: allFolders, empty: emptyFolders } = foldersForUpload(list, dir);
+      for (const f of allFolders) {
+        onChanged?.({ type: 'create', dir: parentOf(f), to: f, entry: { name: baseOf(f) } });
       }
-
-      // CHUNKED by size. The API has no explicit Kestrel/FormOptions override,
-      // so the default 30 MB request-body cap applies. Sending 30 files of up
-      // to 12 MB each as ONE body was up to 360 MB — the batch died with 413
-      // ("error" with no detail, which surfaced as a bare failure) on any
-      // multi-file pick of real documents. Chunking keeps the per-REQUEST cost
-      // (one du + one commit) low while never exceeding the cap.
-      const chunks = chunkByBytes(plan, MAX_BATCH_BYTES);
+      const chunks = chunkByBytes(plan);
       const uploaded = [];
       const failed = [];
+      let firstChunk = true;
+      let bytesCompleted = 0;
       for (const chunk of chunks) {
         const dfd = new FormData();
         dfd.append('path', dir || '');
-        for (const d of [...new Set(chunk.map(p => p.targetDir).filter(Boolean))]) dfd.append('dirs', d);
+        const declared = [...new Set([...chunk.map(p => p.targetDir).filter(Boolean), ...(firstChunk ? emptyFolders : [])])];
+        firstChunk = false;
+        for (const d of declared) dfd.append('dirs', d);
         for (const p of chunk) {
-          dfd.append('file', p.file);
+          // BARE name, always. `filePath` is the ONE directory source; a part
+          // whose filename also carries the path made the server guess between
+          // two copies of the same directory and nest "meta ads/meta ads"
+          // (reported 2026-11-10). The browser names the part from File.name.
+          dfd.append('file', bareNamed(p.file, p.name));
           dfd.append('filePath', p.targetDir);
         }
 
-        const r = await fetch(`/api/storage/upload-batch?scope=${scope.value}`, {
-          method: 'POST', body: dfd, credentials: 'include',
-        });
+        const chunkBytes = chunk.reduce((n, p) => n + (p.file.size || 0), 0);
+        const bytesBefore = bytesCompleted;
+        const doneBefore = uploaded.length;
+        let r;
+        // Retry only transient transport/server failures. A retry overwrites the
+        // same paths, so a request whose response was lost is safe to repeat.
+        for (let attempt = 0; ; attempt++) {
+          try {
+            r = await uploadBatchXhr(dfd, (loaded) => {
+              if (!progress.value) return;
+              const sent = Math.min(bytesTotal, bytesBefore + chunkBytes, bytesBefore + loaded);
+              progress.value = {
+                ...progress.value,
+                // Multipart framing makes `loaded` slightly larger than file
+                // bytes; clamp it to this chunk. A retry must not move the bar back.
+                bytesSent: Math.max(progress.value.bytesSent, sent),
+              };
+            }, (written) => {
+              if (!progress.value) return;
+              const done = Math.max(progress.value.done || 0, Math.min(progress.value.total, doneBefore + written));
+              progress.value = { ...progress.value, serverDone: done, done };
+            });
+            if (r.ok || attempt >= 2 || ![408, 500, 502, 503, 504].includes(r.status)) break;
+          } catch (err) {
+            if (attempt >= 2) throw err;
+          }
+          await new Promise(resolve => setTimeout(resolve, 500 * (2 ** attempt)));
+        }
 
         if (!r.ok) {
           // 404/405 = the API predates /upload-batch. Degrade rather than fail.
           if (r.status === 404 || r.status === 405) return await uploadFilesSequential(plan, dir);
           let msg = `HTTP ${r.status}`;
-          try { msg = (await r.json()).error || msg; } catch { /* not json */ }
+          try {
+            const body = await r.json();
+            msg = body.error || body.detail || body.title || msg;
+          } catch { /* not json */ }
           throw new Error(msg);
         }
 
         const body = await r.json().catch(() => ({}));
+        if (body.error) throw new Error(body.error);
         const ok = Array.isArray(body.uploaded) ? body.uploaded : [];
         if (Array.isArray(body.failed)) failed.push(...body.failed);
 
@@ -281,8 +423,9 @@ export function useFileOps(projectId, onChanged) {
           onChanged?.({ type: 'upload', dir: d2, entry: { kind: 'file', name, path: p, size: 0 } });
           uploaded.push(p);
         }
+        bytesCompleted += chunkBytes;
         progress.value = progress.value
-          ? { ...progress.value, done: uploaded.length, bytesSent: Math.min(bytesTotal, (progress.value.bytesSent || 0) + chunk.reduce((n, p) => n + (p.file.size || 0), 0)) }
+          ? { ...progress.value, done: uploaded.length, serverDone: uploaded.length, bytesSent: bytesCompleted }
           : progress.value;
       }
 
@@ -318,7 +461,7 @@ export function useFileOps(projectId, onChanged) {
     for (const p of plan) {
       const dfd = new FormData();
       dfd.append('path', p.targetDir);
-      dfd.append('file', p.file);
+      dfd.append('file', bareNamed(p.file, p.name));
       try {
         const r = await fetch(`/api/storage/upload?scope=${scope.value}`, { method: 'POST', body: dfd, credentials: 'include' });
         if (!r.ok) errors.push(p.file.name);
@@ -467,34 +610,32 @@ export function useFileOps(projectId, onChanged) {
     // upload looked like it did nothing until a manual refresh (reported
     // 2026-11-01). The batch endpoint creates directories server-side too, so
     // this patch is the ONLY thing that puts them in the client's tree.
-    const createDir = async (d) => {
-      try {
-        await call(`/api/storage/folder?scope=${scope.value}`,
-          { method: 'POST', body: JSON.stringify({ path: d }) },
-          { type: 'create', dir: parentOf(d), to: d, entry: { name: baseOf(d) } });
-      } catch { /* already exists / concurrent create — the upload will report real failures */ }
-    };
-
+    // A drop with NO files at all is the only case that needs its own request:
+    // there is no batch to ride. Everything else is covered by uploadFiles —
+    // files create their own ancestors server-side, and empty folders ride the
+    // batch's `dirs` field.
     if (!files.length) {
-      for (const d of dirs) await createDir(d);
+      for (const d of dirs) {
+        try {
+          await call(`/api/storage/folder?scope=${scope.value}`,
+            { method: 'POST', body: JSON.stringify({ path: d }) },
+            { type: 'create', dir: parentOf(d), to: d, entry: { name: baseOf(d) } });
+        } catch { /* already exists — nothing to report */ }
+      }
       return { uploaded: [], failed: [] };
     }
 
-    const result = await uploadFiles(files, targetDir);
-
-    // Empty folders the batch had no file to imply.
-    for (const d of dirs) {
-      const relToTarget = targetDir ? d.slice(targetDir.length + 1) : d;
-      const hasFile = files.some(f => (f.webkitRelativePath || '').startsWith(relToTarget + '/'));
-      if (!hasFile) await createDir(d);
-    }
-    return result;
+    return await uploadFiles(files, targetDir);
   }
 
     return {
     busy,                                  // ref<number> — panel shows a top sync bar when > 0
     progress, clearProgress,
     ensureFolders,
+    foldersForUpload,
+    // The ONE path resolver, exposed so callers (the panel's post-upload
+    // expansion) agree with where the files actually landed.
+    resolveTarget: resolveUploadTarget,
     list, download, downloadFolderZip, uploadFiles, uploadDropped,
     deleteFile, deleteFolder, createFolder, rename, move, duplicate, transfer,
   };

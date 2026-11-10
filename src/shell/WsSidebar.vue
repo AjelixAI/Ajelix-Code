@@ -27,7 +27,7 @@ import { useToast } from 'primevue/usetoast';
 import UiSpinner from '../components/UiSpinner.vue';
 import { api as apiFetch, ApiUnauthorized } from '../utils/api.js';
 import * as history from '../utils/history.js';
-import { WsMenu, WsMenuItem, WsMenuDivider, WsDialog, WsInput, WsButton, WsIcon } from '../ui/index.js';
+import { WsMenu, WsMenuItem, WsMenuDivider, WsDialog, WsInput, WsButton, WsIcon, WsContextMenu } from '../ui/index.js';
 
 const open = defineModel('open', { type: Boolean, default: false });
 const emit = defineEmits(['newChat']);
@@ -63,23 +63,30 @@ async function onNewChat() {
 const dialogPt = computed(() => {
   if (!isMobile.value) {
     return {
-      root: { style: 'border-radius: var(--ws-radius-2xl);border:1px solid rgba(17,24,39,.08);box-shadow:0 18px 60px rgba(16,24,40,.22);background:#fff;max-width:26rem;overflow:hidden' },
-      header: { style: 'padding:1.05rem 1.15rem .25rem;background:#fff;border:0' },
+      // Tokens, not literals: these are INLINE styles, so they cannot be
+      // overridden by .app-dark rules — a hardcoded #fff left the confirm
+      // dialog a white card in dark mode with muted-on-white body text
+      // (user-reported "modal text is not readable"). var() resolves in an
+      // inline style, so the card now follows the theme.
+      root: { style: 'border-radius: var(--ws-radius-2xl);border:1px solid var(--ws-border);box-shadow: var(--ws-shadow);background:var(--ws-surface);max-width:26rem;overflow:hidden' },
+      header: { style: 'padding:1.05rem 1.15rem .25rem;background:var(--ws-surface);border:0' },
       title: { style: 'font-size: var(--ws-fs-15);font-weight:600;color:var(--ws-ink)' },
       closeButton: { style: 'width:28px;height:28px;border-radius: var(--ws-radius-lg);background:transparent;border:0;color:var(--ws-muted);cursor:pointer' },
       closeButtonIcon: { style: 'width:14px;height:14px' },
-      content: { style: 'padding:.35rem 1.15rem 1rem;font-size: var(--ws-fs-15);line-height:1.55;color:var(--ws-muted);background:#fff' },
-      footer: { style: 'display:flex;justify-content:flex-end;gap:.5rem;padding:.7rem 1.15rem 1rem;border-top:1px solid #f3f4f6;background:#fff' },
+      content: { style: 'padding:.35rem 1.15rem 1rem;font-size: var(--ws-fs-15);line-height:1.55;color:var(--ws-muted);background:var(--ws-surface)' },
+      footer: { style: 'display:flex;justify-content:flex-end;gap:.5rem;padding:.7rem 1.15rem 1rem;border-top:1px solid var(--ws-border);background:var(--ws-surface)' },
     };
   }
   return {
-    root: { style: 'position:fixed;left:0;right:0;bottom:0;top:auto;transform:none;margin:0 16px calc(env(safe-area-inset-bottom, 0px) + 16px);border-radius:20px 20px 24px 24px;border:1px solid rgba(17,24,39,.08);box-shadow:0 -10px 48px rgba(16,24,40,.22);background:#fff;overflow:hidden;max-width:none;width:auto' },
-    header: { style: 'padding:1.1rem 1.15rem .25rem;background:#fff;border:0' },
+    // same tokenization as the desktop card above (inline styles ignore
+    // .app-dark rules, so literals here would stay white in dark mode)
+    root: { style: 'position:fixed;left:0;right:0;bottom:0;top:auto;transform:none;margin:0 16px calc(env(safe-area-inset-bottom, 0px) + 16px);border-radius:20px 20px 24px 24px;border:1px solid var(--ws-border);box-shadow: var(--ws-shadow);background:var(--ws-surface);overflow:hidden;max-width:none;width:auto' },
+    header: { style: 'padding:1.1rem 1.15rem .25rem;background:var(--ws-surface);border:0' },
     title: { style: 'font-size: var(--ws-fs-16);font-weight:600;color:var(--ws-ink)' },
-    closeButton: { style: 'width:32px;height:32px;border-radius:10px;background:#f9fafb;border:0;color:var(--ws-muted);cursor:pointer' },
+    closeButton: { style: 'width:32px;height:32px;border-radius:10px;background:var(--ws-surface-50);border:0;color:var(--ws-muted);cursor:pointer' },
     closeButtonIcon: { style: 'width:14px;height:14px' },
-    content: { style: 'padding:.4rem 1.15rem .9rem;font-size: var(--ws-fs-15);line-height:1.5;color:var(--ws-muted);background:#fff' },
-    footer: { style: 'display:flex;flex-direction:row-reverse;justify-content:flex-start;gap:.65rem;padding:.4rem 1.15rem calc(.9rem + env(safe-area-inset-bottom, 0px));border-top:1px solid #f3f4f6;background:#fff' },
+    content: { style: 'padding:.4rem 1.15rem .9rem;font-size: var(--ws-fs-15);line-height:1.5;color:var(--ws-muted);background:var(--ws-surface)' },
+    footer: { style: 'display:flex;flex-direction:row-reverse;justify-content:flex-start;gap:.65rem;padding:.4rem 1.15rem calc(.9rem + env(safe-area-inset-bottom, 0px));border-top:1px solid var(--ws-border);background:var(--ws-surface)' },
   };
 });
 // State refs MUST be destructured via storeToRefs: accessing them off the store
@@ -212,6 +219,25 @@ const attentionChatIds = computed(() => {
   return ids;
 });
 function needsAttention(c) { return attentionChatIds.value.has(chatIdOf(c)); }
+
+/**
+ * Open tasks for a chat row.
+ *
+ * The OPEN chat reads LIVE store state; other rows read the `/chats` snapshot.
+ * The snapshot is only fetched on project switch, so a badge driven purely by
+ * it froze at whatever it was when the list last loaded — the panel showed 7/7
+ * while the sidebar still said 1 (reported 2026-11-09). Reading live state for
+ * the viewed chat makes the two agree by construction; other rows stay on the
+ * snapshot because their todos are not loaded in this tab.
+ */
+function pendingTodosOf(c) {
+  const id = chatIdOf(c);
+  if (id && id === chat.chatId) {
+    const open = (chat.todos || []).filter(t => t.status === 'pending' || t.status === 'in_progress').length;
+    return open;
+  }
+  return pick(c, 'pendingTodos') || 0;
+}
 function openChat(c) { chat.loadHistory(chatIdOf(c), chatTitle(c)); }
 
 // ── chat-item menu (B2C: ⋮ → Rename / Star / Delete) ──
@@ -220,6 +246,44 @@ function openChat(c) { chat.loadHistory(chatIdOf(c), chatTitle(c)); }
 // items are computed against the pending chat set at open time.
 const rowMenuOpen = ref(false);
 const rowMenuChat = ref(null);
+
+// ── Right-click context menu ──
+//
+// WsMenu anchors to its TRIGGER element, so it cannot open at the pointer. The
+// row's actions are identical either way, so right-click drives the shared
+// WsContextMenu primitive (cursor-anchored) with the same item list. The
+// ellipsis menu stays for discoverability; right-click is the fast path.
+const ctxOpen = ref(false);
+const ctxChat = ref(null);
+const ctxX = ref(0);
+const ctxY = ref(0);
+const ctxItems = computed(() => [
+  { key: 'rename', label: 'Rename', icon: 'pen-to-square' },
+  { key: 'star', label: ctxChat.value && isStarred(ctxChat.value) ? 'Unstar' : 'Star', icon: 'star' },
+  { key: 'sep1', separator: true },
+  { key: 'export', label: 'Export as Markdown', icon: 'file-export' },
+  { key: 'sep2', separator: true },
+  { key: 'delete', label: 'Delete', icon: 'trash', danger: true },
+]);
+
+function onChatContextMenu(c, e) {
+  if (editingId.value === chatIdOf(c)) return;   // mid-rename: leave the input alone
+  e.preventDefault();
+  e.stopPropagation();
+  ctxChat.value = c;
+  ctxX.value = e.clientX;
+  ctxY.value = e.clientY;
+  ctxOpen.value = true;
+}
+function onCtxSelect(item) {
+  const c = ctxChat.value;
+  ctxOpen.value = false;
+  if (!c) return;
+  if (item.key === 'rename') rename(c);
+  else if (item.key === 'star') star(c);
+  else if (item.key === 'export') exportMarkdown(c);
+  else if (item.key === 'delete') remove(c);
+}
 function isStarred(c) { return !!pick(c, 'starred'); }
 function star(c) { chat.toggleStar(chatIdOf(c)); }
 // Inline rename (B2C): the row swaps its title for an input; Enter saves,
@@ -284,32 +348,8 @@ async function exportMarkdown(c) {
   }
 }
 
-// ── Project switcher (WsMenu) + project creation in the current workspace ──
+// ── Project switcher (WsMenu) + full create/edit settings dialog ──
 const projectMenuOpen = ref(false);
-const createProjOpen = ref(false);
-const projName = ref('');
-const projSaving = ref(false);
-const projError = ref('');
-async function createProject() {
-  if (projSaving.value) return;   // Enter-race guard (duplicate projects)
-  const name = projName.value.trim();
-  if (!name) return;
-  projSaving.value = true;
-  projError.value = '';
-  try {
-    const p = await apiFetch('/api/projects', { method: 'POST', body: { name } });
-    await chat.loadProjects();             // refresh the list with the new project
-    const fresh = chat.projects.find(x => (x.id || x.Id) === (p.id || p.Id));
-    if (fresh && !chat.isStreaming) chat.switchProject(fresh);  // land in the new project
-    else if (chat.isStreaming) toast.add({ severity: 'info', summary: 'Project created', detail: 'It will appear in the project menu — switching mid-run is blocked.', life: 5000 });
-    createProjOpen.value = false;
-    projName.value = '';
-  } catch (e) {
-    if (!(e instanceof ApiUnauthorized)) projError.value = e?.message || 'Could not create the project — please contact your administrator.';
-  } finally {
-    projSaving.value = false;
-  }
-}
 
 function projectInitial(p) {
   const name = p ? p.name : '';
@@ -357,6 +397,13 @@ function projectColorDark(p) {
 function tileStyle(p) {
   const hex = projectColors(p);
   return { backgroundColor: hex + '20', color: projectColorDark(p) };
+}
+const creatingProject = computed(() => !editProj.value.id);
+function openCreateDialog() {
+  editProj.value = { id: null, name: '', context: '', colorHex: PROJECT_COLORS[8] };
+  pendingIcon.value = null;
+  editError.value = '';
+  editProjOpen.value = true;
 }
 function openEditDialog(p) {
   editProj.value = { id: p.id, name: p.name || '', context: p.context || '', colorHex: p.colorHex || null };
@@ -420,17 +467,26 @@ async function saveProject() {
   editSaving.value = true;
   editError.value = '';
   try {
-    // Icon first: PUT bytes or DELETE; the color+letter tile stays the fallback.
-    if (pendingIcon.value === false) await apiFetch(`/api/projects/${editProj.value.id}/icon`, { method: 'DELETE' });
-    else if (pendingIcon.value?.bytes) await uploadIcon(editProj.value.id, pendingIcon.value.bytes);
-    // An icon overrides the color+letter tile: keep the color field in sync
-    // for when the icon is later removed.
-    const body = { context: editProj.value.context, colorHex: editProj.value.colorHex || '' };
-    body.name = editProj.value.name.trim();
-    await apiFetch(`/api/projects/${editProj.value.id}`, { method: 'PUT', body });
-    // Reload the list; loadProjects keeps the ACTIVE project selected and
-    // swaps in the fresh object (tile color, instructions, name).
-    await chat.loadProjects();   // restores the SAME active project with fresh fields
+    const body = {
+      name: editProj.value.name.trim(),
+      context: editProj.value.context,
+      colorHex: editProj.value.colorHex || '',
+    };
+    let created = null;
+    if (creatingProject.value) {
+      created = await apiFetch('/api/projects', { method: 'POST', body });
+      if (pendingIcon.value?.bytes) await uploadIcon(created.id, pendingIcon.value.bytes);
+    } else {
+      if (pendingIcon.value === false) await apiFetch(`/api/projects/${editProj.value.id}/icon`, { method: 'DELETE' });
+      else if (pendingIcon.value?.bytes) await uploadIcon(editProj.value.id, pendingIcon.value.bytes);
+      await apiFetch(`/api/projects/${editProj.value.id}`, { method: 'PUT', body });
+    }
+    await chat.loadProjects();
+    if (created) {
+      const fresh = chat.projects.find(x => (x.id || x.Id) === (created.id || created.Id));
+      if (fresh && !chat.isStreaming) chat.switchProject(fresh);
+      else if (chat.isStreaming) toast.add({ severity: 'info', summary: 'Project created', detail: 'It will appear in the project menu — switching mid-run is blocked.', life: 5000 });
+    }
     editProjOpen.value = false;
   } catch (e) {
     // FIX over the old file: a silent failure left the dialog stuck with the
@@ -548,7 +604,12 @@ onMounted(async () => {
       <div class="sb-expanded-inner">
         <div class="sb-head">
           <a href="/" class="sb-lockup" aria-label="Ajelix home">
-            <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="sb-lockup-img" />
+            <!-- Two variants, chosen by CSS: the lockup PNG carries dark navy
+                 text, which vanishes on the dark sidebar (user-reported). A
+                 second <img> is cheaper and more reliable than a JS theme
+                 watcher, and it cannot flash the wrong logo on first paint. -->
+            <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="sb-lockup-img sb-lockup-light" />
+            <img src="../assets/ajelix-lockup-dark.png" alt="Ajelix" class="sb-lockup-img sb-lockup-dark" aria-hidden="true" />
           </a>
           <button type="button" class="sb-collapse ws-press" title="Collapse (Ctrl+B)" aria-label="Collapse sidebar"
                   @click="open = false">
@@ -573,16 +634,21 @@ onMounted(async () => {
               </template>
               <template #default="{ close }">
                 <WsMenuItem v-for="p in projects" :key="p.id" @click="chat.switchProject(p); close()">
-                  <template #icon><WsIcon v-if="activeProject?.id === p.id" name="check" :size="12" class="sb-check" /><span v-else class="sb-check-spacer" /></template>
+                  <template #icon><span class="sb-menu-project-tile" :style="tileStyle(p)">{{ projectInitial(p) }}</span></template>
                   {{ p.name }}
+                  <template #trailing><WsIcon v-if="activeProject?.id === p.id" name="check" :size="12" class="sb-check" /></template>
                 </WsMenuItem>
                 <WsMenuDivider />
-                <WsMenuItem icon="plus" @click="close(); createProjOpen = true">New project</WsMenuItem>
+                <WsMenuItem icon="plus" @click="close(); openCreateDialog()">New project</WsMenuItem>
               </template>
             </WsMenu>
-            <button v-if="activeProject" type="button" class="sb-project-settings ws-press" aria-label="Project settings"
-                    title="Project settings" @click="openEditDialog(activeProject)">
-              <WsIcon name="sliders-h" :size="14" />
+            <button v-if="activeProject" type="button" class="sb-project-settings ws-press" aria-label="Edit project"
+                    title="Edit project" @click="openEditDialog(activeProject)">
+              <WsIcon name="pen-to-square" :size="14" />
+            </button>
+            <button type="button" class="sb-project-settings ws-press" aria-label="New project"
+                    title="New project" @click="openCreateDialog">
+              <WsIcon name="plus" :size="14" />
             </button>
           </div>
         </div>
@@ -641,7 +707,8 @@ onMounted(async () => {
                      :aria-pressed="isActive(c)"
                      @click="editingId !== chatIdOf(c) && openChat(c)"
                      @keydown.enter="openChat(c)"
-                     @keydown.space.prevent="openChat(c)">
+                     @keydown.space.prevent="openChat(c)"
+                     @contextmenu="onChatContextMenu(c, $event)">
                   <WsIcon v-if="isStarred(c)" name="star" :size="12" class="sb-row-star" />
                   <template v-if="editingId === chatIdOf(c)">
                     <input v-model="editTopic" v-focus class="sb-rename" aria-label="Rename chat"
@@ -668,10 +735,10 @@ onMounted(async () => {
                   </span>
                   <!-- Pending todos (durable): the agent left open work in this
                        chat — a badge that CALLS from the list. Count on hover. -->
-                  <span v-else-if="pick(c, 'pendingTodos') > 0" class="sb-todos" role="status"
-                        :aria-label="pick(c, 'pendingTodos') + ' pending tasks in ' + chatTitle(c)"
-                        :title="pick(c, 'pendingTodos') + ' pending task(s) — open to continue'">
-                    {{ pick(c, 'pendingTodos') }}
+                  <span v-else-if="pendingTodosOf(c) > 0" class="sb-todos" role="status"
+                        :aria-label="pendingTodosOf(c) + ' pending tasks in ' + chatTitle(c)"
+                        :title="pendingTodosOf(c) + ' pending task(s) — open to continue'">
+                    {{ pendingTodosOf(c) }}
                   </span>
                   <span class="chat-menu-wrap">
                     <WsMenu :open="rowMenuChat === c && rowMenuOpen" align="right"
@@ -708,7 +775,9 @@ onMounted(async () => {
     <div class="sb-drawer-inner">
       <div class="sb-head">
         <a href="/" class="sb-lockup" aria-label="Ajelix home">
-          <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="sb-lockup-img" />
+          <!-- same theme-swapped pair as the expanded rail above -->
+          <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="sb-lockup-img sb-lockup-light" />
+          <img src="../assets/ajelix-lockup-dark.png" alt="Ajelix" class="sb-lockup-img sb-lockup-dark" aria-hidden="true" />
         </a>
         <button type="button" class="sb-collapse ws-press" title="Close" aria-label="Close sidebar"
                 @click="open = false">
@@ -732,16 +801,21 @@ onMounted(async () => {
             </template>
             <template #default="{ close }">
               <WsMenuItem v-for="p in projects" :key="p.id" @click="chat.switchProject(p); close()">
-                <template #icon><WsIcon v-if="activeProject?.id === p.id" name="check" :size="12" class="sb-check" /><span v-else class="sb-check-spacer" /></template>
+                <template #icon><span class="sb-menu-project-tile" :style="tileStyle(p)">{{ projectInitial(p) }}</span></template>
                 {{ p.name }}
+                <template #trailing><WsIcon v-if="activeProject?.id === p.id" name="check" :size="12" class="sb-check" /></template>
               </WsMenuItem>
               <WsMenuDivider />
-              <WsMenuItem icon="plus" @click="close(); createProjOpen = true">New project</WsMenuItem>
+              <WsMenuItem icon="plus" @click="close(); openCreateDialog()">New project</WsMenuItem>
             </template>
           </WsMenu>
-          <button v-if="activeProject" type="button" class="sb-project-settings ws-press" aria-label="Project settings"
-                  title="Project settings" @click="openEditDialog(activeProject)">
-            <WsIcon name="sliders-h" :size="14" />
+          <button v-if="activeProject" type="button" class="sb-project-settings ws-press" aria-label="Edit project"
+                  title="Edit project" @click="openEditDialog(activeProject)">
+            <WsIcon name="pen-to-square" :size="14" />
+          </button>
+          <button type="button" class="sb-project-settings ws-press" aria-label="New project"
+                  title="New project" @click="openCreateDialog">
+            <WsIcon name="plus" :size="14" />
           </button>
         </div>
       </div>
@@ -844,29 +918,9 @@ onMounted(async () => {
     </div>
   </aside>
 
-  <!-- New project dialog (created in the CURRENT workspace) -->
-  <WsDialog :open="createProjOpen" title="New project" width="384px"
-            :dismissible="!projSaving" @close="createProjOpen = false; projError = ''">
-    <div class="dlg-field">
-      <label class="ws-microlabel" for="proj-name">Name</label>
-      <WsInput id="proj-name" v-model="projName" placeholder="e.g. Client A" aria-label="Project name"
-               @keydown.enter="createProject" />
-    </div>
-    <p class="dlg-hint">Projects group chats, files and agents for this workspace.</p>
-    <p v-if="projError" class="dlg-error">{{ projError }}</p>
-    <template #footer>
-      <WsButton variant="ghost" size="lg" @click="createProjOpen = false">Cancel</WsButton>
-      <WsButton variant="primary" size="lg" :disabled="!projName.trim() || projSaving" @click="createProject">
-        {{ projSaving ? 'Creating…' : 'Create project' }}
-      </WsButton>
-    </template>
-  </WsDialog>
-
-  <!-- Project settings (B2C _ProjectModal anatomy): preview tile + name,
-       color row, instructions, footer with delete (non-default only) /
-       Cancel / Save. Same dialog serves every project; the default project
-       keeps its fixed name and can't be deleted. -->
-  <WsDialog :open="editProjOpen" title="Project settings" width="384px"
+  <!-- Full project dialog for BOTH create and edit: tile, name, color and
+       instructions. Delete only applies to an existing project. -->
+  <WsDialog :open="editProjOpen" :title="creatingProject ? 'New project' : 'Project settings'" width="384px"
             :dismissible="!editSaving" @close="editProjOpen = false; editError = ''">
     <div class="dlg-field">
       <label class="ws-microlabel" for="edit-proj-name">Project name</label>
@@ -900,7 +954,7 @@ onMounted(async () => {
     </div>
     <p v-if="editError" class="dlg-error">{{ editError }}</p>
     <template #footer>
-      <button type="button" class="dlg-delete ws-press" @click="deleteProject">
+      <button v-if="!creatingProject" type="button" class="dlg-delete ws-press" @click="deleteProject">
         <WsIcon name="trash" :size="14" />
         Delete project
       </button>
@@ -909,10 +963,15 @@ onMounted(async () => {
       <WsButton variant="primary" size="lg"
                 :disabled="editSaving || !editProj.name.trim()" @click="saveProject">
         <UiSpinner v-if="editSaving" :size="12" inverse />
-        {{ editSaving ? 'Saving…' : 'Save changes' }}
+        {{ editSaving ? (creatingProject ? 'Creating…' : 'Saving…') : (creatingProject ? 'Create project' : 'Save changes') }}
       </WsButton>
     </template>
   </WsDialog>
+
+  <!-- Right-click menu on a chat row. Cursor-anchored, and the primitive
+       teleports to body so the sidebar's transform cannot clip it. -->
+  <WsContextMenu :open="ctxOpen" :x="ctxX" :y="ctxY" :items="ctxItems"
+                 label="Chat actions" @select="onCtxSelect" @close="ctxOpen = false" />
 </template>
 
 <style scoped>
@@ -1001,6 +1060,13 @@ onMounted(async () => {
 .sb-lockup { display: flex; align-items: center; transition: opacity var(--ws-dur-fast) ease; }
 .sb-lockup:hover { opacity: .8; }
 .sb-lockup-img { height: 28px; width: auto; object-fit: contain; display: block; }
+/* Theme swap for the wordmark. The PNG's text is dark navy, so it disappears
+   on the dark sidebar; the dark variant carries white text with the same
+   violet mark. Both are always in the DOM (no JS theme watcher, no first-paint
+   flash) and CSS shows exactly one. */
+.sb-lockup-dark { display: none; }
+.app-dark .sb-lockup-light { display: none; }
+.app-dark .sb-lockup-dark { display: block; }
 .sb-collapse {
   margin-left: auto;
   width: 28px; height: 28px;
@@ -1049,8 +1115,12 @@ onMounted(async () => {
   transition: background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease;
 }
 .sb-project-settings:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+.sb-menu-project-tile {
+  width: 22px; height: 22px; border-radius: var(--ws-radius-sm);
+  display: grid; place-items: center; flex-shrink: 0;
+  font-size: var(--ws-fs-11); font-weight: 700;
+}
 .sb-check { color: var(--ws-primary); }
-.sb-check-spacer { display: inline-block; width: 12px; height: 12px; flex-shrink: 0; }
 
 /* New chat: surface-50 fill, hairline border, darker border on hover
    (accent lives in the composer, not here) */

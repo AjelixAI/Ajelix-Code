@@ -61,6 +61,7 @@ let dismissRaf = null;
 // nodes; security posture (null raw HTML + protocol allowlist) lives in
 // smConfig.js — one place for every markdown surface.
 
+
 // Frame-aligned coalescing: while LIVE, SSE content events arrive 30-60/s.
 // Minimum interval between transforms while live: rAF alone caps at display
 // refresh (60/s), but the EXPENSIVE consumer downstream is the parser's code
@@ -132,7 +133,13 @@ onBeforeUnmount(() => {
 .prose-body :deep(a) { color: var(--ws-primary); text-decoration: underline; text-underline-offset: 2px; }
 .prose-body :deep(hr) { border: 0; border-top: 1px solid var(--ws-border); margin: 1em 0; }
 .prose-body :deep(blockquote) { margin: .5em 0; padding: 0 0 0 12px; border-left: 2px solid var(--ws-border); color: var(--ws-muted); }
-.prose-body :deep(table) { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-size: var(--ws-fs-13); }
+/* Table presentation lives in main.css (the sm-host table rules): it restyles
+   the library's emitted anatomy and owns the horizontal scroller. This scoped
+   `display:block; max-width:100%` rule clamped every table to the column, so
+   the wrapper could never overflow and the scrollbar never appeared — wide
+   tables were clipped with no way to reach the hidden columns. Left only the
+   typography the global rules do not set. */
+.prose-body :deep(table) { border-collapse: collapse; font-size: var(--ws-fs-13); }
 .prose-body :deep(th), .prose-body :deep(td) { border: 1px solid var(--ws-border); padding: 4px 10px; text-align: left; }
 .prose-body :deep(th) { background: var(--ws-surface-50); font-weight: 500; color: var(--ws-ink); }
 .prose-body :deep(td) { color: var(--ws-muted); }

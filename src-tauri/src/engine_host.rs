@@ -3,7 +3,10 @@
 use crate::auth::{Account, AuthManager};
 use crate::error::{error, Result};
 use crate::mcp::McpService;
-use crate::models::{AgentDefinition, ChatMessage, ChatSummary, McpManifest, Settings, TodoItem};
+use crate::models::{
+    AgentDefinition, ChatHistory, ChatMessage, ChatSummary, McpManifest, RunDone, RunEvent,
+    RunState, Settings, TodoItem,
+};
 use crate::products::ProductStore;
 use crate::storage::Storage;
 use crate::tools::LocalTools;
@@ -57,6 +60,8 @@ pub struct SendMessageRequest {
     pub reasoning_effort: Option<String>,
     pub version: Option<i32>,
     #[serde(default)]
+    pub steer_after: bool,
+    #[serde(default)]
     pub files: Vec<AttachedFile>,
 }
 
@@ -75,6 +80,94 @@ pub struct ToolResultRequest {
     pub error: Option<String>,
 }
 
+#[derive(Clone)]
+struct RunEventSink {
+    app: AppHandle,
+    storage: Arc<Storage>,
+    run_id: String,
+    chat_id: String,
+    state: Arc<Mutex<RunEventSinkState>>,
+}
+
+#[derive(Default)]
+struct RunEventSinkState {
+    next_sequence: u64,
+    terminal: Option<RunState>,
+}
+
+impl RunEventSink {
+    fn new(app: AppHandle, storage: Arc<Storage>, run_id: String, chat_id: String) -> Self {
+        Self {
+            app,
+            storage,
+            run_id,
+            chat_id,
+            state: Arc::new(Mutex::new(RunEventSinkState {
+                next_sequence: 1,
+                terminal: None,
+            })),
+        }
+    }
+
+    async fn event(&self, event: String, data: Value) -> Result<()> {
+        let data = serde_json::to_string(&data).unwrap_or_else(|_| "{}".into());
+        self.event_data(event, data).await
+    }
+
+    async fn event_data(&self, event: String, data: String) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if state.terminal.is_some() {
+            return Ok(());
+        }
+        let event = RunEvent {
+            run_id: self.run_id.clone(),
+            chat_id: self.chat_id.clone(),
+            event,
+            data,
+            sequence: format!("{}-0", state.next_sequence),
+            state: None,
+        };
+        // A live success is never emitted unless its exact replay record exists.
+        self.storage.append_run_event(&event)?;
+        state.next_sequence += 1;
+        let _ = self.app.emit("run-event", event);
+        Ok(())
+    }
+
+    async fn finish(&self, terminal: RunState) {
+        debug_assert!(terminal.is_terminal());
+        let mut state = self.state.lock().await;
+        if state.terminal.is_some() {
+            return;
+        }
+        let candidate = RunEvent {
+            run_id: self.run_id.clone(),
+            chat_id: self.chat_id.clone(),
+            event: "done".into(),
+            data: "{}".into(),
+            sequence: format!("{}-0", state.next_sequence),
+            state: Some(terminal),
+        };
+        let persisted = self.storage.append_terminal_event(&candidate);
+        let emitted = match persisted {
+            Ok(Some(event)) => Some(event),
+            Ok(None) => None,
+            // Replaying an unavailable write is still preferable to pretending
+            // the provider run succeeded or leaving the UI active forever.
+            Err(_) => Some(candidate),
+        };
+        state.next_sequence += 1;
+        if let Some(event) = emitted {
+            state.terminal = event.state;
+            if let Some(done) = RunDone::from_event(&event) {
+                let _ = self.app.emit("run-done", done);
+            }
+        } else {
+            state.terminal = Some(terminal);
+        }
+    }
+}
+
 struct RunControl {
     cancellation: Mutex<CancellationToken>,
     steering: Arc<SteeringStop>,
@@ -83,7 +176,28 @@ struct RunControl {
 #[derive(Clone)]
 struct RunHandle {
     run_id: String,
+    client_request_id: Option<String>,
     control: Arc<RunControl>,
+}
+
+async fn sync_steering(
+    runs: &Mutex<HashMap<String, RunHandle>>,
+    chat_id: &str,
+    pending: bool,
+) -> Result<()> {
+    let handle = runs.lock().await.get(chat_id).cloned();
+    match (handle, pending) {
+        (Some(handle), true) => {
+            if handle.control.cancellation.lock().await.is_cancelled() {
+                return Err(error("the task is stopping and cannot be steered"));
+            }
+            handle.control.steering.request();
+        }
+        (Some(handle), false) => handle.control.steering.clear(),
+        (None, true) => return Err(error("no running task for this chat")),
+        (None, false) => {}
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -121,15 +235,37 @@ impl EngineHost {
         app: &AppHandle,
         request: SendMessageRequest,
     ) -> Result<SendMessageAccepted> {
-        if request.content.trim().is_empty() {
-            return Err(error("message content cannot be empty"));
+        ensure_message_admission(&request.content, !request.files.is_empty())?;
+        let client_request_id = request
+            .client_request_id
+            .as_deref()
+            .map(|id| {
+                Uuid::parse_str(id)
+                    .map(|id| id.to_string())
+                    .map_err(|_| error("clientRequestId must be a UUID"))
+            })
+            .transpose()?;
+        if let Some(key) = client_request_id.as_deref() {
+            if let Some(run_id) = self.storage.accepted_run(&request.chat_id, key)? {
+                return Ok(SendMessageAccepted {
+                    run_id,
+                    chat_id: request.chat_id,
+                });
+            }
         }
         if let Some(handle) = self.runs.lock().await.get(&request.chat_id).cloned() {
+            if client_request_id.is_some() && handle.client_request_id == client_request_id {
+                return Ok(SendMessageAccepted {
+                    run_id: handle.run_id,
+                    chat_id: request.chat_id,
+                });
+            }
             let cancelling = handle.control.cancellation.lock().await.is_cancelled();
             if !cancelling {
                 return Err(error("this chat already has a running task"));
             }
-            self.wait_for_run_removal(&request.chat_id).await?;
+            self.wait_for_run_removal(&request.chat_id, &handle.run_id)
+                .await?;
         }
         let chat = self.storage.find_chat(&request.chat_id)?;
         let settings = self.storage.load_settings()?;
@@ -142,22 +278,16 @@ impl EngineHost {
             org: None,
             tenant_id: None,
         });
-        let run_id = Uuid::new_v4().to_string();
-        let cancellation = CancellationToken::new();
-        let control = Arc::new(RunControl {
-            cancellation: Mutex::new(cancellation.clone()),
-            steering: Arc::new(SteeringStop::new()),
-        });
-        // Run registration happens only after every attachment is admitted.
-        let parent = request
-            .parent_message_id
-            .as_deref()
-            .and_then(|id| Uuid::parse_str(id).ok());
-        let mut user = AgentMessage::user(request.content.trim());
-        user.parent_message_id = parent;
-        user.version = request.version;
+        let history = self.storage.load_chat(&chat.id)?;
+        let parent = valid_parent_message(&history, request.parent_message_id.as_deref());
+        let mut user = build_user_message(
+            request.content.trim(),
+            client_request_id.as_deref(),
+            parent,
+            request.version,
+        )?;
         if !request.files.is_empty() {
-            let mut parts = vec![AgentContentPart::text(request.content.trim())];
+            let mut parts = initial_content_parts(request.content.trim());
             let mut image_count = 0_usize;
             let mut aggregate_bytes = 0_usize;
             for file in &request.files {
@@ -198,21 +328,56 @@ impl EngineHost {
             }
             user.content = Some(AgentContent::Parts(parts));
         }
-        self.runs.lock().await.insert(
+        let agent_definition = self.resolve_agent(request.agent_id, &chat, &settings)?;
+        let run_id = Uuid::new_v4().to_string();
+        let cancellation = CancellationToken::new();
+        let control = Arc::new(RunControl {
+            cancellation: Mutex::new(cancellation),
+            steering: Arc::new(SteeringStop::new()),
+        });
+        control.steering.clear();
+        let sink = RunEventSink::new(
+            app.clone(),
+            self.storage.clone(),
+            run_id.clone(),
+            chat.id.clone(),
+        );
+        let mut runs = self.runs.lock().await;
+        if let Some(handle) = runs.get(&request.chat_id) {
+            if client_request_id.is_some() && handle.client_request_id == client_request_id {
+                return Ok(SendMessageAccepted {
+                    run_id: handle.run_id.clone(),
+                    chat_id: request.chat_id,
+                });
+            }
+            return Err(error("the previous run is still stopping; try again"));
+        }
+        if let Some(existing) =
+            self.storage
+                .register_run(&chat.id, &run_id, client_request_id.as_deref())?
+        {
+            return Ok(SendMessageAccepted {
+                run_id: existing,
+                chat_id: request.chat_id,
+            });
+        }
+        runs.insert(
             chat.id.clone(),
             RunHandle {
                 run_id: run_id.clone(),
+                client_request_id,
                 control: control.clone(),
             },
         );
-        let agent_definition = self.resolve_agent(request.agent_id, &chat, &settings)?;
+        drop(runs);
         let host = self.clone();
-        let app = app.clone();
         let chat_id = chat.id.clone();
         let run_id_for_task = run_id.clone();
+        let control_for_task = control.clone();
+        apply_steer_after(&control, request.steer_after);
         tokio::spawn(async move {
             host.execute_run(
-                app,
+                sink,
                 run_id_for_task,
                 chat,
                 user,
@@ -220,7 +385,7 @@ impl EngineHost {
                 model,
                 provider_settings,
                 account,
-                control,
+                control_for_task,
             )
             .await;
         });
@@ -237,7 +402,7 @@ impl EngineHost {
             .ok_or_else(|| error("no running task for this chat"))?;
         handle.control.steering.clear();
         handle.control.cancellation.lock().await.cancel();
-        self.wait_for_run_removal(chat_id).await
+        self.wait_for_run_removal(chat_id, &handle.run_id).await
     }
 
     pub async fn steer_run(&self, chat_id: &str, content: &str) -> Result<()> {
@@ -256,6 +421,10 @@ impl EngineHost {
         }
         handle.control.steering.request();
         Ok(())
+    }
+
+    pub async fn steer_sync(&self, chat_id: &str, pending: bool) -> Result<()> {
+        sync_steering(&self.runs, chat_id, pending).await
     }
 
     pub fn submit_tool_result(&self, request: ToolResultRequest) -> Result<()> {
@@ -347,7 +516,7 @@ impl EngineHost {
     #[allow(clippy::too_many_arguments)]
     async fn execute_run(
         self,
-        app: AppHandle,
+        sink: RunEventSink,
         run_id: String,
         chat: ChatSummary,
         first_message: AgentMessage,
@@ -362,7 +531,7 @@ impl EngineHost {
         let root = match self.workspace.project_root(&chat.project_id) {
             Ok(root) => root,
             Err(error) => {
-                emit_error(&app, &self.storage, &run_id, &chat.id, error.to_string()).await;
+                fail_run(&sink, error.to_string()).await;
                 self.finish_run(&run_id, &chat.id).await;
                 return;
             }
@@ -403,7 +572,7 @@ impl EngineHost {
         }));
         registry.register(Arc::new(QuestionTool));
         if let Err(error) = self.register_mcp_tools(&registry, &definition).await {
-            emit_error(&app, &self.storage, &run_id, &chat.id, error.to_string()).await;
+            fail_run(&sink, error.to_string()).await;
             self.finish_run(&run_id, &chat.id).await;
             return;
         }
@@ -459,28 +628,26 @@ impl EngineHost {
             steering: Some(control.steering.clone()),
             ..AgentRunContext::default()
         };
-        let (context, _request_registry) =
-            self.run_context(app.clone(), run_id.clone(), chat.id.clone(), base_context);
+        let (context, _request_registry) = self.run_context(sink.clone(), base_context);
         let cancellation = control.cancellation.lock().await.clone();
-        let updates = agent.run_streaming_from_store(first_message, context, cancellation);
-        forward_updates(
-            &app,
-            &self.storage,
-            &run_id,
-            &chat.id,
-            updates,
-            &definition.name,
-        )
-        .await;
+        let updates = agent.run_streaming_from_store(first_message, context, cancellation.clone());
+        let outcome = match forward_updates(&sink, updates, &definition.name).await {
+            Ok(_outcome) if cancellation.is_cancelled() => RunState::Cancelled,
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = sink
+                    .event("error".into(), json!({"message": error.to_string()}))
+                    .await;
+                RunState::Failed
+            }
+        };
+        sink.finish(outcome).await;
         self.finish_run(&run_id, &chat.id).await;
-        let _ = app.emit("run-done", json!({"runId": run_id, "chatId": chat.id}));
     }
 
     fn run_context(
         &self,
-        app: AppHandle,
-        run_id: String,
-        chat_id: String,
+        sink: RunEventSink,
         mut context: AgentRunContext,
     ) -> (AgentRunContext, ToolRequestRegistry) {
         let registry = self.requests.clone();
@@ -488,24 +655,14 @@ impl EngineHost {
             .state
             .set_arc("ToolRequestRegistry", Arc::new(registry.clone()));
         let emit: EmitSseEvent = Arc::new(move |event, data| {
-            let app = app.clone();
-            let run_id = run_id.clone();
-            let chat_id = chat_id.clone();
+            let sink = sink.clone();
             Box::pin(async move {
                 let data = if data.is_string() {
                     data.as_str().unwrap_or_default().to_owned()
                 } else {
                     serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
                 };
-                let _ = app.emit(
-                    "run-event",
-                    RunEvent {
-                        run_id,
-                        chat_id,
-                        event,
-                        data,
-                    },
-                );
+                sink.event_data(event, data).await.map_err(engine_error)?;
                 Ok(())
             })
         });
@@ -562,10 +719,16 @@ impl EngineHost {
         Ok(())
     }
 
-    async fn wait_for_run_removal(&self, chat_id: &str) -> Result<()> {
+    async fn wait_for_run_removal(&self, chat_id: &str, run_id: &str) -> Result<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if !self.runs.lock().await.contains_key(chat_id) {
+            if self
+                .runs
+                .lock()
+                .await
+                .get(chat_id)
+                .is_none_or(|handle| handle.run_id != run_id)
+            {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -576,8 +739,64 @@ impl EngineHost {
     }
 
     async fn finish_run(&self, run_id: &str, chat_id: &str) {
-        self.runs.lock().await.remove(chat_id);
-        let _ = run_id;
+        let mut runs = self.runs.lock().await;
+        remove_matching_run(&mut runs, chat_id, run_id);
+    }
+}
+
+fn ensure_message_admission(content: &str, has_files: bool) -> Result<()> {
+    if content.trim().is_empty() && !has_files {
+        return Err(error(
+            "message content cannot be empty unless files are attached",
+        ));
+    }
+    Ok(())
+}
+
+fn initial_content_parts(content: &str) -> Vec<AgentContentPart> {
+    if content.is_empty() {
+        Vec::new()
+    } else {
+        vec![AgentContentPart::text(content)]
+    }
+}
+
+fn build_user_message(
+    content: &str,
+    client_request_id: Option<&str>,
+    parent: Option<Uuid>,
+    version: Option<i32>,
+) -> Result<AgentMessage> {
+    let mut message = AgentMessage::user(content);
+    if let Some(id) = client_request_id {
+        message.id = Uuid::parse_str(id).map_err(|_| error("clientRequestId must be a UUID"))?;
+    }
+    message.parent_message_id = parent;
+    message.version = version;
+    Ok(message)
+}
+
+fn apply_steer_after(control: &RunControl, steer_after: bool) {
+    if steer_after {
+        control.steering.request();
+    }
+}
+
+fn valid_parent_message(history: &ChatHistory, parent: Option<&str>) -> Option<Uuid> {
+    let parent = Uuid::parse_str(parent?).ok()?;
+    history
+        .messages
+        .iter()
+        .any(|message| Uuid::parse_str(&message.id).ok() == Some(parent))
+        .then_some(parent)
+}
+
+fn remove_matching_run(runs: &mut HashMap<String, RunHandle>, chat_id: &str, run_id: &str) {
+    if runs
+        .get(chat_id)
+        .is_some_and(|handle| handle.run_id == run_id)
+    {
+        runs.remove(chat_id);
     }
 }
 
@@ -1425,55 +1644,27 @@ fn mcp_result_text(result: &Value) -> String {
         .to_string()
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RunEvent {
-    run_id: String,
-    chat_id: String,
-    event: String,
-    data: String,
-}
-
-async fn emit_error(
-    app: &AppHandle,
-    storage: &Storage,
-    run_id: &str,
-    chat_id: &str,
-    message: String,
-) {
-    let data = serde_json::to_string(&json!({"message": message})).unwrap_or_else(|_| "{}".into());
-    let _ = storage.append_update(
-        chat_id,
-        json!({"runId": run_id, "event": "error", "data": data}),
-    );
-    let _ = app.emit(
-        "run-event",
-        RunEvent {
-            run_id: run_id.into(),
-            chat_id: chat_id.into(),
-            event: "error".into(),
-            data,
-        },
-    );
-    let _ = app.emit("run-done", json!({"runId": run_id, "chatId": chat_id}));
+async fn fail_run(sink: &RunEventSink, message: String) {
+    let _ = sink
+        .event("error".into(), json!({"message": message}))
+        .await;
+    sink.finish(RunState::Failed).await;
 }
 
 async fn forward_updates(
-    app: &AppHandle,
-    storage: &Storage,
-    run_id: &str,
-    chat_id: &str,
+    sink: &RunEventSink,
     mut updates: ajelix_agent::response::UpdateStream,
     agent_name: &str,
-) {
+) -> Result<RunState> {
     use futures_util::StreamExt;
     let mut buffered: Option<(String, String)> = None;
+    let mut outcome = RunState::Completed;
     loop {
         let incoming = if buffered.is_some() {
             match tokio::time::timeout(Duration::from_millis(80), updates.next()).await {
                 Ok(update) => update,
                 Err(_) => {
-                    flush_stream_buffer(app, storage, run_id, chat_id, &mut buffered).await;
+                    flush_stream_buffer(sink, &mut buffered).await?;
                     continue;
                 }
             }
@@ -1497,64 +1688,49 @@ async fn forward_updates(
                 match &mut buffered {
                     Some((current, acc)) if *current == channel => acc.push_str(&text),
                     _ => {
-                        flush_stream_buffer(app, storage, run_id, chat_id, &mut buffered).await;
+                        flush_stream_buffer(sink, &mut buffered).await?;
                         buffered = Some((channel, text));
                     }
                 }
             }
             _ => {
-                flush_stream_buffer(app, storage, run_id, chat_id, &mut buffered).await;
+                flush_stream_buffer(sink, &mut buffered).await?;
+                if let Some(terminal) = terminal_state_for_update(update.kind) {
+                    outcome = terminal;
+                }
                 let (event, data) = map_update(update, agent_name);
-                emit_run_event(app, storage, run_id, chat_id, event, data).await;
+                sink.event(event, data).await?;
             }
         }
     }
-    flush_stream_buffer(app, storage, run_id, chat_id, &mut buffered).await;
+    flush_stream_buffer(sink, &mut buffered).await?;
+    Ok(outcome)
 }
 
 async fn flush_stream_buffer(
-    app: &AppHandle,
-    storage: &Storage,
-    run_id: &str,
-    chat_id: &str,
+    sink: &RunEventSink,
     buffered: &mut Option<(String, String)>,
-) {
+) -> Result<()> {
     let Some((channel, text)) = buffered.take() else {
-        return;
+        return Ok(());
     };
     if text.is_empty() {
-        return;
+        return Ok(());
     }
     let key = if channel == "content" {
         "content"
     } else {
         "reasoning"
     };
-    emit_run_event(app, storage, run_id, chat_id, channel, json!({key: text})).await;
+    sink.event(channel, json!({key: text})).await
 }
 
-async fn emit_run_event(
-    app: &AppHandle,
-    storage: &Storage,
-    run_id: &str,
-    chat_id: &str,
-    event: String,
-    data: Value,
-) {
-    let data = serde_json::to_string(&data).unwrap_or_else(|_| "{}".into());
-    let _ = storage.append_update(
-        chat_id,
-        json!({"runId": run_id, "event": event, "data": data}),
-    );
-    let _ = app.emit(
-        "run-event",
-        RunEvent {
-            run_id: run_id.into(),
-            chat_id: chat_id.into(),
-            event,
-            data,
-        },
-    );
+fn terminal_state_for_update(kind: UpdateType) -> Option<RunState> {
+    match kind {
+        UpdateType::Error | UpdateType::BudgetExceeded => Some(RunState::Failed),
+        UpdateType::Cancellation => Some(RunState::Cancelled),
+        _ => None,
+    }
 }
 
 fn metadata_to_json(metadata: &ajelix_agent::response::Metadata) -> Value {
@@ -1641,5 +1817,162 @@ fn map_update(update: AgentResponseUpdate, agent_name: &str) -> (String, Value) 
         UpdateType::Content | UpdateType::Reasoning => {
             unreachable!("stream deltas are coalesced separately")
         }
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    fn control() -> Arc<RunControl> {
+        Arc::new(RunControl {
+            cancellation: Mutex::new(CancellationToken::new()),
+            steering: Arc::new(SteeringStop::new()),
+        })
+    }
+
+    fn handle(run_id: &str, client_request_id: Option<&str>) -> RunHandle {
+        RunHandle {
+            run_id: run_id.into(),
+            client_request_id: client_request_id.map(str::to_owned),
+            control: control(),
+        }
+    }
+
+    fn history(message_ids: &[Uuid]) -> ChatHistory {
+        let now = Utc::now().to_rfc3339();
+        ChatHistory {
+            summary: ChatSummary {
+                id: "chat".into(),
+                project_id: "project".into(),
+                topic: "Chat".into(),
+                agent_id: None,
+                starred: false,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                last_message_at: None,
+                run: None,
+            },
+            messages: message_ids
+                .iter()
+                .map(|id| ChatMessage {
+                    id: id.to_string(),
+                    role: "user".into(),
+                    content: "message".into(),
+                    parent_message_id: None,
+                    created_at: now.clone(),
+                    reasoning: None,
+                    metadata: None,
+                })
+                .collect(),
+            updates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn send_request_steer_after_defaults_false_and_deserializes_true() {
+        let ordinary: SendMessageRequest =
+            serde_json::from_value(json!({"chatId": "chat", "content": "hello"})).unwrap();
+        assert!(!ordinary.steer_after);
+        assert!(ordinary.files.is_empty());
+        let queued: SendMessageRequest = serde_json::from_value(
+            json!({"chatId": "chat", "content": "next", "steerAfter": true}),
+        )
+        .unwrap();
+        assert!(queued.steer_after);
+    }
+
+    #[test]
+    fn steer_after_uses_a_cleared_flag_and_only_reraises_for_queued_work() {
+        let ordinary = control();
+        ordinary.steering.request();
+        ordinary.steering.clear();
+        apply_steer_after(&ordinary, false);
+        assert!(!ordinary.steering.is_requested());
+
+        let queued = control();
+        queued.steering.clear();
+        apply_steer_after(&queued, true);
+        assert!(queued.steering.is_requested());
+    }
+
+    #[tokio::test]
+    async fn steer_sync_sets_and_clears_only_an_active_run_flag() {
+        let runs = Mutex::new(HashMap::from([("chat".into(), handle("run", None))]));
+        sync_steering(&runs, "chat", true).await.unwrap();
+        let current = runs.lock().await.get("chat").cloned().unwrap();
+        assert!(current.control.steering.is_requested());
+        sync_steering(&runs, "chat", false).await.unwrap();
+        assert!(!current.control.steering.is_requested());
+        sync_steering(&runs, "missing", false).await.unwrap();
+        assert!(sync_steering(&runs, "missing", true).await.is_err());
+    }
+
+    #[test]
+    fn stale_finish_cannot_remove_a_newer_run() {
+        let mut runs = HashMap::from([("chat".into(), handle("new-run", None))]);
+        remove_matching_run(&mut runs, "chat", "old-run");
+        assert_eq!(runs.get("chat").unwrap().run_id, "new-run");
+        remove_matching_run(&mut runs, "chat", "new-run");
+        assert!(!runs.contains_key("chat"));
+    }
+
+    #[test]
+    fn files_only_messages_are_admitted_without_an_empty_text_part() {
+        assert!(ensure_message_admission("  \n", false).is_err());
+        assert!(ensure_message_admission("  \n", true).is_ok());
+        assert!(initial_content_parts("").is_empty());
+        let parts = initial_content_parts("hello");
+        assert_eq!(parts.len(), 1);
+        match &parts[0] {
+            AgentContentPart::Text { text } => assert_eq!(text, "hello"),
+            _ => panic!("expected a text part"),
+        }
+    }
+
+    #[test]
+    fn parent_id_must_belong_to_the_same_chat_history() {
+        let local = Uuid::new_v4();
+        let other_chat = Uuid::new_v4();
+        let history = history(&[local]);
+        assert_eq!(
+            valid_parent_message(&history, Some(&local.to_string())),
+            Some(local)
+        );
+        assert_eq!(
+            valid_parent_message(&history, Some(&other_chat.to_string())),
+            None
+        );
+        assert_eq!(valid_parent_message(&history, Some("invalid")), None);
+        assert_eq!(valid_parent_message(&history, None), None);
+    }
+
+    #[test]
+    fn client_request_id_becomes_the_durable_user_message_id() {
+        let id = Uuid::new_v4();
+        let parent = Uuid::new_v4();
+        let message =
+            build_user_message("hello", Some(&id.to_string()), Some(parent), Some(3)).unwrap();
+        assert_eq!(message.id, id);
+        assert_eq!(message.parent_message_id, Some(parent));
+        assert_eq!(message.version, Some(3));
+        assert!(build_user_message("hello", Some("invalid"), None, None).is_err());
+    }
+
+    #[test]
+    fn stream_outcomes_map_to_public_terminal_states() {
+        assert_eq!(
+            terminal_state_for_update(UpdateType::Error),
+            Some(RunState::Failed)
+        );
+        assert_eq!(
+            terminal_state_for_update(UpdateType::BudgetExceeded),
+            Some(RunState::Failed)
+        );
+        assert_eq!(
+            terminal_state_for_update(UpdateType::Cancellation),
+            Some(RunState::Cancelled)
+        );
+        assert_eq!(terminal_state_for_update(UpdateType::LoopComplete), None);
     }
 }

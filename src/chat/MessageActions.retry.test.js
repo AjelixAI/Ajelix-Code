@@ -110,4 +110,36 @@ describe('message retry with stored attachments', () => {
     expect(chat.steer).toHaveBeenCalledWith(expect.stringContaining('[PLAYBOOK_CREATE]'));
     expect(chat.sendMessage).not.toHaveBeenCalled();
   });
+
+  it('retries the last visible USER message when clicked on an assistant row', async () => {
+    const chat = useChatStore();
+    chat.sendMessage = vi.fn();
+    const user = { id: 'u1', role: 'user', content: 'hey', parentMessageId: null };
+    const assistant = { id: 'a1', role: 'assistant', content: 'Hey! What can I do for you today?', parentMessageId: 'u1' };
+    chat.messages = [user, assistant];
+    const wrapper = mount(MessageActions, {
+      props: { msg: assistant, variant: 'assistant' },
+      global: { plugins: [ToastService], stubs: { Teleport: true } },
+    });
+
+    await wrapper.find('button[aria-label="Retry this response in a new version"]').trigger('click');
+
+    expect(chat.sendMessage).toHaveBeenCalledWith('hey', { editOf: user, staged: [] });
+  });
+
+  it('uses the latest visible user turn even when retry is clicked on an older user row', async () => {
+    const chat = useChatStore();
+    chat.sendMessage = vi.fn();
+    const older = { id: 'u1', role: 'user', content: 'older prompt', parentMessageId: null };
+    const latest = { id: 'u2', role: 'user', content: 'latest prompt', parentMessageId: 'u1' };
+    chat.messages = [older, latest];
+    const wrapper = mount(MessageActions, {
+      props: { msg: older, variant: 'user' },
+      global: { plugins: [ToastService], stubs: { Teleport: true } },
+    });
+
+    await wrapper.find('button[aria-label="Retry this message in a new version"]').trigger('click');
+
+    expect(chat.sendMessage).toHaveBeenCalledWith('latest prompt', { editOf: latest, staged: [] });
+  });
 });

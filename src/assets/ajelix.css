@@ -9,7 +9,7 @@
     background: rgba(255, 255, 255, 0.95);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
-    border: 1px solid rgba(17, 24, 39, 0.1);
+    border: 1px solid var(--ws-border);
     transition: border-color 0.15s, box-shadow 0.18s;
   }
   .glass-input:focus-within {
@@ -30,7 +30,7 @@
 
   /* User bubble (B2C .user-bubble: gray-100 fill, morph-glow when editing) */
   .user-bubble {
-    background: #f3f4f6;
+    background: var(--ws-surface-100);
     padding: 10px 16px;
     transition:
       background-color 0.32s cubic-bezier(0.22, 1, 0.36, 1),
@@ -44,18 +44,18 @@
   .playbook-chip {
     display: inline-flex; align-items: center; gap: .55rem;
     max-width: 22rem; padding: .5rem .75rem;
-    background: #fff; border: 1px solid #e5e7eb; border-radius: .875rem;
+    background: var(--ws-surface); border: 1px solid var(--ws-border); border-radius: .875rem;
     border-top-right-radius: .25rem;
     box-shadow: 0 1px 2px rgba(0,0,0,.04);
     cursor: default;
   }
   .playbook-chip .pb-glyph {
     width: 2rem; height: 2rem; flex-shrink: 0; padding: .4rem;
-    background: #f5f3ff; color: #715cf7; border-radius: .5rem;
+    background: var(--ws-primary-light); color: var(--ws-primary); border-radius: .5rem;
     box-sizing: border-box; display: block;
   }
   .playbook-chip .pb-body { display: flex; flex-direction: column; gap: .05rem; min-width: 0; }
-  .playbook-chip .pb-title { font-size: var(--ws-fs-13); font-weight: 600; color: #16161d; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+  .playbook-chip .pb-title { font-size: var(--ws-fs-13); font-weight: 600; color: var(--ws-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
   .playbook-chip .pb-meta { font-size: var(--ws-fs-12); color: var(--ws-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
 
   /* Message row enter (B2C riseIn) */
@@ -132,7 +132,7 @@
   }
 
   /* Thinking block (B2C: bordered-left reasoning surface) */
-  .thinking-block { border-left: 1.5px solid rgba(17, 24, 39, 0.1); padding: 0.1rem 0 0.1rem 0.9rem; }
+  .thinking-block { border-left: 1.5px solid var(--ws-border); padding: 0.1rem 0 0.1rem 0.9rem; }
   .thinking-text p { margin-block: 0.25rem; }
 
   /* Model label: fades in on row hover (B2C .model-label) */
@@ -144,14 +144,14 @@
   .msg-action:hover { background: #f3f4f6; color: var(--ws-muted); }
 
   /* Card standard (B2C .aj-card) */
-  .aj-card { background: #fff; border: 1px solid rgba(17, 24, 39, 0.06); border-radius: var(--ws-radius-xl); }
-  .aj-card-raised { background: #fff; border: 1px solid rgba(17, 24, 39, 0.06); border-radius: var(--ws-radius-xl); box-shadow: 0 1px 3px rgba(17,24,39,.06), 0 1px 2px rgba(17,24,39,.04); }
+  .aj-card { background: var(--ws-surface); border: 1px solid var(--ws-border); border-radius: var(--ws-radius-xl); }
+  .aj-card-raised { background: var(--ws-surface); border: 1px solid var(--ws-border); border-radius: var(--ws-radius-xl); box-shadow: var(--ws-shadow-1); }
 
 /* Markdown prose: lists + inline code (B2C look) */
 .prose ul { list-style: disc; padding-left: 1.4rem; }
 .prose ol { list-style: decimal; padding-left: 1.4rem; }
 .prose li { margin-block: 0.25rem; }
-.prose code { font-family: 'SF Mono', Consolas, monospace; font-size: .92em; background: #f3f4f6; padding: .1em .35em; border-radius: 4px; color: var(--ws-ink); }
+.prose code { font-family: 'SF Mono', Consolas, monospace; font-size: .92em; background: var(--ws-surface-100); padding: .1em .35em; border-radius: 4px; color: var(--ws-ink); }
 
 /* ── Code card (short fenced blocks in prose) ──
    Same card anatomy the FILE PREVIEW uses: white .aj-card body, header
@@ -159,14 +159,14 @@
    highlighter. The old dark .prose pre slab is gone (foreign to the
    design system). Copy wired through delegated handlers in ChatMessageRow. */
 .prose .code-card {
-  background: #fff; border: 1px solid rgba(17,24,39,.06); border-radius: var(--ws-radius-xl);
+  background: var(--ws-surface); border: 1px solid var(--ws-border); border-radius: var(--ws-radius-xl);
   margin-block: .5rem; overflow: hidden;
-  box-shadow: 0 1px 3px rgba(17,24,39,.05), 0 1px 2px rgba(17,24,39,.03);
+  box-shadow: var(--ws-shadow-1);
 }
 .prose .code-card-head {
   display: flex; align-items: center; justify-content: space-between;
   padding: .375rem .75rem .375rem 1rem;
-  background: #f9fafb; border-bottom: 1px solid rgba(17,24,39,.05);
+  background: var(--ws-surface-50); border-bottom: 1px solid var(--ws-border);
 }
 .prose .code-card-lang {
   font-size: var(--ws-fs-12); font-weight: 600; letter-spacing: .06em;
@@ -179,12 +179,12 @@
   cursor: pointer; user-select: none;
   transition: color .12s ease, background-color .12s ease;
 }
-.prose .code-copy:hover { color: var(--ws-muted); background: rgba(17,24,39,.05); }
+.prose .code-copy:hover { color: var(--ws-muted); background: var(--ws-surface-100); }
 .prose .code-copy:focus-visible { outline: 2px solid #715cf7; outline-offset: 2px; }
 .prose .code-copy-ico { width: .75rem; height: .75rem; flex-shrink: 0; }
 .prose .code-card-body {
   margin: 0; padding: .625rem 1rem; overflow-x: auto;
-  background: #fff; color: var(--ws-ink);
+  background: var(--ws-surface-50); color: var(--ws-ink);
   font-family: 'SF Mono', Consolas, monospace; font-size: var(--ws-fs-13); line-height: 1.55;
 }
 .prose .code-card-body code { background: transparent; padding: 0; border-radius: 0; color: inherit; font-size: inherit; }
@@ -197,7 +197,7 @@
 /* Tables (and any wide block) must respect the message bubble width:
    wrap in a horizontal scroll inside the bubble instead of bleeding past it. */
 .prose table { border-collapse: collapse; margin-block: .5rem; display: block; max-width: 100%; overflow-x: auto; }
-.prose th, .prose td { border: 1px solid rgba(17,24,39,.1); padding: .35rem .6rem; }
+.prose th, .prose td { border: 1px solid var(--ws-border); padding: .35rem .6rem; }
 .prose blockquote { border-left: 3px solid #ddd6fe; padding-left: .8rem; color: var(--ws-muted); }
 
 /* Message content stays INSIDE the message column: wide tables/pre get a
@@ -271,7 +271,7 @@
       left: auto !important; right: 0 !important;
       width: 85vw !important; min-width: 85vw !important; max-width: 380px !important;
       height: 100dvh !important;
-      border-radius: 0 !important; border-left: 1px solid rgba(17,24,39,.08) !important;
+      border-radius: 0 !important; border-left: 1px solid var(--ws-border) !important;
       box-shadow: -12px 0 40px rgba(18,10,48,.16) !important; z-index: 70;
       overflow: hidden !important;
       animation: slideInRight .28s cubic-bezier(.25,.8,.25,1) both !important;
@@ -285,7 +285,7 @@
       left: auto !important; right: 0 !important;
       width: 85vw !important; min-width: 85vw !important; max-width: 380px !important;
       height: 100dvh !important;
-      border-radius: 0 !important; border-left: 1px solid rgba(17,24,39,.08) !important;
+      border-radius: 0 !important; border-left: 1px solid var(--ws-border) !important;
       box-shadow: -12px 0 40px rgba(18,10,48,.16) !important; z-index: 70;
       overflow: hidden !important; animation: slideInRight .28s cubic-bezier(.25,.8,.25,1) both;
       padding-bottom: env(safe-area-inset-bottom, 0px);
@@ -373,9 +373,9 @@
    — selectors are scoped + weighted so these rules always win. */
 .p-confirmdialog[data-pc-name="confirmdialog"] {
   border-radius: var(--ws-radius-2xl);
-  border: 1px solid rgba(17, 24, 39, 0.08);
-  box-shadow: 0 18px 60px rgba(16, 24, 40, 0.22), 0 3px 10px rgba(16, 24, 40, 0.08);
-  background: #fff;
+  border: 1px solid var(--ws-border);
+  box-shadow: var(--ws-shadow);
+  background: var(--ws-surface);
   max-width: 26rem;
   overflow: hidden;
 }
@@ -385,14 +385,14 @@
   width: 28px; height: 28px; border-radius: var(--ws-radius-lg);
   background: transparent; border: 0; cursor: pointer; color: var(--ws-muted);
 }
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-header-close:hover { background: #f3f4f6; color: var(--ws-ink); }
+.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-header-close:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
 .p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-content { padding: .35rem 1.15rem 1rem; font-size: var(--ws-fs-15); line-height: 1.55; color: var(--ws-muted); }
 /* The theme's primevue layer sets --p-confirmdialog-message-font-size
    (0.875rem) on the span itself — beat it so the body text is one voice. */
 .p-confirmdialog[data-pc-name="confirmdialog"] .p-confirmdialog-message { font-size: var(--ws-fs-15); }
 .p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-footer {
   display: flex; justify-content: flex-end; align-items: center; gap: .5rem;
-  padding: .7rem 1.15rem 1rem; border-top: 1px solid #f3f4f6; background: #fff;
+  padding: .7rem 1.15rem 1rem; border-top: 1px solid var(--ws-border); background: var(--ws-surface);
 }
 /* buttons: PrimeVue may not inject .p-button styles → style BOTH the button
    element and its inner label/dropdown spans for every state */
@@ -419,10 +419,10 @@
 .aj-menu.p-menu,
 .aj-menu.p-contextmenu {
   border-radius: var(--ws-radius-xl);
-  border: 1px solid rgba(17, 24, 39, 0.08);
-  box-shadow: 0 10px 40px rgba(16, 24, 40, 0.16), 0 2px 8px rgba(16, 24, 40, 0.06);
+  border: 1px solid var(--ws-border);
+  box-shadow: var(--ws-shadow);
   padding: 5px;
-  background: #fff;
+  background: var(--ws-surface);
   min-width: 190px;
 }
 .aj-menu.p-menu .p-menuitem-link,
@@ -432,7 +432,7 @@
 .aj-menu.p-menu .p-menuitem-link { padding: 0.55rem 0.65rem; font-size: var(--ws-fs-14); gap: 0.5rem; }
 .aj-menu.p-contextmenu .p-contextmenu-item-content { padding: 0.45rem 0.65rem; }
 .aj-menu.p-contextmenu .p-contextmenu-item-link { display: flex; align-items: center; width: 100%; text-decoration: none; color: inherit; }
-.aj-menu.p-contextmenu .p-contextmenu-separator { border-top: 1px solid rgba(17, 24, 39, 0.08); margin: 4px 6px; }
+.aj-menu.p-contextmenu .p-contextmenu-separator { border-top: 1px solid var(--ws-border); margin: 4px 6px; }
 
 @media (max-width: 1023px) {
   .aj-menu.p-menu,

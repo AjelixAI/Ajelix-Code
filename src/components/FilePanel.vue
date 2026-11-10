@@ -432,7 +432,33 @@ function onMenuItem(item) {
 
 // ── drag & drop + keyboard paste ──
 const DRAG_MIME = 'application/x-ajelix-path';
-const dragOver = ref(false);
+/**
+ * The folder currently under the pointer during a drag.
+ *
+ * Windows Explorer highlights the TARGET ROW and labels it ("Move to Success"),
+ * so the user always knows where the drop lands. The old code had one boolean
+ * for the whole tree, which painted the entire list violet and said nothing
+ * about the destination — and with a long list the wash only reached the rows
+ * in view, so it read as a rendering bug (reported 2026-11-09).
+ *
+ * null = no row target (dropping on empty space lands in `currentDir`).
+ */
+const dropTargetPath = ref(null);
+/**
+ * Pointer is over the panel's EMPTY space (not a folder row). Drives ONLY the
+ * drop label — there is no visual frame any more (see the CSS note).
+ */
+const overPanelSpace = ref(false);
+const dragKind = ref('');        // 'move' when dragging an existing row
+/** Label shown beside the highlighted row, mirroring Explorer's tooltip. */
+const dropLabel = computed(() => {
+  if (!dropTargetPath.value) {
+    // Empty space = the panel's current directory (the project root).
+    return overPanelSpace.value ? 'Move to project root' : '';
+  }
+  const nm = dropTargetPath.value.split('/').pop() || dropTargetPath.value;
+  return dragKind.value === 'move' ? `Move to ${nm}` : `Copy to ${nm}`;
+});
 // `ops.progress` is a ref nested in a plain object, so the template cannot read
 // it directly — bind it to a top-level const.
 const progress = ops.progress;
@@ -448,11 +474,36 @@ function onDragStart(row, e) {
   if (isAppsRoot(row)) { e.preventDefault(); return; }
   e.dataTransfer.setData(DRAG_MIME, JSON.stringify({ path: row.path, kind: row.kind }));
   e.dataTransfer.effectAllowed = 'move';
+  dragKind.value = 'move';
 }
-function onDragOver(row, e) { e.preventDefault(); }   // allow the row to accept the drop
-async function onDrop(row, e) {
+/**
+ * A FOLDER row is a drop target; a file row is not. Highlighting a file would
+ * promise a move it cannot accept.
+ */
+function onDragOver(row, e) {
+  if (row.kind !== 'folder') return;      // no preventDefault = not a target
   e.preventDefault();
+  e.stopPropagation();                    // the panel-level handler must not clear it
+  e.dataTransfer.dropEffect = dragKind.value === 'move' ? 'move' : 'copy';
+  if (dropTargetPath.value !== row.path) dropTargetPath.value = row.path;
+  overPanelSpace.value = false;   // over a row, not over blank space
+}
+function onRowDragLeave(row, e) {
+  // Only clear when the pointer truly left this row — moving between a row's
+  // own children fires dragleave on the row itself.
+  if (e.currentTarget.contains(e.relatedTarget)) return;
+  if (dropTargetPath.value === row.path) dropTargetPath.value = null;
+}
+async function onDrop(row, e) {
+  // A FILE row is not a drop target. Let the event bubble to the panel, which
+  // owns the "drop on empty space" case — stopPropagation here (it used to run
+  // unconditionally, before the kind check) killed that path entirely, so
+  // dragging a file onto the list body did nothing whenever a file row was
+  // under the pointer, which is most of the panel (reported 2026-11-09).
   if (row.kind !== 'folder') return;
+  e.preventDefault();
+  e.stopPropagation();
+  dropTargetPath.value = null;
   const targetDir = row.path;
   const raw = e.dataTransfer.getData(DRAG_MIME);
   if (raw) {
@@ -478,13 +529,59 @@ async function onDrop(row, e) {
     e.stopPropagation();
   }
 }
-function onPanelDragOver(e) { e.preventDefault(); dragOver.value = true; }
+/**
+ * Empty space is a drop target too: dropping there moves/upload to the panel's
+ * current directory (the project root — the tree expands inline and never
+ * browses into a folder). Without this the panel accepted the drop but showed
+ * nothing, so dragging a file OUT of a folder onto blank space looked like it
+ * would do nothing (reported 2026-11-09).
+ */
+function onPanelDragOver(e) {
+  e.preventDefault();
+  // A row's own dragover stops propagation, so reaching here means the pointer
+  // is over empty space — not over a folder.
+  if (!dropTargetPath.value) overPanelSpace.value = true;
+}
 function onPanelDragLeave(e) {
-  if (!e.currentTarget.contains(e.relatedTarget)) dragOver.value = false;
+  if (e.currentTarget.contains(e.relatedTarget)) return;
+  clearDragState();
+}
+/**
+ * Reset every drag affordance.
+ *
+ * `dragleave` alone is not enough: cancelling a drag with Esc, or dropping
+ * outside the window, fires `dragend` WITHOUT a matching `dragleave` on the
+ * panel — so the highlight stayed on forever. That is the "first rows look
+ * selected" bug (reported 2026-11-09).
+ */
+function clearDragState() {
+  overPanelSpace.value = false;
+  dropTargetPath.value = null;
+  dragKind.value = '';
 }
 async function onPanelDrop(e) {
   e.preventDefault();
-  dragOver.value = false;
+  clearDragState();
+  // INTERNAL MOVE FIRST. An in-app row drag also fills dataTransfer.items (with
+  // a text/plain entry), so testing `items.length` before our own MIME routed
+  // every internal drop into uploadDropped — which has nothing to upload, so
+  // dragging a file out of a folder silently did nothing (reported 2026-11-09).
+  const internalRaw = e.dataTransfer.getData(DRAG_MIME);
+  if (internalRaw) {
+    let parsed = null;
+    try { parsed = JSON.parse(internalRaw); } catch { /* malformed payload — ignore */ }
+    if (!parsed?.path || (parsed.path === 'apps' && parsed.kind === 'folder')) return;
+    const { path, kind } = parsed;
+    const name = path.slice(path.lastIndexOf('/') + 1);
+    const to = currentDir.value ? currentDir.value + '/' + name : name;
+    // Already here: a no-op move would report "Moved" and rewrite the file.
+    // Same guard the row drop uses (and the same containment check, so a folder
+    // cannot be dropped into its own descendant).
+    if (path === to || to.startsWith(path + '/')) return;
+    try { await ops.move(path, to, kind); okToast('Moved', `Moved to ${to}`); }
+    catch (err) { errToast(friendlyError(err, 'Operation failed — please try again.')); }
+    return;
+  }
   if (e.dataTransfer.items?.length) {
     // The panel's ONE loading hairline is driven by `uploading`; the picker
     // paths set it, the drop path did not — so a dropped folder uploaded with no
@@ -494,15 +591,6 @@ async function onPanelDrop(e) {
     catch (err) { errToast(friendlyError(err, 'Operation failed — please try again.')); }
     finally { uploading.value = false; }
     return;
-  }
-  const raw = e.dataTransfer.getData(DRAG_MIME);
-  if (raw) {
-    let parsed = null;
-    try { parsed = JSON.parse(raw); } catch { /* malformed drag payload — ignore */ }
-    if (!parsed?.path || (parsed.path === 'apps' && parsed.kind === 'folder')) return;
-    const { path, kind } = parsed;
-    const to = currentDir.value ? currentDir.value + '/' + path.slice(path.lastIndexOf('/') + 1) : path.slice(path.lastIndexOf('/') + 1);
-    try { await ops.move(path, to, kind); okToast('Moved', `Moved to ${to}`); } catch (err) { errToast(friendlyError(err, 'Operation failed — please try again.')); }
   }
 }
 async function onPanelKeydown(e) {
@@ -578,8 +666,29 @@ async function toggleFolder(path) {
 }
 
 // Flatten visible nodes for rendering (folders first, then files, each level).
+//
+// SEARCH IS SERVER-SIDE. The tree loads one directory at a time, so walking
+// only what is expanded made files inside collapsed folders unfindable — the
+// user had to expand a folder before the search could see into it (reported
+// 2026-11-08). When a query is active the rows come from /storage/search,
+// which walks the whole project tree.
+const searchHits = ref([]);          // server results for the ACTIVE query
+const searchPending = ref(false);
+
 const visibleRows = computed(() => {
   const q = search.value.trim().toLowerCase();
+  // While searching, render the flat server hits (depth 0, full path shown).
+  if (q) {
+    return searchHits.value.map(f => ({
+      kind: 'file',
+      id: f.path,
+      name: f.name,
+      path: f.path,
+      size: f.size,
+      depth: 0,
+      fromSearch: true,
+    }));
+  }
   const rows = [];
   const walk = (dirKey, depth) => {
     const d0 = tree.value[dirKey];
@@ -589,13 +698,10 @@ const visibleRows = computed(() => {
       : dir.folders;
     for (const f of folders) {
       const id = nodeId(dirKey, f.name);
-      if (!q || f.name.toLowerCase().includes(q)) {
-        rows.push({ kind: 'folder', id, name: f.name, path: id, depth, open: !!expanded.value[id] });
-      }
-      if (expanded.value[id]) walk(id, depth + 1);   // search only prunes leaves
+      rows.push({ kind: 'folder', id, name: f.name, path: id, depth, open: !!expanded.value[id] });
+      if (expanded.value[id]) walk(id, depth + 1);
     }
     for (const f of dir.files) {
-      if (q && !f.name.toLowerCase().includes(q)) continue;
       rows.push({ kind: 'file', id: f.path || nodeId(dirKey, f.name), name: f.name, path: f.path || nodeId(dirKey, f.name), size: f.size, depth });
     }
   };
@@ -604,6 +710,42 @@ const visibleRows = computed(() => {
 });
 
 const fileCount = computed(() => visibleRows.value.filter(r => r.kind === 'file').length);
+
+// Debounced server search. Keystrokes are cheap; the recursive walk is not,
+// and a stale response must never overwrite a newer query (seq guard).
+let searchTimer = null;
+let searchSeq = 0;
+onBeforeUnmount(() => clearTimeout(searchTimer));
+watch(search, (raw) => {
+  const q = String(raw ?? '').trim();
+  clearTimeout(searchTimer);
+  if (!q) {
+    searchHits.value = [];
+    searchPending.value = false;
+    searchSeq++;                    // cancel any in-flight result
+    return;
+  }
+  searchPending.value = true;
+  const seq = ++searchSeq;
+  searchTimer = setTimeout(async () => {
+    try {
+      const params = new URLSearchParams();
+      params.set('scope', 'project:' + projectId.value);
+      params.set('q', q);
+      const data = await api('/api/storage/search?' + params.toString());
+      if (seq !== searchSeq) return;          // superseded
+      searchHits.value = (data.files || data.Files || []).map(f => ({
+        name: f.name ?? f.Name,
+        path: f.path ?? f.Path,
+        size: f.size ?? f.Size ?? 0,
+      }));
+    } catch {
+      if (seq === searchSeq) searchHits.value = [];
+    } finally {
+      if (seq === searchSeq) searchPending.value = false;
+    }
+  }, 180);
+}, { immediate: true });
 
 
 // Refresh = refetch every visible dir WITHOUT dropping the cache first —
@@ -698,16 +840,40 @@ function patchTree({ type, from, to, dir, entry }) {
     case 'delete': {
       removeRow(dirOf(from), from);
       if (entry?.kind === 'folder') {
+        // Drop the folder's OWN cache entry too, not just its descendants. The
+        // loop below removes keys UNDER it ("mic-latvia/…") but left the entry
+        // AT "mic-latvia" holding the folder's file list — so deleting a folder
+        // and recreating one of the same name resurrected every old row, each
+        // pointing at a file the delete had removed (reported 2026-11-09).
+        delete t[from];
         for (const k of Object.keys(t)) if (k.startsWith(from + '/')) delete t[k];
       }
       break;
     }
-    case 'create': addRow(dir, { kind: 'folder', name: baseOf(to || `${dir ? dir + '/' : ''}${entry?.name || ''}`), path: to }); break;
+    case 'create': {
+      const createdPath = to || `${dir ? dir + '/' : ''}${entry?.name || ''}`;
+      // A recreated folder is EMPTY by definition. Any cached entry under that
+      // path belongs to the previous folder and would render ghost rows that
+      // 404 when opened.
+      delete t[createdPath];
+      for (const k of Object.keys(t)) if (k.startsWith(createdPath + '/')) delete t[k];
+      addRow(dir, { kind: 'folder', name: baseOf(createdPath), path: createdPath });
+      break;
+    }
     case 'upload': addRow(dir, entry); break;
   }
   // Consistency backstop: reconcile the touched dirs with server truth in
   // the background (auto-suffix names, ordering, sizes). No loading strip —
   // the local patch already rendered the right shape.
+  //
+  // EXCEPT for `create` and `upload`. Both are emitted by the uploader BEFORE
+  // the server has the rows: uploadFiles patches the folder chain first, then
+  // sends the batch. Reconciling there refetched a parent that did not yet
+  // contain the new folder, so the row appeared and was WIPED a moment later —
+  // which is why an uploaded folder only showed up after a manual refresh
+  // (reported 2026-11-10, verified: folders 1 immediately → 0 after refetch).
+  // Their rows are authoritative; the upload's own success path keeps them.
+  if (type === 'create' || type === 'upload') return;
   const touched = new Set();
   if (from) touched.add(dirOf(from));
   if (to) touched.add(dirOf(to));
@@ -740,8 +906,13 @@ const appIconTarget = ref(null);
 let uploadTargetDir = null;   // null → the currently-open folder
 // Edit-with-AI confirm: close the dialog and hand the brief to the chat.
 function startEditAi() {
+  // `editAiTarget` is a ref: in SCRIPT it needs `.value` (the template
+  // auto-unwraps, which is why the dialog rendered the path while the emit
+  // carried `undefined` and newChatForPath threw on targetPath.replace).
+  const t = editAiTarget.value;
+  if (!t?.path) return;
   editAiOpen.value = false;
-  emit('editai', { path: editAiTarget?.path, name: editAiTarget?.name, kind: editAiTarget?.kind, instruction: editAiInstruction.value });
+  emit('editai', { path: t.path, name: t.name, kind: t.kind, instruction: editAiInstruction.value });
 }
 // Closing via Escape/backdrop must also clear the instruction (the old
 // PrimeVue @hide handler did this).
@@ -784,21 +955,23 @@ async function onFolderPicked(ev) {
   uploading.value = true;
   const dest = uploadTargetDir ?? currentDir.value;
   uploadTargetDir = null;
+  // NO auto-expand, NO auto-fetch.
+  //
+  // The uploaded folder should simply APPEAR in the tree at its parent — the
+  // user opens it when they want to. Forcing it open (and fetching its listing)
+  // hijacked the view: after an upload into a subfolder the tree jumped to a
+  // different level than the one being browsed (reported 2026-11-10).
+  //
+  // The folder ROW comes from the create patches uploadFiles emits, so it shows
+  // up as soon as the first chunk lands. Its contents load the ordinary way,
+  // when the chevron is clicked (toggleFolder → fetchDir).
   try {
-    // uploadFiles creates the folder chain and patches each folder into the
-    // tree, so there is nothing to force-fetch afterwards.
     await ops.uploadFiles(files, dest);
     // The root of the picked folder is the first path segment — report that,
     // not the file count, because "Uploaded 42 files" hides whether the
     // structure survived.
     const root = (files[0].webkitRelativePath || '').split('/')[0] || 'folder';
     okToast('Uploaded', `${root} — ${files.length} file${files.length === 1 ? '' : 's'}`);
-    // Expand the new root so the user SEES what landed. The row now exists
-    // (patched above), which it did not before — expanding a folder the tree
-    // has never heard of rendered nothing, then force-fetching it raced the
-    // patch and surfaced as "Folder upload failed".
-    const target = dest ? `${dest}/${root}` : root;
-    expanded.value[target] = true;
   } catch (err) {
     // Partial success: the batch reported some files failed AFTER others had
     // already landed. Toasting a flat "failed" while the tree visibly gained
@@ -925,9 +1098,58 @@ const onWorkspaceChanged = () => {
 window.addEventListener('aj:workspace-changed', onWorkspaceChanged);
 onBeforeUnmount(() => window.removeEventListener('aj:workspace-changed', onWorkspaceChanged));
 
+// Upload progress, Drive-style: a small floating card with a determinate bar.
+/**
+ * TWO PHASES: bytes leaving the browser, then files written by the server.
+ * Both are reported; `uploadSaving` controls the label when transport is done.
+ */
+const uploadSaving = computed(() => {
+  const p = progress.value;
+  return !!p && p.bytesTotal > 0 && p.bytesSent >= p.bytesTotal;
+});
+/**
+ * One monotonic percentage across transport and server writes.
+ *
+ * Transport is byte-based; saving is file-based. Switching from one to the
+ * other made the bar jump from 100% back to the saved-file percentage when the
+ * last byte left the browser. Each phase owns half the scale instead: sending
+ * advances 0–50%, server writes advance 50–100%, and both can move concurrently.
+ */
+const uploadPct = computed(() => {
+  const p = progress.value;
+  if (!p) return 0;
+  if (p.bytesTotal > 0) {
+    const sent = Math.min(1, p.bytesSent / p.bytesTotal);
+    const saved = p.total ? Math.min(1, (p.serverDone ?? p.done ?? 0) / p.total) : 1;
+    return Math.min(100, Math.round((sent + saved) * 50));
+  }
+  return p.total ? Math.min(100, Math.round((p.done / p.total) * 100)) : 0;
+});
+/** True only when the server gave us no per-file signal (no progress channel). */
+const uploadIndeterminate = computed(() => uploadSaving.value && progress.value?.serverDone == null);
+const uploadLabel = computed(() => {
+  const p = progress.value;
+  if (!p) return '';
+  const n = p.total;
+  if (uploadSaving.value) {
+    // The written count is the honest number here; without a signal, say Saving.
+    if (p.serverDone != null) return `${p.serverDone} of ${n} files saved`;
+    return 'Saving…';
+  }
+  return n === 1 ? p.label : `${p.done} of ${n} files`;
+});
+/** Announced to screen readers; the bar alone says nothing. */
+const uploadAria = computed(() => {
+  const p = progress.value;
+  if (!p) return '';
+  return uploadSaving.value
+    ? `Uploaded. Saving ${p.total} file${p.total === 1 ? '' : 's'} on the server.`
+    : `Uploading ${uploadPct.value}% — ${uploadLabel.value}`;
+});
+
 // Test seam: the upload/progress surface, so component tests can drive the real
 // handlers instead of re-implementing them.
-defineExpose({ openUploadMenu, ops, progress });
+defineExpose({ openUploadMenu, ops, progress, uploadPct, uploadLabel, uploadSaving, uploadIndeterminate, uploadAria, search, visibleRows, searchPending });
 </script>
 
 <template>
@@ -936,7 +1158,8 @@ defineExpose({ openUploadMenu, ops, progress });
            :no-plus="true" @refresh="refreshAnimated" @upload="openUploadMenu"
            class="files-panel"
            @contextmenu="onPanelContextMenu"
-           @dragover.prevent="onPanelDragOver" @dragleave="onPanelDragLeave" @drop.prevent="onPanelDrop">
+           @dragover.prevent="onPanelDragOver" @dragleave="onPanelDragLeave"
+           @dragend="clearDragState" @drop.prevent="onPanelDrop">
 
     <!-- Search ALWAYS visible: hiding it when the tree has ≤5 files strands
          the user mid-filter — typing shrinks the list below the threshold,
@@ -959,7 +1182,7 @@ defineExpose({ openUploadMenu, ops, progress });
     </span>
 
     <!-- Tree -->
-    <div class="files-tree" :class="{ 'drag-over': dragOver }"
+    <div class="files-tree"
          role="tree" tabindex="0" :aria-busy="loading || ops.busy > 0"
          @keydown="onPanelKeydown">
       <!-- First paint with nothing cached AND the listing takes >300ms:
@@ -977,6 +1200,11 @@ defineExpose({ openUploadMenu, ops, progress });
 
       <WsPanelEmpty v-else-if="visibleRows.length === 0 && !search"
                     icon="folder" label="No files yet" hint="Upload with the ↑ button above" />
+      <!-- A search that matches nothing must SAY so: the rows branch below is
+           suppressed while searching, so silence would read as "still loading". -->
+      <WsPanelEmpty v-else-if="visibleRows.length === 0 && search && !searchPending"
+                    icon="search" label="No matching files"
+                    :hint="'Nothing matches \u201C' + search.trim() + '\u201D'" />
 
       <div v-else class="files-rows">
         <div v-for="row in visibleRows" :key="row.id" role="treeitem"
@@ -985,7 +1213,8 @@ defineExpose({ openUploadMenu, ops, progress });
              :aria-level="row.depth + 1"
              tabindex="0"
              class="file-tree-item"
-             :class="{ 'tree-row-in': row.kind === 'file', 'row-active': isRowSelected(row) }"
+             :class="{ 'tree-row-in': row.kind === 'file', 'row-active': isRowSelected(row),
+                       'drop-target': dropTargetPath === row.path }"
              :style="{ paddingLeft: (8 + row.depth * 16) + 'px' }"
              @click="onRowClick(row)"
              @keydown.enter.prevent="onRowClick(row)"
@@ -993,7 +1222,9 @@ defineExpose({ openUploadMenu, ops, progress });
              @contextmenu="onRowContextMenu(row, $event)"
              :draggable="!isAppsRoot(row)"
              @dragstart="onDragStart(row, $event)"
+             @dragend="clearDragState"
              @dragover="onDragOver(row, $event)"
+             @dragleave="onRowDragLeave(row, $event)"
              @drop="onDrop(row, $event)">
           <!-- chevron (folders) -->
           <svg v-if="row.kind === 'folder'" class="ws-chev" :data-open="String(row.open)" viewBox="0 0 16 16" width="10" height="10"
@@ -1007,9 +1238,18 @@ defineExpose({ openUploadMenu, ops, progress });
           <!-- dynamic file-type glyph: fileIcon art stays (registry has no per-type set) -->
           <svg v-else viewBox="0 0 24 24" width="18" height="18" fill="none" :class="iconColorOf(row.name)" v-html="iconSvgOf(row.name)"></svg>
           <span class="row-name">{{ isAppsRoot(row) ? 'Apps' : row.name }}</span>
+          <!-- Search results are a FLAT list across the whole tree, so the bare
+               name is ambiguous when two folders hold the same filename. -->
+          <span v-if="row.fromSearch && row.path.includes('/')" class="row-dir">{{ row.path.slice(0, row.path.lastIndexOf('/')) }}</span>
           <button v-if="isAppFolder(row)" type="button" class="app-start" title="Start app"
                   @click.stop="startApp(row)">Start app</button>
           <span v-if="row.kind === 'file' && row.size" class="row-size">{{ formatBytes(row.size) }}</span>
+          <!-- Explorer's "Move to <folder>" affordance: the highlighted row
+               alone says WHERE, this says WHAT will happen. -->
+          <span v-if="dropTargetPath === row.path && dropLabel" class="drop-label" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8h9M8 4.5L11.5 8 8 11.5" /></svg>
+            {{ dropLabel }}
+          </span>
           <!-- kebab opens the same menu on tap -->
           <button class="row-kebab" title="File options" @click.stop="onRowContextMenu(row, $event)" aria-label="File options">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>
@@ -1074,10 +1314,67 @@ defineExpose({ openUploadMenu, ops, progress });
       <ShareDialog ref="shareDialog" />
       <TransferDialog ref="transferDialog" @transferred="onTransferred" />
     </template>
+
+    <!-- Upload progress: a small card pinned to the corner, like Drive's.
+         Teleported because the panel card uses a transform, which would resolve
+         position:fixed against the panel instead of the viewport. It lives INSIDE
+         WsPanel so the component keeps ONE root element — a sibling teleport made
+         it multi-root, which broke every `wrapper.trigger` on the panel. -->
+    <Teleport to="body">
+      <div v-if="progress" class="up-card" role="status" aria-live="polite">
+        <div class="up-head">
+          <span class="up-title ws-truncate">{{ uploadLabel }}</span>
+          <!-- The percentage exists only while it is TRUE. During the server
+               write there is no number to show, so none is shown. -->
+          <span v-if="!uploadIndeterminate" class="up-pct">{{ uploadPct }}%</span>
+        </div>
+        <!-- Determinate whenever there is a real number: bytes during the
+             upload, files written during the save. Only falls back to a sweep
+             when the server gave no per-file signal. -->
+        <div v-if="!uploadIndeterminate" class="up-track" :aria-valuenow="uploadPct" role="progressbar"
+             aria-valuemin="0" aria-valuemax="100" :aria-label="uploadAria">
+          <div class="up-fill" :style="{ width: uploadPct + '%' }"></div>
+        </div>
+        <div v-else class="up-track up-track-indeterminate" role="progressbar"
+             aria-valuetext="Saving" :aria-label="uploadAria">
+          <div class="up-sweep"></div>
+        </div>
+        <div class="up-sub ws-truncate">
+          {{ uploadSaving ? 'Saving to your workspace' : progress.label }}
+        </div>
+      </div>
+    </Teleport>
   </WsPanel>
 </template>
 
 <style scoped>
+/* Upload progress card — bottom-right, above everything, non-interactive. */
+.up-card {
+  position: fixed; right: 16px; bottom: 16px; z-index: var(--ws-z-dropdown);
+  width: 260px; padding: 10px 12px;
+  background: var(--ws-surface); border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius-lg); box-shadow: var(--ws-shadow-menu);
+  pointer-events: none;
+  animation: upIn var(--ws-dur-base) var(--ws-ease-out) both;
+}
+@keyframes upIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.up-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
+.up-title { flex: 1; min-width: 0; font-size: var(--ws-fs-12); font-weight: 600; color: var(--ws-ink); }
+.up-pct { flex: none; font-size: var(--ws-fs-11); font-variant-numeric: tabular-nums; color: var(--ws-muted); }
+.up-track { height: 4px; border-radius: 999px; background: var(--ws-surface-100); overflow: hidden; }
+.up-fill { height: 100%; border-radius: 999px; background: var(--ws-primary); transition: width var(--ws-dur-base) var(--ws-ease-out); }
+/* Phase 2: a sweeping segment, not a fake percentage. */
+.up-track-indeterminate { position: relative; overflow: hidden; }
+.up-sweep {
+  position: absolute; inset-block: 0; width: 40%;
+  border-radius: 999px; background: var(--ws-primary);
+  animation: upSweep 1.1s var(--ws-ease-out) infinite;
+}
+@keyframes upSweep { from { inset-inline-start: -40%; } to { inset-inline-start: 100%; } }
+@media (prefers-reduced-motion: reduce) { .up-sweep { animation: none; inset-inline-start: 30%; } }
+.up-sub { margin-top: 5px; font-size: var(--ws-fs-11); color: var(--ws-muted); }
+@media (max-width: 640px) { .up-card { left: 12px; right: 12px; width: auto; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); } }
+
 /* Search row: the input is bare (WsPanel provides the hairline frame). */
 .files-search { flex: 1; min-width: 0; border: 0; background: none; padding: 0; font-size: var(--ws-fs-13); color: var(--ws-ink); outline: none; }
 .files-search::placeholder { color: var(--ws-muted); }
@@ -1094,12 +1391,42 @@ defineExpose({ openUploadMenu, ops, progress });
 .files-tree { flex: 1; min-height: 100%; }
 .files-panel :deep(.ws-panel-body) { display: flex; flex-direction: column; }
 /* Drag highlight covers the whole panel, not just the list. */
-.files-panel.drag-over,
-.files-tree.drag-over { background: color-mix(in srgb, var(--ws-primary) 6%, transparent); outline: 2px dashed color-mix(in srgb, var(--ws-primary) 35%, transparent); outline-offset: -2px; border-radius: var(--ws-radius-md); }
+/* Drop target = the FOLDER ROW under the pointer, Explorer-style. The old
+   rule washed the whole tree violet, which said nothing about the destination
+   and only reached the rows in view on a long list. */
+.file-tree-item.drop-target {
+  background: color-mix(in srgb, var(--ws-primary) 12%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--ws-primary) 55%, transparent);
+  outline-offset: -1px;
+  border-radius: var(--ws-radius-sm);
+  color: var(--ws-ink);
+}
+/* NO decoration for empty space.
+   Three attempts at a drop affordance all caused trouble: the tree-wide violet
+   wash (reported as "first rows look selected"), a sticky hint that reflowed the
+   list, and an inset frame that PERSISTED over the top of the list when a drag
+   was cancelled — because dragleave does not fire for Esc or an outside drop.
+   The frame is gone; `clearDragState` on dragend keeps the remaining state
+   (row target, drop label) from sticking. */
+.drop-label {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  margin-left: 6px; padding: 2px 7px;
+  font-size: var(--ws-fs-11); font-weight: 500; white-space: nowrap;
+  color: var(--ws-ink); background: var(--ws-surface);
+  border: 1px solid var(--ws-border); border-radius: var(--ws-radius-sm);
+  box-shadow: var(--ws-shadow-menu);
+  pointer-events: none;
+}
 
 .files-rows { display: flex; flex-direction: column; gap: 2px; }
 .file-tree-item {
   display: flex; align-items: center; gap: 8px;
+  /* Rows are DRAGGABLE. Without this, starting a drag selects the text under
+     the pointer instead — and because the rows are a contiguous block, a drag
+     left a violet selection band over the top of the list that looked like
+     "the first files are selected" (reported 2026-11-09/10). Selecting a
+     filename has no use here: the row is an affordance, not prose. */
+  user-select: none;
   min-height: 34px; padding: 4px 8px 4px 8px;
   border-radius: var(--ws-radius-md); cursor: pointer;
   font-size: var(--ws-fs-13); color: var(--ws-muted);
@@ -1113,6 +1440,10 @@ defineExpose({ openUploadMenu, ops, progress });
 .folder-icon { color: var(--ws-muted); flex: none; }
 .app-favicon { width: 16px; height: 16px; flex: none; object-fit: contain; }
 .row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-dir {
+  flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--ws-faint); font-size: var(--ws-fs-12);
+}
 .app-start {
   flex: none; padding: 2px 6px; border: 1px solid var(--ws-border);
   border-radius: var(--ws-radius-sm); background: var(--ws-surface);

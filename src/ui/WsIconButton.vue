@@ -14,6 +14,11 @@ const props = defineProps({
   small: { type: Boolean, default: false },
   danger: { type: Boolean, default: false },
   label: { type: String, required: true },
+  // Declared so the button is natively disabled AND visibly so. Call sites
+  // already passed :disabled and it fell through $attrs — the <button> was
+  // disabled (browsers drop clicks on it) but it looked enabled, so a blocked
+  // action read as a broken button.
+  disabled: { type: Boolean, default: false },
 });
 const emit = defineEmits(['click']);
 // Glyph scale: 14px standard tier in both box sizes (24px small, 28px
@@ -22,8 +27,13 @@ const iconSize = computed(() => props.size ?? 14);
 </script>
 
 <template>
+  <!-- `title` is NOT redundant with the PrimeVue tooltip: it is the native
+       fallback when the tooltip plugin is absent, and the stable hook tests
+       query (button[title="…"]). Without it every icon button was anonymous
+       to the suite and had no native tooltip. -->
   <button type="button" class="ws-iconbtn" :class="{ small, danger }"
-          v-tooltip.bottom="{ value: label, showDelay: 0 }" :aria-label="label"
+          :disabled="disabled"
+          :title="label" v-tooltip.bottom="{ value: label, showDelay: 0 }" :aria-label="label"
           @click="e => emit('click', e)">
     <slot name="icon">
       <WsIcon :name="icon" :size="iconSize" />
@@ -32,6 +42,8 @@ const iconSize = computed(() => props.size ?? 14);
 </template>
 
 <style scoped>
+.ws-iconbtn:disabled { opacity: .45; cursor: not-allowed; }
+.ws-iconbtn:disabled:hover { background: none; color: var(--ws-muted); }
 .ws-iconbtn {
   display: inline-grid; place-items: center; width: 28px; height: 28px; flex: none;
   border: 0; border-radius: var(--ws-radius-md); background: none; padding: 0;

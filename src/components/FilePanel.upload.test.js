@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 
@@ -44,6 +44,25 @@ async function mountPanel() {
   });
 }
 
+function mockUploadXhr() {
+  const batches = [];
+  class FakeXhr {
+    constructor() { this.upload = {}; }
+    open() {}
+    setRequestHeader() {}
+    send(body) {
+      batches.push(body);
+      this.status = 200;
+      this.responseText = JSON.stringify({ done: true, uploaded: [], failed: [], total: 0 });
+      this.onload?.();
+    }
+  }
+  vi.stubGlobal('XMLHttpRequest', FakeXhr);
+  return batches;
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
 describe('FilePanel upload inputs', () => {
   let wrapper;
   beforeEach(async () => { wrapper = await mountPanel(); });
@@ -70,11 +89,7 @@ describe('FilePanel upload inputs', () => {
   it('posts a folder pick as ONE batch with per-file directories', async () => {
     // The behavioural half: a folder pick must produce ONE request carrying
     // every file plus its own target directory — not one request per file.
-    let batch = null;
-    globalThis.fetch = vi.fn(async (url, init) => {
-      if (String(url).includes('/upload-batch')) batch = init.body;
-      return { ok: true, status: 200, json: async () => ({ uploaded: [], failed: [] }) };
-    });
+    const batches = mockUploadXhr();
 
     const dir = wrapper.find('input[webkitdirectory]');
     const mk = (rel, name) => {
@@ -89,7 +104,8 @@ describe('FilePanel upload inputs', () => {
     await dir.trigger('change');
     await new Promise(r => setTimeout(r, 60));
 
-    expect(batch).not.toBeNull();
+    expect(batches).toHaveLength(1);
+    const batch = batches[0];
     expect(batch.getAll('dirs')).toEqual(['docs', 'docs/sub']);
     expect(batch.getAll('filePath')).toEqual(['docs', 'docs/sub']);
   });
@@ -98,11 +114,7 @@ describe('FilePanel upload inputs', () => {
 describe('FilePanel folder drop', () => {
   it('uploads a dropped folder instead of showing Operation failed', async () => {
     const wrapper = await mountPanel();
-    let batch = null;
-    globalThis.fetch = vi.fn(async (url, init) => {
-      if (String(url).includes('/upload-batch')) batch = init.body;
-      return { ok: true, status: 200, json: async () => ({ uploaded: [], failed: [] }) };
-    });
+    const batches = mockUploadXhr();
 
     const fileEntry = { name: 'a.txt', isFile: true, isDirectory: false,
       file: (res) => res(new File(['x'], 'a.txt')) };
@@ -126,7 +138,8 @@ describe('FilePanel folder drop', () => {
     await new Promise(r => setTimeout(r, 60));
 
     // One batch request, with the dropped folder as the file's directory.
-    expect(batch).not.toBeNull();
+    expect(batches).toHaveLength(1);
+    const batch = batches[0];
     expect(batch.getAll('dirs')).toEqual(['docs']);
     expect(batch.getAll('filePath')).toEqual(['docs']);
 

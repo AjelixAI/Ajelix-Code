@@ -1,5 +1,7 @@
 use crate::error::{error, Result};
-use crate::models::{ChatHistory, ChatMessage, ChatSummary, Project, Settings};
+use crate::models::{
+    ChatHistory, ChatMessage, ChatSummary, Project, RunEvent, RunSnapshot, RunState, Settings,
+};
 use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -28,10 +30,12 @@ impl Storage {
         for directory in ["skills", "agents", "playbooks", "knowledge", "chats"] {
             fs::create_dir_all(root.join(directory))?;
         }
-        Ok(Self {
+        let storage = Self {
             root,
             io_lock: Mutex::new(()),
-        })
+        };
+        storage.reconcile_stale_runs()?;
+        Ok(storage)
     }
 
     pub fn root(&self) -> &Path {
@@ -165,9 +169,201 @@ impl Storage {
             created_at: now.clone(),
             updated_at: now,
             last_message_at: None,
+            run: None,
         };
         self.save_chat_summary(&chat)?;
         Ok(chat)
+    }
+
+    /// Returns an existing run id when the idempotency key was already accepted.
+    /// Otherwise Running metadata and the optional acceptance marker are committed
+    /// together before the caller can spawn or acknowledge a run.
+    pub fn register_run(
+        &self,
+        chat_id: &str,
+        run_id: &str,
+        client_request_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        validate_id(chat_id)?;
+        validate_id(run_id)?;
+        if let Some(key) = client_request_id {
+            validate_id(key)?;
+        }
+        let summary = self.find_chat(chat_id)?;
+        let path = self.chat_path(&summary.project_id, chat_id)?;
+        let _guard = self.lock()?;
+        let bytes = Self::bounded_read(&path, MAX_CHAT_BYTES)?;
+        let mut summary = self.read_chat_summary(&path)?;
+        let updates = chat_updates(&bytes)?;
+        if let Some(key) = client_request_id {
+            if let Some(existing) = accepted_run_in_updates(&updates, key) {
+                return Ok(Some(existing));
+            }
+        }
+        summary.run = Some(RunSnapshot {
+            run_id: run_id.to_owned(),
+            state: RunState::Running,
+        });
+        let marker = client_request_id.map(|key| {
+            serde_json::json!({
+                "internal": true,
+                "event": "run_accepted",
+                "runId": run_id,
+                "chatId": chat_id,
+                "clientRequestId": key,
+            })
+        });
+        write_summary_and_update(&path, &summary, &bytes, marker)?;
+        Ok(None)
+    }
+
+    pub fn accepted_run(&self, chat_id: &str, client_request_id: &str) -> Result<Option<String>> {
+        validate_id(client_request_id)?;
+        let history = self.load_chat(chat_id)?;
+        Ok(accepted_run_in_updates(&history.updates, client_request_id))
+    }
+
+    pub fn append_run_event(&self, event: &RunEvent) -> Result<()> {
+        if event.event == "done" || event.state.is_some() {
+            return Err(error("terminal run events must use append_terminal_event"));
+        }
+        parse_sequence(&event.sequence)
+            .ok_or_else(|| error("run event sequence must be a Redis-like id"))?;
+        let summary = self.find_chat(&event.chat_id)?;
+        self.append_record(
+            &summary,
+            &ChatRecord::Update {
+                at: Utc::now().to_rfc3339(),
+                value: serde_json::to_value(event)?,
+            },
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// Atomically persists a terminal event and, only when it still identifies
+    /// the chat's current run, its terminal snapshot. Existing terminal state is
+    /// absorbing and duplicate done records are never appended.
+    pub fn append_terminal_event(&self, event: &RunEvent) -> Result<Option<RunEvent>> {
+        if event.event != "done" || !event.state.is_some_and(RunState::is_terminal) {
+            return Err(error("invalid terminal run event"));
+        }
+        parse_sequence(&event.sequence)
+            .ok_or_else(|| error("run event sequence must be a Redis-like id"))?;
+        let summary = self.find_chat(&event.chat_id)?;
+        let path = self.chat_path(&summary.project_id, &event.chat_id)?;
+        let _guard = self.lock()?;
+        let bytes = Self::bounded_read(&path, MAX_CHAT_BYTES)?;
+        let mut summary = self.read_chat_summary(&path)?;
+        let updates = chat_updates(&bytes)?;
+
+        if let Some(existing) = updates.iter().find_map(|value| {
+            let candidate = serde_json::from_value::<RunEvent>(value.clone()).ok()?;
+            (candidate.run_id == event.run_id && candidate.event == "done").then_some(candidate)
+        }) {
+            if summary
+                .run
+                .as_ref()
+                .is_some_and(|run| run.run_id == event.run_id && run.state == RunState::Running)
+            {
+                if let Some(state) = existing.state.filter(|state| state.is_terminal()) {
+                    summary.run = Some(RunSnapshot {
+                        run_id: event.run_id.clone(),
+                        state,
+                    });
+                    write_summary_and_update(&path, &summary, &bytes, None)?;
+                }
+            }
+            return Ok(None);
+        }
+
+        let mut persisted = event.clone();
+        if summary
+            .run
+            .as_ref()
+            .is_some_and(|run| run.run_id == event.run_id)
+        {
+            let current = summary.run.as_ref().expect("checked above");
+            if current.state.is_terminal() {
+                persisted.state = Some(current.state);
+            } else {
+                summary.run = Some(RunSnapshot {
+                    run_id: event.run_id.clone(),
+                    state: persisted.state.expect("validated terminal state"),
+                });
+            }
+        }
+        let value = serde_json::to_value(&persisted)?;
+        write_summary_and_update(&path, &summary, &bytes, Some(value))?;
+        Ok(Some(persisted))
+    }
+
+    pub fn run_events(
+        &self,
+        chat_id: &str,
+        run_id: &str,
+        after: Option<&str>,
+    ) -> Result<Vec<RunEvent>> {
+        validate_id(run_id)?;
+        let cursor = after
+            .map(|value| parse_sequence(value).ok_or_else(|| error("invalid run event cursor")))
+            .transpose()?;
+        let mut events = self
+            .load_chat(chat_id)?
+            .updates
+            .into_iter()
+            .filter_map(|value| serde_json::from_value::<RunEvent>(value).ok())
+            .filter(|event| {
+                event.chat_id == chat_id
+                    && event.run_id == run_id
+                    && (event.event != "done" || event.state.is_some_and(RunState::is_terminal))
+            })
+            .filter(|event| {
+                parse_sequence(&event.sequence)
+                    .is_some_and(|sequence| cursor.is_none_or(|cursor| sequence > cursor))
+            })
+            .collect::<Vec<_>>();
+        events.sort_by(|left, right| {
+            parse_sequence(&left.sequence)
+                .cmp(&parse_sequence(&right.sequence))
+                .then_with(|| left.sequence.cmp(&right.sequence))
+        });
+        Ok(events)
+    }
+
+    pub fn reconcile_stale_runs(&self) -> Result<()> {
+        for project in self.list_projects()? {
+            let directory = self.root.join("chats").join(&project.id);
+            if !directory.exists() {
+                continue;
+            }
+            for entry in fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let summary = self.read_chat_summary(&path)?;
+                let Some(run) = summary
+                    .run
+                    .as_ref()
+                    .filter(|run| run.state == RunState::Running)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let bytes = Self::bounded_read(&path, MAX_CHAT_BYTES)?;
+                let sequence = next_sequence(&chat_updates(&bytes)?, &run.run_id);
+                self.append_terminal_event(&RunEvent {
+                    run_id: run.run_id,
+                    chat_id: summary.id,
+                    event: "done".into(),
+                    data: "{}".into(),
+                    sequence,
+                    state: Some(RunState::Failed),
+                })?;
+            }
+        }
+        Ok(())
     }
 
     pub fn list_chats(&self, project_id: &str, query: Option<&str>) -> Result<Vec<ChatSummary>> {
@@ -371,6 +567,82 @@ enum ChatRecord {
     },
 }
 
+fn accepted_run_in_updates(updates: &[Value], client_request_id: &str) -> Option<String> {
+    updates.iter().find_map(|value| {
+        (value.get("internal").and_then(Value::as_bool) == Some(true)
+            && value.get("event").and_then(Value::as_str) == Some("run_accepted")
+            && value.get("clientRequestId").and_then(Value::as_str) == Some(client_request_id))
+        .then(|| {
+            value
+                .get("runId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten()
+    })
+}
+
+fn chat_updates(bytes: &[u8]) -> Result<Vec<Value>> {
+    let mut updates = Vec::new();
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let record: ChatRecord = serde_json::from_slice(line)
+            .map_err(|e| error(format!("invalid chat history line {}: {e}", index + 1)))?;
+        if let ChatRecord::Update { value, .. } = record {
+            updates.push(value);
+        }
+    }
+    Ok(updates)
+}
+
+fn write_summary_and_update(
+    path: &Path,
+    summary: &ChatSummary,
+    previous: &[u8],
+    update: Option<Value>,
+) -> Result<()> {
+    let mut output = json_line(&ChatRecord::Chat {
+        summary: summary.clone(),
+    })?;
+    if let Some(offset) = previous.iter().position(|byte| *byte == b'\n') {
+        output.extend_from_slice(&previous[offset + 1..]);
+    }
+    if let Some(value) = update {
+        output.extend_from_slice(&json_line(&ChatRecord::Update {
+            at: Utc::now().to_rfc3339(),
+            value,
+        })?);
+    }
+    if output.len() as u64 > MAX_CHAT_BYTES {
+        return Err(error("chat history exceeds the 32 MiB storage limit"));
+    }
+    Storage::atomic_write(path, &output)
+}
+
+fn parse_sequence(value: &str) -> Option<(u64, u64)> {
+    let (major, minor) = value.split_once('-')?;
+    if major.is_empty()
+        || minor.is_empty()
+        || !major.bytes().all(|byte| byte.is_ascii_digit())
+        || !minor.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn next_sequence(updates: &[Value], run_id: &str) -> String {
+    let latest = updates
+        .iter()
+        .filter(|value| value.get("runId").and_then(Value::as_str) == Some(run_id))
+        .filter_map(|value| value.get("sequence").and_then(Value::as_str))
+        .filter_map(parse_sequence)
+        .max();
+    format!("{}-0", latest.map_or(0, |(major, _)| major) + 1)
+}
+
 fn json_line<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
@@ -439,6 +711,44 @@ pub fn validate_id(id: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn chat_fixture() -> (tempfile::TempDir, Storage, ChatSummary) {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Storage::new(temp.path().join("app-data")).unwrap();
+        let now = Utc::now().to_rfc3339();
+        storage
+            .save_project(&Project {
+                id: "project".into(),
+                name: "Project".into(),
+                path: temp.path().display().to_string(),
+                created_at: now.clone(),
+                updated_at: now,
+                extra: Default::default(),
+            })
+            .unwrap();
+        let chat = storage.create_chat("project", None).unwrap();
+        (temp, storage, chat)
+    }
+
+    fn run_event(chat_id: &str, run_id: &str, sequence: &str, event: &str) -> RunEvent {
+        RunEvent {
+            run_id: run_id.into(),
+            chat_id: chat_id.into(),
+            event: event.into(),
+            data: format!("{{\"value\":\"{event}\"}}"),
+            sequence: sequence.into(),
+            state: None,
+        }
+    }
+
+    fn run_done(chat_id: &str, run_id: &str, sequence: &str, state: RunState) -> RunEvent {
+        RunEvent {
+            state: Some(state),
+            event: "done".into(),
+            data: "{}".into(),
+            ..run_event(chat_id, run_id, sequence, "done")
+        }
+    }
+
     #[test]
     fn atomic_storage_replaces_content_and_bounds_reads() {
         let temp = tempfile::tempdir().unwrap();
@@ -470,6 +780,7 @@ mod tests {
                 path: temp.path().display().to_string(),
                 created_at: now.clone(),
                 updated_at: now,
+                extra: Default::default(),
             })
             .unwrap();
         let chat = storage.create_chat("project", None).unwrap();
@@ -490,5 +801,182 @@ mod tests {
         let history = storage.load_chat(&chat.id).unwrap();
         assert_eq!(history.messages, vec![message]);
         assert_eq!(history.updates.len(), 1);
+    }
+
+    #[test]
+    fn replay_orders_sequences_filters_cursor_and_ignores_legacy_updates() {
+        let (_temp, storage, chat) = chat_fixture();
+        storage
+            .register_run(&chat.id, "run-1", Some("request-1"))
+            .unwrap();
+        storage
+            .append_update(&chat.id, serde_json::json!({"event": "legacy"}))
+            .unwrap();
+        storage
+            .append_run_event(&run_event(&chat.id, "run-1", "2-0", "reasoning"))
+            .unwrap();
+        storage
+            .append_run_event(&run_event(&chat.id, "run-1", "1-0", "content"))
+            .unwrap();
+        storage
+            .append_run_event(&run_event(&chat.id, "other-run", "9-0", "content"))
+            .unwrap();
+        storage
+            .append_terminal_event(&run_done(&chat.id, "run-1", "3-0", RunState::Completed))
+            .unwrap();
+
+        let all = storage.run_events(&chat.id, "run-1", None).unwrap();
+        assert_eq!(
+            all.iter()
+                .map(|event| event.sequence.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1-0", "2-0", "3-0"]
+        );
+        assert_eq!(all[2].event, "done");
+        assert_eq!(all[2].state, Some(RunState::Completed));
+        assert_eq!(all[0].data, "{\"value\":\"content\"}");
+        let after = storage.run_events(&chat.id, "run-1", Some("1-0")).unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .map(|event| event.sequence.as_str())
+                .collect::<Vec<_>>(),
+            vec!["2-0", "3-0"]
+        );
+        assert!(storage
+            .run_events(&chat.id, "run-1", Some("3-0"))
+            .unwrap()
+            .is_empty());
+        assert!(storage
+            .run_events(&chat.id, "run-1", Some("invalid"))
+            .is_err());
+    }
+
+    #[test]
+    fn terminal_state_is_absorbing_and_done_is_exactly_once() {
+        let (_temp, storage, chat) = chat_fixture();
+        storage.register_run(&chat.id, "run-1", None).unwrap();
+        storage
+            .append_run_event(&run_event(&chat.id, "run-1", "1-0", "content"))
+            .unwrap();
+        let terminal = storage
+            .append_terminal_event(&run_done(&chat.id, "run-1", "2-0", RunState::Completed))
+            .unwrap()
+            .unwrap();
+        assert!(storage
+            .append_terminal_event(&run_done(&chat.id, "run-1", "3-0", RunState::Failed))
+            .unwrap()
+            .is_none());
+
+        let summary = storage.find_chat(&chat.id).unwrap();
+        assert_eq!(summary.run.unwrap().state, RunState::Completed);
+        let events = storage.run_events(&chat.id, "run-1", None).unwrap();
+        assert_eq!(events.len(), 2);
+        let done = crate::models::RunDone::from_event(&terminal).unwrap();
+        assert_eq!(done.sequence, "2-0");
+        assert_eq!(done.state, RunState::Completed);
+        assert_eq!(done.run_id, "run-1");
+        assert_eq!(done.chat_id, chat.id);
+    }
+
+    #[test]
+    fn old_terminal_event_cannot_replace_newer_run_snapshot() {
+        let (_temp, storage, chat) = chat_fixture();
+        storage.register_run(&chat.id, "old-run", None).unwrap();
+        storage.register_run(&chat.id, "new-run", None).unwrap();
+        storage
+            .append_terminal_event(&run_done(&chat.id, "old-run", "4-0", RunState::Completed))
+            .unwrap();
+        let summary = storage.find_chat(&chat.id).unwrap();
+        let run = summary.run.unwrap();
+        assert_eq!(run.run_id, "new-run");
+        assert_eq!(run.state, RunState::Running);
+
+        storage
+            .append_terminal_event(&run_done(&chat.id, "new-run", "1-0", RunState::Cancelled))
+            .unwrap();
+        let summary = storage.find_chat(&chat.id).unwrap();
+        assert_eq!(summary.run.unwrap().state, RunState::Cancelled);
+        assert_eq!(
+            storage.run_events(&chat.id, "old-run", None).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn startup_reconciles_stale_running_snapshot_with_replayable_failure() {
+        let (_temp, storage, chat) = chat_fixture();
+        storage.register_run(&chat.id, "run-1", None).unwrap();
+        storage
+            .append_run_event(&run_event(&chat.id, "run-1", "7-0", "content"))
+            .unwrap();
+        let root = storage.root().to_path_buf();
+        drop(storage);
+
+        let storage = Storage::new(root).unwrap();
+        let summary = storage.find_chat(&chat.id).unwrap();
+        assert_eq!(summary.run.unwrap().state, RunState::Failed);
+        let events = storage.run_events(&chat.id, "run-1", None).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].sequence, "8-0");
+        assert_eq!(events[1].state, Some(RunState::Failed));
+        storage.reconcile_stale_runs().unwrap();
+        assert_eq!(
+            storage.run_events(&chat.id, "run-1", None).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn acceptance_marker_is_idempotent_across_restart_and_not_replayed() {
+        let (_temp, storage, chat) = chat_fixture();
+        let key = Uuid::new_v4().to_string();
+        assert_eq!(
+            storage.register_run(&chat.id, "run-1", Some(&key)).unwrap(),
+            None
+        );
+        assert_eq!(
+            storage.register_run(&chat.id, "run-2", Some(&key)).unwrap(),
+            Some("run-1".into())
+        );
+        assert_eq!(
+            storage.accepted_run(&chat.id, &key).unwrap(),
+            Some("run-1".into())
+        );
+        let root = storage.root().to_path_buf();
+        drop(storage);
+
+        let storage = Storage::new(root).unwrap();
+        assert_eq!(
+            storage.accepted_run(&chat.id, &key).unwrap(),
+            Some("run-1".into())
+        );
+        let events = storage.run_events(&chat.id, "run-1", None).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "done");
+        assert!(events.iter().all(|event| event.event != "run_accepted"));
+    }
+
+    #[test]
+    fn project_extra_metadata_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Storage::new(temp.path().join("app-data")).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let mut extra = crate::models::JsonObject::new();
+        extra.insert("colorHex".into(), Value::String("#aabbcc".into()));
+        extra.insert("context".into(), Value::String("Personal".into()));
+        storage
+            .save_project(&Project {
+                id: "project".into(),
+                name: "Project".into(),
+                path: temp.path().display().to_string(),
+                created_at: now.clone(),
+                updated_at: now,
+                extra,
+            })
+            .unwrap();
+        let projects = storage.list_projects().unwrap();
+        assert_eq!(projects[0].extra["colorHex"], "#aabbcc");
+        assert_eq!(projects[0].extra["context"], "Personal");
     }
 }

@@ -59,13 +59,13 @@ describe('FilePreview virtual artifact actions', () => {
   });
 });
 
-// Header toggle placement: the Preview/Code segmented control lives in the
-// header row (moved from the body), and the in-body duplicate is suppressed.
+// Header toggle placement: editable files expose Preview/Edit; the preview
+// itself owns source rendering, so there is no duplicate Code tab.
 describe('header toggle placement', () => {
-  it('renders the header Preview/Code control for tabbed types and hides the in-body one', async () => {
+  it('renders the header Preview/Edit control for editable types', async () => {
     const w = MOUNT({ path: 'notes.md', name: 'notes.md', size: 10 });
     await new Promise(r => setTimeout(r, 0));
-    const toggles = w.findAll('button[title="Preview"], button[title="Code"]');
+    const toggles = w.findAll('button[title="Preview"], button[title="Edit"]');
     expect(toggles.length).toBe(2);
     expect(w.find('button[title="Preview"]').attributes('aria-selected')).toBe('true');
   });

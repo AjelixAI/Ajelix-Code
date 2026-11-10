@@ -1,5 +1,33 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resolveUploadTarget, useFileOps, chunkByBytes, MAX_BATCH_BYTES, renameTarget } from './useFileOps.js';
+
+/**
+ * The upload transport is XHR (the only way to get real upload progress), but
+ * these tests assert on `fetch` stubs. Bridge them: a tiny XHR that forwards to
+ * the same global fetch, so every existing assertion still describes the real
+ * request. Progress callbacks are fired once at 100% so code that awaits them
+ * does not hang.
+ */
+beforeEach(() => {
+  vi.stubGlobal('XMLHttpRequest', class {
+    constructor() { this.upload = {}; this.status = 0; this.responseText = ''; }
+    open(method, url) { this._m = method; this._u = url; }
+    setRequestHeader() { /* shim */ }
+    send(body) {
+      globalThis.fetch(this._u, { method: this._m, body })
+        .then(async (r) => {
+          this.status = r.status;
+          // Stubs expose json() OR text(); prefer json() so a test that returns
+          // {uploaded,failed} is seen as that body, not as "{}".
+          const body = r.json ? await r.json() : (r.text ? JSON.parse(await r.text() || '{}') : {});
+          this.responseText = JSON.stringify(body ?? {});
+          if (this.upload.onprogress) this.upload.onprogress({ lengthComputable: true, loaded: 1, total: 1 });
+          this.onload && this.onload();
+        })
+        .catch(() => this.onerror && this.onerror());
+    }
+  });
+});
 
 /**
  * Uploading a folder collapsed into a flat pile.
@@ -16,6 +44,164 @@ import { resolveUploadTarget, useFileOps, chunkByBytes, MAX_BATCH_BYTES, renameT
  * These pin the path arithmetic that (2) got wrong. The upload loop itself is
  * thin enough to read; this is the part where a mistake is silent.
  */
+describe('upload progress is real, not per-chunk', () => {
+  // The panel shows a Drive-style percentage card. `fetch` cannot report UPLOAD
+  // progress, so a bar fed by chunk completion would jump in 256 MB steps — four
+  // jumps for a 938 MB folder. The transport is XHR for that reason.
+  it('advances bytesSent from the transport progress callback', async () => {
+    const seen = [];
+    const ops = useFileOps('p1', () => {});
+    // XHR shim that reports 25/50/100% as it "sends".
+    vi.stubGlobal('XMLHttpRequest', class {
+      constructor() { this.upload = {}; this.status = 0; this.responseText = ''; }
+      open(m, u) { this._u = u; }
+    setRequestHeader() { /* real XHR has this; the shim ignores headers */ }
+      send() {
+        const total = 100;
+        for (const loaded of [25, 50, 100]) {
+          this.upload.onprogress && this.upload.onprogress({ lengthComputable: true, loaded, total });
+          seen.push(ops.progress.value?.bytesSent);
+        }
+        this.status = 200;
+        this.responseText = JSON.stringify({ uploaded: ['big/a.bin'], failed: [] });
+        this.onload && this.onload();
+      }
+    });
+    const big = new File([new Uint8Array(100)], 'a.bin');
+    await ops.uploadFiles([big], 'big');
+    vi.unstubAllGlobals();
+    // 25 / 50 / 100 of the real byte total, not a single jump at the end.
+    expect(seen).toEqual([25, 50, 100]);
+  });
+
+  it('counts only files the SERVER has written', async () => {
+    // Reported 2026-11-10: a 938 MiB upload jumped to "932 of 1152" at 15%.
+    // Those were files whose bytes had left the browser, not saved files.
+    const seen = [];
+    const ops = useFileOps('p1', () => {});
+    vi.stubGlobal('XMLHttpRequest', class {
+      constructor() { this.upload = {}; this.status = 0; this.responseText = ''; }
+      open(m, u) { this._u = u; }
+      setRequestHeader() { /* real XHR has this; the shim ignores headers */ }
+      send() {
+        for (const loaded of [25, 50, 75, 100]) {
+          this.upload.onprogress && this.upload.onprogress({ lengthComputable: true, loaded, total: 100 });
+          seen.push(ops.progress.value?.done);
+        }
+        this.status = 200;
+        this.responseText = '{"written":2,"total":4}\n{"done":true,"uploaded":[],"failed":[]}\n';
+        this.onprogress && this.onprogress();
+        this.onload && this.onload();
+      }
+    });
+    const mk = (n) => new File([new Uint8Array(25)], n);
+    await ops.uploadFiles([mk('a'), mk('b'), mk('c'), mk('d')], 'prog');
+    vi.unstubAllGlobals();
+    expect(seen).toEqual([0, 0, 0, 0]);
+  });
+
+  it('parses NDJSON progress split across response events', async () => {
+    const seen = [];
+    const ops = useFileOps('p1', () => {});
+    vi.stubGlobal('XMLHttpRequest', class {
+      constructor() { this.upload = {}; this.status = 200; this.responseText = ''; }
+      open(m, u) { this._u = u; }
+      setRequestHeader() { /* shim */ }
+      send() {
+        this.responseText = '{"writ';
+        this.onprogress && this.onprogress();
+        this.responseText += 'ten":1,"total":1}\n{"done":true,"uploaded":["prog/a"],"failed":[]}\n';
+        this.onprogress && this.onprogress();
+        seen.push(ops.progress.value?.done);
+        this.onload && this.onload();
+      }
+    });
+    await ops.uploadFiles([new File(['x'], 'a')], 'prog');
+    vi.unstubAllGlobals();
+    expect(seen).toEqual([1]);
+  });
+});
+
+describe('folder creation matches where files land', () => {
+  // Reported 2026-11-09: uploading "code-samples", then dropping "mic-latvia"
+  // into it, produced code-samples/code-samples (folders but no files) plus a
+  // second empty mic-latvia. ensureFolders built "dir + raw relative path"
+  // while resolveUploadTarget stripped the redundant prefix — two sources of
+  // truth, so phantom folders appeared next to the real ones.
+  //
+  // These drive the REAL hook and assert on the folder requests it actually
+  // makes, so a reimplementation cannot pass in its place.
+
+  const makeFile = (rel, name) => {
+    const f = new File(['x'], name, { type: 'text/plain' });
+    Object.defineProperty(f, 'webkitRelativePath', { value: rel, configurable: true });
+    return f;
+  };
+
+  // No network any more. The chain the panel must RENDER is foldersForUpload().all;
+  // only the EMPTY subset is declared to the server (in the batch's dirs field).
+  const foldersCreated = async (files, dir) => {
+    const ops = useFileOps('p1', () => {});
+    return [...ops.foldersForUpload(files, dir).all].sort();
+  };
+  const foldersDeclared = async (files, dir) => {
+    const ops = useFileOps('p1', () => {});
+    return [...ops.foldersForUpload(files, dir).empty].sort();
+  };
+
+  it('does not create code-samples/code-samples when dropped onto itself', async () => {
+    const files = [makeFile('code-samples/a.js', 'a.js'), makeFile('code-samples/sub/b.js', 'b.js')];
+    const created = await foldersCreated(files, 'code-samples');
+    expect(created).toEqual(['code-samples', 'code-samples/sub']);
+    expect(created).not.toContain('code-samples/code-samples');
+  });
+
+  it('creates the chain under a DIFFERENT target folder', async () => {
+    const files = [makeFile('code-samples/a.js', 'a.js')];
+    expect(await foldersCreated(files, 'other')).toEqual(['other', 'other/code-samples']);
+  });
+
+  it('creates the full chain for a deep tree at root', async () => {
+    const files = [makeFile('mic-latvia/assets/img/x.svg', 'x.svg')];
+    expect(await foldersCreated(files, ''))
+      .toEqual(['mic-latvia', 'mic-latvia/assets', 'mic-latvia/assets/img']);
+  });
+
+  it('declares nothing for a single file at root', async () => {
+    const files = [makeFile('a.txt', 'a.txt')];
+    expect(await foldersCreated(files, '')).toEqual([]);
+    expect(await foldersDeclared(files, '')).toEqual([]);
+  });
+
+  it('declares ONLY folders no file implies', async () => {
+    // A folder holding a file is created by the server as it writes the file;
+    // declaring it again would be a redundant entry in the batch.
+    const files = [makeFile('tree/a.js', 'a.js'), makeFile('tree/deep/b.js', 'b.js')];
+    expect(await foldersCreated(files, '')).toEqual(['tree', 'tree/deep']);
+    expect(await foldersDeclared(files, '')).toEqual([]);
+  });
+});
+
+describe('resolveUploadTarget: dropping a folder onto its own row', () => {
+  // Reported 2026-11-09: dropping the "mic-latvia" folder onto the existing
+  // "mic-latvia" row nested it inside itself ("mic-latvia/mic-latvia"), because
+  // the dropped tree's relative path ALREADY starts with that folder name.
+  it('does not duplicate the folder name', () => {
+    expect(resolveUploadTarget('mic-latvia', 'mic-latvia/favicon.svg'))
+      .toEqual({ targetDir: 'mic-latvia', name: 'favicon.svg', subDir: '' });
+  });
+
+  it('keeps the deeper structure relative to that folder', () => {
+    expect(resolveUploadTarget('mic-latvia', 'mic-latvia/assets/img/x.svg'))
+      .toEqual({ targetDir: 'mic-latvia/assets/img', name: 'x.svg', subDir: 'assets/img' });
+  });
+
+  it('still nests when the target is a DIFFERENT folder', () => {
+    expect(resolveUploadTarget('other', 'mic-latvia/favicon.svg'))
+      .toEqual({ targetDir: 'other/mic-latvia', name: 'favicon.svg', subDir: 'mic-latvia' });
+  });
+});
+
 describe('resolveUploadTarget', () => {
   it('puts a plain multi-file pick in the open folder', () => {
     // No webkitRelativePath: this is the ordinary "pick 3 files" case and must
@@ -192,11 +378,11 @@ describe('uploadDropped (folder drag-and-drop)', () => {
     await ops.uploadDropped([{ webkitGetAsEntry: () => tree }], '');
 
     expect(calls.filter(u => u.includes('/upload-batch')).length).toBe(1);
-    // The batch creates directories server-side, but it returns only FILE
-    // paths — so the client must also create them to put rows in the tree.
-    // Without this the upload landed and the panel showed nothing until a
-    // manual refresh (reported 2026-11-01).
-    expect(calls.filter(u => u.includes('/api/storage/folder')).length).toBeGreaterThan(0);
+    // ONE request for the whole tree. The client used to await a POST per
+    // directory (425 sequential round trips for a real folder), which is what
+    // made a large upload look hung — every folder here is implied by a file,
+    // so the batch declares none and the server creates the chain as it writes.
+    expect(calls.filter(u => u.includes('/api/storage/folder')).length).toBe(0);
   });
 
   it('creates a dropped folder that contains no files', async () => {
@@ -264,39 +450,83 @@ describe('batch chunking', () => {
     expect(bigChunk).toHaveLength(1);
   });
 
-  it('defaults to a budget safely under the server cap', () => {
-    // The API and BFF raise Kestrel's 30 MB default to Storage:MaxUploadBytes
-    // (512 MiB). The chunk budget sits well under it: multipart boundaries and
-    // sibling form fields take a few KB, and a request near the cap is the one
-    // most likely to hit a proxy timeout.
-    expect(MAX_BATCH_BYTES).toBeLessThan(512 * 1024 * 1024);
-    // ...and far enough above a single ordinary file that batching still batches.
-    expect(MAX_BATCH_BYTES).toBeGreaterThan(12 * 1024 * 1024);
+  it('bounds request size to a retryable transport unit', () => {
+    // A folder-sized request loses all progress when one connection fails.
+    expect(MAX_BATCH_BYTES).toBeLessThanOrEqual(64 * 1024 * 1024);
+    expect(MAX_BATCH_BYTES).toBeGreaterThan(63 * 1024 * 1024);
   });
 
-  it('uploads a multi-file pick in more than one request when it must', async () => {
+  it('bounds file count independently of byte size', () => {
+    const plan = Array.from({ length: 450 }, (_, i) => ({ file: { size: 1, name: `f${i}` }, targetDir: '' }));
+    const chunks = chunkByBytes(plan, 1024 * 1024, 200);
+    expect(chunks.map(c => c.length)).toEqual([200, 200, 50]);
+    expect(chunks.flat()).toHaveLength(450);
+  });
+
+  it('still splits when a batch would exceed the transport cap', async () => {
+    // The split is now only about the cap, not progress. 3 x 900 MB = 2.7 GB
+    // is over the 2 GiB budget, so it MUST split; a 360 MB pick would not.
     const MB = 1024 * 1024;
     const requests = [];
     globalThis.fetch = vi.fn(async (url, init) => {
       if (String(url).includes('/upload-batch')) {
-        requests.push(init.body.getAll('file').map(f => f.name));
         const names = init.body.getAll('file').map(f => f.name);
+        requests.push(names);
         return { ok: true, status: 200, json: async () => ({ uploaded: names, failed: [] }) };
       }
       return { ok: true, status: 200, json: async () => ({}) };
     });
     const ops = useFileOps('p1', () => {});
 
-    // 6 × 60 MB = 360 MB > the 256 MB chunk budget, so this MUST split.
-    const files = Array.from({ length: 6 }, (_, i) => {
+    const files = Array.from({ length: 3 }, (_, i) => {
       const f = new File(['x'], `f${i}.bin`);
-      Object.defineProperty(f, 'size', { value: 60 * MB });
+      Object.defineProperty(f, 'size', { value: 900 * MB });
       return f;
     });
     await ops.uploadFiles(files, '');
 
     expect(requests.length).toBeGreaterThan(1);
     expect(requests.flat().sort()).toEqual(files.map(f => f.name).sort());
+  });
+
+  it('retries a transient batch failure without duplicating later chunks', async () => {
+    let sends = 0;
+    vi.stubGlobal('XMLHttpRequest', class {
+      constructor() { this.upload = {}; this.status = 0; this.responseText = ''; }
+      open(m, u) { this._u = u; }
+      setRequestHeader() { /* shim */ }
+      send() {
+        sends++;
+        this.status = sends === 1 ? 500 : 200;
+        this.responseText = sends === 1
+          ? JSON.stringify({ error: 'temporary' })
+          : JSON.stringify({ uploaded: ['retry/a.bin'], failed: [] });
+        this.onload && this.onload();
+      }
+    });
+    const ops = useFileOps('p1', () => {});
+    const result = await ops.uploadFiles([new File(['x'], 'a.bin')], 'retry');
+    vi.unstubAllGlobals();
+    expect(sends).toBe(2);
+    expect(result.uploaded).toEqual(['retry/a.bin']);
+  });
+
+  it('does not retry a permanent client rejection', async () => {
+    let sends = 0;
+    vi.stubGlobal('XMLHttpRequest', class {
+      constructor() { this.upload = {}; this.status = 400; this.responseText = ''; }
+      open(m, u) { this._u = u; }
+      setRequestHeader() { /* shim */ }
+      send() {
+        sends++;
+        this.responseText = JSON.stringify({ error: 'bad path' });
+        this.onload && this.onload();
+      }
+    });
+    const ops = useFileOps('p1', () => {});
+    await expect(ops.uploadFiles([new File(['x'], 'a.bin')], 'retry')).rejects.toThrow('bad path');
+    vi.unstubAllGlobals();
+    expect(sends).toBe(1);
   });
 });
 

@@ -178,7 +178,7 @@ function onImgKeydown(e, g) {
 
       <!-- Footer: v-show (branch-less) — the single-renderer invariant. -->
       <div v-show="!streaming && contentText" class="assistant-foot">
-        <MessageActions :msg="msg" variant="assistant" :streaming="streaming"
+        <MessageActions :msg="msg" variant="assistant" :streaming="streaming" :run-active="chat.isStreaming"
                         :text="displayText || contentText" :model-label="modelLabel" />
       </div>
     </div>

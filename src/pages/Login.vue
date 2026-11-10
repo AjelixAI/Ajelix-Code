@@ -37,14 +37,17 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="min-h-screen bg-gray-50 flex flex-col">
+  <div class="min-h-screen bg-gray-50 dark:bg-gray-950 flex flex-col">
     <div class="flex-1 flex flex-col items-center justify-center px-4 py-8">
-      <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="h-8 w-auto object-contain mb-6" />
+      <!-- theme-swapped lockup: the default PNG's wordmark is dark navy and
+           disappears on the dark page; .app-dark picks the white variant. -->
+      <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="h-8 w-auto object-contain mb-6 login-lockup-light" />
+      <img src="../assets/ajelix-lockup-dark.png" alt="Ajelix" class="h-8 w-auto object-contain mb-6 login-lockup-dark" aria-hidden="true" />
 
       <div class="w-full max-w-sm">
-        <div class="bg-white border border-gray-200 rounded-2xl shadow-sm p-6 space-y-4 text-center">
-          <p class="text-sm font-semibold text-gray-900">Can't reach Ajelix Cloud</p>
-          <p class="text-sm text-gray-500">
+        <div class="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-2xl shadow-sm p-6 space-y-4 text-center">
+          <p class="text-sm font-semibold text-gray-900 dark:text-gray-100">Can't reach Ajelix Cloud</p>
+          <p class="text-sm text-gray-500 dark:text-gray-400">
             This is a connection problem, not a sign-in problem. We already retried a
             few times — try again in a moment.
           </p>
@@ -56,15 +59,23 @@ onMounted(() => {
           <!-- A stale session is the one case the user CAN fix alone, and the
                old card never offered it: it insisted "your session is fine"
                while the only working remedy was clearing browser data. -->
-          <button class="w-full h-9 rounded-lg border border-gray-300 text-gray-700 text-sm font-medium transition-colors hover:bg-gray-50"
+          <button class="w-full h-9 rounded-lg border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 text-sm font-medium transition-colors hover:bg-gray-50 dark:hover:bg-white/10"
                   @click="signInAgain">
             Sign in again
           </button>
         </div>
       </div>
     </div>
-    <footer class="text-center pb-6 text-[12px] text-gray-500">
+    <footer class="text-center pb-6 text-[12px] text-gray-500 dark:text-gray-400">
       Part of the Ajelix Cloud platform
     </footer>
   </div>
 </template>
+
+<style scoped>
+/* Same CSS-only theme swap the sidebar uses: both variants stay in the DOM so
+   there is no first-paint flash of the wrong logo. */
+.login-lockup-dark { display: none; }
+.app-dark .login-lockup-light { display: none; }
+.app-dark .login-lockup-dark { display: inline-block; }
+</style>

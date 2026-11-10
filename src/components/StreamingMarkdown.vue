@@ -53,6 +53,7 @@ const props = defineProps({
 });
 const hoistRef = ref({ text: '', keys: [] });
 
+
 // Frame-aligned coalescing (the header comment promised this — the code
 // didn't have it): while LIVE (streaming), SSE content events arrive 30-60/s
 let pendingSrc = null;

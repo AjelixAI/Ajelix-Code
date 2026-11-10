@@ -101,6 +101,7 @@ async fn open_project(
                 path: canonical_string,
                 created_at: now.clone(),
                 updated_at: now,
+                extra: Default::default(),
             };
             state.storage.save_project(&project)?;
             project
@@ -727,6 +728,35 @@ pub async fn steer_run(
         .steer_run(&chat_id, &content)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn steer_sync(
+    chat_id: String,
+    pending: bool,
+    state: State<'_, HostedState>,
+) -> CommandResult<()> {
+    state
+        .engine
+        .steer_sync(&chat_id, pending)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn run_events(
+    chat_id: String,
+    run_id: String,
+    after: Option<String>,
+    state: State<'_, HostedState>,
+) -> CommandResult<Vec<crate::models::RunEvent>> {
+    let state = state.inner().clone();
+    blocking(move || {
+        state
+            .storage
+            .run_events(&chat_id, &run_id, after.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]

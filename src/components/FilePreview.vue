@@ -40,11 +40,38 @@ const props = defineProps({
   file: { type: Object, default: null },
   // project id for the storage scope token
   projectId: { type: String, default: '' },
+  /**
+   * Storage scope token the file lives in. Defaults to this project, so every
+   * existing caller is unchanged. A skill's SKILL.md lives in ORG or WORKSPACE
+   * scope, which is why this exists — the same viewer edits both.
+   */
+  scope: { type: String, default: '' },
+  /** A read-only source (e.g. an official skill) must not offer Save: the
+      caller forks it into an editable scope first. */
+  readOnly: { type: Boolean, default: false },
+  /**
+   * Optional: turn this read-only file into an editable copy. Called the first
+   * time the user opens Edit; resolves to the new { path, scope }. Official
+   * skills use it to shadow themselves into the caller's workspace, so the Edit
+   * tab is available everywhere without ever writing platform-owned content.
+   */
+  forkForEdit: { type: Function, default: null },
+  /**
+   * Optional: replace the default byte-level Save. Called with the edited text
+   * and must persist it; a playbook uses it to route through PUT
+   * /api/playbooks/{name}, which also forks official content, validates
+   * referenced files and rewrites the frontmatter name. Without this, saving a
+   * PLAYBOOK.md as raw bytes would skip all of that.
+   */
+  saveOverride: { type: Function, default: null },
   // workspace panel collapsed state — docks the preview beside it or at the edge
 });
 const emit = defineEmits(['close']);
 
 const isMobile = inject('isMobile', ref(false));
+
+/** The ONE storage scope token: explicit prop wins, else this project. */
+const scopeToken = computed(() => props.scope || ('project:' + props.projectId));
 
 // B2C fullscreen preview mode (fixed inset-0). ESC exits body-first.
 const fullscreen = ref(false);
@@ -82,17 +109,15 @@ const FULL = { width: '100vw', maxWidth: 'none' };
 function closePanel() { fullscreen.value = false; emit('close'); restoreFocus(); }
 // Segmented-chip tablist roving: ArrowLeft/Right move selection (and
 // activate — the chips ARE the state, no separate focus/activation step).
-const tabButtons = computed(() => {
-  const list = ['Preview', 'Code'];
-  if (isEditableFile.value) list.push('Edit');
-  return list;
-});
-const activeTabIdx = computed(() => {
-  if (editOpen.value) return 2;
-  return viewTab.value === 'code' ? 1 : 0;
-});
+// NO "Code" tab. It showed the same bytes as Edit, and for texty types the
+// Preview branch already renders the highlighted source (PreviewBody's
+// `isTexty` <pre>) — so it was a third way to look at one thing. The preview is
+// now Preview, plus Edit where the file is actually editable.
+const tabButtons = computed(() => (isEditableFile.value ? ['Preview', 'Edit'] : ['Preview']));
+const activeTabIdx = computed(() => (editOpen.value ? 1 : 0));
 function onTablistKey(e) {
   if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  if (tabButtons.value.length < 2) return;
   e.preventDefault();
   const next = e.key === 'ArrowRight'
     ? (activeTabIdx.value + 1) % tabButtons.value.length
@@ -380,7 +405,7 @@ function editWithAi() {
     `I want to iterate on this file you generated. Read it first, then ask what I'd like to change.`);
 }
 
-const viewTab = ref('preview');
+
 const loading = ref(false);
 const error = ref(null);
 // 404 specifically: the reference is wrong, not the service. Distinguishing
@@ -447,9 +472,21 @@ const isOffice = computed(() => OFFICE.includes(ext.value));
 // Save = multipart POST /api/storage/upload (the same contract useAttachments
 // and useFileOps use — UploadAsync overwrites atomically), then re-load().
 const EDITABLE_TYPES = new Set(['code', 'text', 'json', 'xml', 'data', 'csv', 'markdown', 'html', 'svg', 'latex', 'mermaid', 'yaml']);
+const canEditInPlace = computed(() =>
+  !props.readOnly && !!props.file?.path && !isOffice.value && EDITABLE_TYPES.has(type.value));
+// Editable directly, OR editable through a fork (official skill -> workspace
+// copy). This is what the Edit tab keys on, so the tab is offered wherever the
+// user can actually reach an editor.
 const isEditableFile = computed(() =>
-  !!props.file?.path && !isOffice.value && EDITABLE_TYPES.has(type.value));
+  canEditInPlace.value || (!!props.forkForEdit && !isOffice.value && EDITABLE_TYPES.has(type.value)));
 const editOpen = ref(false);
+const forkswitching = ref(false);   // a fork is in flight (double-click guard)
+/**
+ * Where Save must write when this file was reached through a fork. Null means
+ * "write the file we were given". Set by setView('edit') on a read-only file so
+ * an edit lands in the user's COPY, never in the platform-owned original.
+ */
+const forkedTarget = ref(null);
 const editValue = ref('');
 const editDirty = ref(false);
 const editSaving = ref(false);
@@ -459,6 +496,7 @@ watch(() => props.file, () => {
   editOpen.value = false;
   editDirty.value = false;
   editSaving.value = false;
+  forkedTarget.value = null;
 });
 watch([content, editOpen], ([c, open]) => {
   // Entering edit (or content re-fetched after a save) reseeds the buffer
@@ -466,9 +504,9 @@ watch([content, editOpen], ([c, open]) => {
   // re-fetch only while the user hasn't typed.
   if (open && !editDirty.value) editValue.value = c;
 });
-// ONE view owner (the chip tabs exposed the old split-brain: clicking
-// Preview/Code only wrote viewTab while the body branch keyed on editOpen,
-// so Edit stayed stuck). Leaving Edit: silent when the buffer is untouched,
+// ONE view owner: `editOpen` alone decides preview-vs-edit (the old
+// viewTab/editOpen split-brain left Edit stuck). Leaving Edit: silent when the
+// buffer is untouched,
 // window.confirm guards a real discard (the file's confirmSvc host lives in
 // the sidebar tree — a synchronous confirm here avoids the async hop for a
 // browser-native discard guard, matching the old Cancel-bar semantics where
@@ -546,12 +584,15 @@ watch(nativePreviewHost, (host) => {
 function setView(name) {
   if (name === 'edit') {
     void hideNativePreview();
+    // Read-only sources (an official skill) still enter the editor: the SAVE is
+    // what forks, not the click. Forking on open meant merely looking at a
+    // skill created a copy — and the copy appeared before the user had decided
+    // anything. The buffer is writable; saveEdit decides where it lands.
     if (!editOpen.value && !editDirty.value) editValue.value = content.value;
     editOpen.value = true;
     return;
   }
   if (editOpen.value && !exitEditIfClean()) return;   // user kept the draft
-  viewTab.value = name;
   if (name === 'preview' && type.value === 'html' && props.file?.path) void nextTick(() => openNativePreview());
   else void hideNativePreview();
 }
@@ -563,18 +604,58 @@ function onEditInput(v) {
   editDirty.value = v !== content.value;
 }
 async function saveEdit() {
-  if (!props.file?.path || editSaving.value) return;
+  // A caller-supplied save owns persistence for its own file type.
+  if (props.saveOverride) {
+    editSaving.value = true;
+    try {
+      await props.saveOverride(editValue.value);
+      editDirty.value = false;
+      editOpen.value = false;
+    } catch (e) {
+      if (!(e instanceof ApiUnauthorized)) error.value = e?.message || 'Could not save the file';
+    } finally { editSaving.value = false; }
+    return;
+  }
+  // A READ-ONLY source cannot be written in place. Saving forks it into the
+  // caller's scope under a NEW name and adopts that copy, so the platform-owned
+  // original is never touched and the user ends up editing their own skill.
+  // `forkedTarget` set means we ALREADY own a writable copy — a second save
+  // writes bytes to it instead of forking again (which would spawn
+  // "pdf (edited) 2" on every save).
+  if (!canEditInPlace.value && !forkedTarget.value && props.forkForEdit) {
+    if (forkswitching.value) return;
+    forkswitching.value = true;
+    editSaving.value = true;
+    try {
+      const next = await props.forkForEdit(editValue.value);
+      if (!next) { error.value = 'Could not save this copy.'; return; }
+      forkedTarget.value = { path: next.path, scope: next.scope };
+      if (next.content != null) content.value = next.content;
+      editDirty.value = false;
+      editOpen.value = false;
+    } catch (e) {
+      if (!(e instanceof ApiUnauthorized)) error.value = e?.message || 'Could not save this copy';
+    } finally {
+      forkswitching.value = false;
+      editSaving.value = false;
+    }
+    return;
+  }
+  // A forked file saves to the COPY's path/scope; everything else to its own.
+  const targetPath = forkedTarget.value?.path ?? props.file?.path;
+  const targetScope = forkedTarget.value?.scope ?? scopeToken.value;
+  if (!targetPath || editSaving.value) return;
   editSaving.value = true;
   try {
     const dfd = new FormData();
-    dfd.append('path', props.file.path.includes('/')
-      ? props.file.path.slice(0, props.file.path.lastIndexOf('/'))
+    dfd.append('path', targetPath.includes('/')
+      ? targetPath.slice(0, targetPath.lastIndexOf('/'))
       : '');
     dfd.append('file', new File([editValue.value], name.value || 'file', { type: 'text/plain' }));
     // Same api() contract as every other call in this component: 401
     // redirects to login and throws ApiUnauthorized (the catch below skips
     // its toast), non-OK carries server detail in ApiError.
-    await api(`/api/storage/upload?scope=${encodeURIComponent('project:' + props.projectId)}`,
+    await api(`/api/storage/upload?scope=${encodeURIComponent(targetScope)}`,
       { method: 'POST', body: dfd });
     editDirty.value = false;
     window.dispatchEvent(new CustomEvent('aj:workspace-changed', { detail: { type: 'upload', name: name.value } }));
@@ -647,7 +728,7 @@ async function revoke() {
 }
 
 function downloadUrl() {
-  const q = new URLSearchParams({ path: props.file.path, scope: 'project:' + props.projectId });
+  const q = new URLSearchParams({ path: props.file.path, scope: scopeToken.value });
   return '/api/storage/download?' + q.toString();
 }
 
@@ -669,7 +750,7 @@ async function load(openPreview = false) {
   const stale = () => loadAbort !== controller;
 
   await revoke();
-  content.value = ''; error.value = null; viewTab.value = 'preview';
+  content.value = ''; error.value = null;
   historyOpen.value = false; viewingSha.value = ''; confirmingSha.value = ''; versionContent.value = ''; historyRows.value = [];
   void prefetchCount();
   loading.value = true;
@@ -743,7 +824,7 @@ async function openOffice(f) {
   editorLoading.value = true;
   try {
     const data = await api('/api/wopi/open', { method: 'POST', body: {
-      path: f.path, scope: 'project:' + props.projectId, mode: 'edit',
+      path: f.path, scope: scopeToken.value, mode: 'edit',
     } });
     editorUrl.value = data.url ?? data.Url;
     if (!editorUrl.value) error.value = 'The document editor did not return a URL.';
@@ -756,7 +837,7 @@ async function openOffice(f) {
 
 function download() {
   if (!props.file?.path) return;
-  window.open('/api/storage/download?' + new URLSearchParams({ path: props.file.path, scope: 'project:' + props.projectId }).toString(), '_blank');
+  window.open('/api/storage/download?' + new URLSearchParams({ path: props.file.path, scope: scopeToken.value }).toString(), '_blank');
 }
 
 </script>
@@ -822,16 +903,14 @@ function download() {
       <div v-if="hasHeaderTabs && !historyOpen" class="fp-tabs" role="tablist" aria-label="Preview view"
            @keydown="onTablistKey">
         <button role="tab" @click="setView('preview')" title="Preview"
-                :aria-selected="!editOpen && viewTab === 'preview' ? 'true' : 'false'"
+                :aria-selected="!editOpen ? 'true' : 'false'"
                 :tabindex="activeTabIdx === 0 ? 0 : -1"
-                class="fp-tab" :class="{ on: !editOpen && viewTab === 'preview' }">Preview</button>
-        <button role="tab" @click="setView('code')" title="Code"
-                :aria-selected="!editOpen && viewTab === 'code' ? 'true' : 'false'"
-                :tabindex="activeTabIdx === 1 ? 0 : -1"
-                class="fp-tab" :class="{ on: !editOpen && viewTab === 'code' }">Code</button>
+                class="fp-tab" :class="{ on: !editOpen }">Preview</button>
+        <!-- Edit exists only where the file can actually be edited (directly or
+             through a fork). No Code tab: the preview already shows source. -->
         <button v-if="isEditableFile" role="tab" @click="setView('edit')" title="Edit"
                 :aria-selected="editOpen ? 'true' : 'false'"
-                :tabindex="activeTabIdx === 2 ? 0 : -1"
+                :tabindex="activeTabIdx === 1 ? 0 : -1"
                 class="fp-tab" :class="{ on: editOpen }">Edit</button>
       </div>
     </div>
@@ -955,7 +1034,7 @@ function download() {
             </WsButton>
           </div>
         </template>
-        <div v-else-if="type === 'html' && !isVirtual && viewTab === 'preview'" ref="nativePreviewHost" class="fp-native-preview">
+        <div v-else-if="type === 'html' && !isVirtual && !editOpen" ref="nativePreviewHost" class="fp-native-preview">
           <div class="fp-native-preview-icon"><WsIcon name="external-link" :size="24" /></div>
           <h2>Native app preview</h2>
           <p>Runs inside this pane with normal JavaScript, CSS, module, and asset loading.</p>
@@ -966,7 +1045,7 @@ function download() {
           <code class="fp-native-preview-path">{{ props.file.path }}</code>
         </div>
         <PreviewBody :hide-tabs="true" v-else-if="['html','markdown','svg','code','text','data','csv','latex','mermaid'].includes(type)" :file="props.file" :content="content" :type="type"
-                     :loading="loading" :error="error" v-model:view-tab="viewTab" />
+                     :loading="loading" :error="error" />
       <div v-else-if="type === 'image'" class="fp-media fp-media--light">
         <img :src="blobUrl" :alt="name" class="fp-media-img"
              role="button" tabindex="0"

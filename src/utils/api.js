@@ -67,10 +67,18 @@ function mapMessage(message) {
 function mapHistory(history) {
   const chat = history?.chat || history?.Chat || {};
   const messages = (history?.messages || []).map(mapMessage);
-  return { ...chat, messages, isActive: false };
+  const run = chat.run || history?.run || null;
+  return { ...chat, messages, run, isActive: run?.state === 'Running' };
 }
 
-const projectBody = (project) => ({ id: project.id, name: project.name, path: project.path, createdAt: project.createdAt, updatedAt: project.updatedAt });
+const projectBody = (project) => ({
+  ...project,
+  id: project.id,
+  name: project.name,
+  path: project.path,
+  createdAt: project.createdAt,
+  updatedAt: project.updatedAt,
+});
 const skillBody = (skill) => ({ ...skill, id: skill.id, name: skill.name, description: skill.description, content: skill.content, enabled: skill.enabled });
 const agentBody = (agent) => ({
   ...agent,
@@ -149,16 +157,28 @@ function fileBody(entry) {
   };
 }
 
-async function uploadFiles(form, projectId) {
+async function uploadFiles(form, projectId, onProgress, onServerProgress) {
+  if (!(form instanceof FormData)) failure('A multipart upload is required', 400);
+  const files = form.getAll('file').filter(file => file instanceof File);
+  const targetDirs = form.getAll('filePath');
+  for (const directory of new Set(form.getAll('dirs').filter(Boolean))) {
+    await command('fs_mkdir', { projectId, path: directory });
+  }
   const uploaded = [];
-  for (const [key, file] of form.entries()) {
-    if (!(file instanceof File)) continue;
-    const path = form.get('path') || file.name;
+  const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
+  let sentBytes = 0;
+  for (const [index, file] of files.entries()) {
+    const targetDir = String(targetDirs[index] ?? form.get('path') ?? '').replace(/^\/+|\/+$/g, '');
+    const name = file.name.split(/[\\/]/).pop();
+    const path = targetDir ? `${targetDir}/${name}` : name;
     const bytes = new Uint8Array(await file.arrayBuffer());
     await command('fs_write_bytes', { projectId, path, content: Array.from(bytes) });
-    uploaded.push(path || key);
+    uploaded.push(path);
+    sentBytes = Math.min(totalBytes, sentBytes + file.size);
+    onProgress?.(sentBytes);
+    onServerProgress?.(uploaded.length, files.length);
   }
-  return uploaded;
+  return { uploaded, failed: [], total: files.length, done: true };
 }
 
 async function projectForName(name) {
@@ -218,7 +238,11 @@ async function dispatch(path, init = {}) {
 
   // Projects and Slack-style workspace labels.
   if (pathname === '/api/projects' && method === 'GET') return response((await boot()).projects.map(projectBody));
-  if (pathname === '/api/projects' && method === 'POST') return response(projectBody(await projectForName(body.name)));
+  if (pathname === '/api/projects' && method === 'POST') {
+    const created = await projectForName(body.name);
+    const updated = await command('project_update', { project: { ...created, ...body, id: created.id, path: created.path } });
+    return response(projectBody(updated));
+  }
   if (pathname === '/api/projects/open' && method === 'POST') return response(await command('project_open', { path: body.path }));
   const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)(?:\/(chats|icon))?$/);
   if (projectMatch) {
@@ -232,10 +256,25 @@ async function dispatch(path, init = {}) {
         return response(chat);
       }
     }
-    if (area === 'icon') return response(await command('project_update', { project: { ...(await command('app_bootstrap')).projects.find(p => p.id === id), ...body } }));
-    if (method === 'PUT') return response(await command('project_update', { project: body }));
+    const existing = (await boot()).projects.find(project => project.id === id);
+    if (!existing) failure('Project not found', 404);
+    if (area === 'icon') {
+      const patch = { ...existing };
+      if (method === 'DELETE') delete patch.iconDataUrl;
+      if (method === 'PUT') {
+        if (!(init.body instanceof Blob)) failure('A PNG icon is required', 400);
+        if (init.body.size > 64 * 1024) failure('Project icons must not exceed 64 KB', 400);
+        const bytes = new Uint8Array(await init.body.arrayBuffer());
+        let binary = '';
+        for (const byte of bytes) binary += String.fromCharCode(byte);
+        patch.iconDataUrl = `data:${init.body.type || 'image/png'};base64,${btoa(binary)}`;
+      }
+      const updated = await command('project_update', { project: patch });
+      return response({ ...projectBody(updated), version: updated.updatedAt });
+    }
+    if (method === 'PUT') return response(projectBody(await command('project_update', { project: { ...existing, ...body, id } })));
     if (method === 'DELETE') { await command('project_delete', { id }); return response(null, 204); }
-    return response(projectBody((await boot()).projects.find(project => project.id === id)));
+    return response(projectBody(existing));
   }
   if (pathname === '/api/workspaces') {
     if (method === 'GET') return response(localWorkspaces());
@@ -261,12 +300,18 @@ async function dispatch(path, init = {}) {
     const id = decodeURIComponent(chatMatch[1]);
     const area = chatMatch[2];
     if (method === 'GET') {
-      const history = await command('chat_get', { chatId: id });
-      if (query.has('before')) {
-        const before = Date.parse(query.get('before'));
-        history.messages = history.messages.filter(message => Date.parse(message.createdAt) < before).slice(-Number(query.get('limit') || 200));
-      }
-      return response(mapHistory(history));
+      const [history, todos] = await Promise.all([
+        command('chat_get', { chatId: id }),
+        command('tasks_list', { chatId: id }),
+      ]);
+      const limit = Math.min(Math.max(Number(query.get('limit')) || 200, 1), 200);
+      const before = query.has('before') ? Date.parse(query.get('before')) : null;
+      const candidates = before == null
+        ? history.messages
+        : history.messages.filter(message => Date.parse(message.createdAt) < before);
+      const hasMore = candidates.length > limit;
+      history.messages = candidates.slice(-limit);
+      return response({ ...mapHistory(history), todos, hasMore });
     }
     if (area === 'topic') return response(await command('chat_rename', { chatId: id, topic: body.topic }));
     if (area === 'star') return response(await command('chat_star', { chatId: id, starred: body.starred }));
@@ -278,6 +323,19 @@ async function dispatch(path, init = {}) {
     const agent = decodeURIComponent(runMatch[1]);
     const action = runMatch[2];
     if (action === 'messages' && method === 'POST') {
+      // A declared steer only signals the active run. It must not create a
+      // chat, upload files, resolve models, consume allowance, or persist text.
+      if (body.steer === true) {
+        if (!body.chatId) failure('A steer requires an active chat', 400);
+        try {
+          await command('steer_run', { chatId: body.chatId, content: body.content });
+          return response({ chatId: body.chatId, status: 'steered' }, 202);
+        } catch (e) {
+          // The run ended between the UI decision and the signal. Fall through
+          // to the ordinary send path so the queued instruction is not lost.
+          if (!e?.message?.includes('no running task')) throw e;
+        }
+      }
       const project = await activeProject();
       let chatId = body.chatId;
       if (!chatId) {
@@ -288,23 +346,15 @@ async function dispatch(path, init = {}) {
         chatId, content: body.content, agentId: agent === 'general-agent' ? null : agent,
         model: body.model, parentMessageId: body.parentMessageId, version: body.version,
         clientRequestId: body.clientRequestId || crypto.randomUUID(), reasoningEffort: body.reasoningEffort,
+        steerAfter: body.steerAfter === true,
         files: body.files || [],
       } }));
     }
     if (action === 'cancel') { await command('cancel_run', { chatId: agent }); return response(null, 204); }
-    if (action === 'steer' && method === 'POST') {
-      try {
-        await command('steer_run', { chatId: agent, content: body.content });
-        return response({ status: 'steered' }, 202);
-      } catch (e) {
-        if (e?.message?.includes('no running task')) {
-          const accepted = await command('send_message', { request: {
-            chatId: agent, content: body.content, files: [],
-          } });
-          return response({ ...accepted, status: 'running' });
-        }
-        throw e;
-      }
+    if (action === 'steer' && method === 'PUT') {
+      const pending = body.pending === true;
+      await command('steer_sync', { chatId: agent, pending });
+      return response({ pending });
     }
   }
   if (pathname === '/api/agent/tool-result') {
@@ -521,7 +571,7 @@ async function dispatch(path, init = {}) {
   }
   if (pathname === '/api/storage/upload' || pathname === '/api/storage/upload-batch') {
     const project = await activeProject();
-    return response(await uploadFiles(init.body, project.id));
+    return response(await uploadFiles(init.body, project.id, init.onProgress, init.onServerProgress));
   }
   if (pathname === '/api/storage/file' && method === 'DELETE') {
     const project = await activeProject();
@@ -661,18 +711,57 @@ class DesktopEventSource {
   static CLOSED = 2;
 
   constructor(url) {
-    const match = String(url).match(/\/api\/agent\/([^/]+)\/stream/);
+    const parsed = new URL(String(url), 'http://desktop.local');
+    const match = parsed.pathname.match(/\/api\/agent\/([^/]+)\/stream/);
     this.chatId = match ? decodeURIComponent(match[1]) : null;
+    this.runId = parsed.searchParams.get('runId');
+    this.after = parsed.searchParams.get('after');
     this.readyState = DesktopEventSource.OPEN;
     this.listeners = new Map();
     this.onerror = null;
+    this.replaying = !!this.runId;
+    this.pendingEvents = [];
     sources.add(this);
     void startEventPump();
+    if (this.replaying) void this.replay();
   }
 
   addEventListener(type, handler) {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
     this.listeners.get(type).add(handler);
+  }
+
+  emitLocal(type, event) {
+    for (const handler of this.listeners.get(type) || []) handler(event);
+  }
+
+  async replay() {
+    try {
+      const events = await command('run_events', {
+        chatId: this.chatId,
+        runId: this.runId,
+        after: this.after || null,
+      });
+      for (const item of events || []) {
+        if (this.readyState === DesktopEventSource.CLOSED) break;
+        this.emitLocal(item.event === 'done' ? 'done' : item.event, {
+          data: item.data,
+          lastEventId: item.sequence,
+        });
+        if (item.event === 'done') this.close();
+      }
+    } catch {
+      if (this.readyState !== DesktopEventSource.CLOSED) this.onerror?.();
+    } finally {
+      this.replaying = false;
+      const pending = this.pendingEvents;
+      this.pendingEvents = [];
+      for (const { type, event } of pending) {
+        if (this.readyState === DesktopEventSource.CLOSED) break;
+        this.emitLocal(type, event);
+        if (type === 'done') this.close();
+      }
+    }
   }
 
   close() {
@@ -681,20 +770,37 @@ class DesktopEventSource {
   }
 }
 
+function deliverRunEvent(source, type, event) {
+  if (source.readyState === DesktopEventSource.CLOSED) return;
+  if (source.replaying) {
+    source.pendingEvents.push({ type, event });
+    return;
+  }
+  source.emitLocal(type, event);
+  if (type === 'done') source.close();
+}
+
 async function startEventPump() {
   if (listening || !hasBridge()) return;
   listening = true;
   await listen('run-event', ({ payload }) => {
     for (const source of [...sources]) {
-      if (source.readyState === DesktopEventSource.CLOSED || source.chatId !== payload.chatId) continue;
-      for (const handler of source.listeners.get(payload.event) || []) handler({ data: payload.data });
+      if (source.chatId !== payload.chatId) continue;
+      if (source.runId && payload.runId && source.runId !== payload.runId) continue;
+      deliverRunEvent(source, payload.event, {
+        data: payload.data,
+        lastEventId: payload.sequence,
+      });
     }
   });
   await listen('run-done', ({ payload }) => {
     for (const source of [...sources]) {
       if (source.chatId !== payload.chatId) continue;
-      for (const handler of source.listeners.get('done') || []) handler({ data: null });
-      source.close();
+      if (source.runId && payload.runId && source.runId !== payload.runId) continue;
+      deliverRunEvent(source, 'done', {
+        data: JSON.stringify({ runId: payload.runId, sequence: payload.sequence, state: payload.state }),
+        lastEventId: payload.sequence,
+      });
     }
   });
 }

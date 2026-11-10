@@ -30,6 +30,7 @@ impl Fixture {
                 path: temp.path().display().to_string(),
                 created_at: now.clone(),
                 updated_at: now,
+                extra: Default::default(),
             })
             .unwrap();
         let chat_id = storage.create_chat("project", None).unwrap().id;

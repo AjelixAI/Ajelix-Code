@@ -47,7 +47,10 @@ describe('edit-resend version stamping', () => {
     ];
     await store.sendMessage('edited text', { editOf: { id: 'srv-u1', role: 'user', content: 'orig' } });
 
-    const editRow = store.messages.find(m => m.content === 'edited text');
+    // Resend content is a parts array (text + optional images), not a bare
+    // string — compare the rendered text part.
+    const editRow = store.messages.find(m =>
+      Array.isArray(m.content) ? m.content.some(p => p.text === 'edited text') : m.content === 'edited text');
     expect(editRow).toBeTruthy();
     expect(editRow.version).toBe(1);                       // walk edit-slot gate
     expect(editRow.parentMessageId).toBe('srv-u1');        // fork from the slot root

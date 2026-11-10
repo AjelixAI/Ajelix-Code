@@ -11,7 +11,7 @@
   POST   /api/playbooks/{name}/play {projectId, chatId}
 -->
 <script setup>
-import { ref, computed, watch, useTemplateRef, onBeforeUnmount } from 'vue';
+import { ref, computed, watch, onBeforeUnmount } from 'vue';
 import { useChatStore } from '../stores/chat.js';
 import { useToast } from 'primevue/usetoast';
 import { useConfirm } from 'primevue/useconfirm';
@@ -19,7 +19,6 @@ import { api, ApiError, ApiUnauthorized, friendlyError } from '../utils/api.js';
 import { WsChip, WsDialog, WsIcon, WsIconButton, WsButton } from '../ui/index.js';
 import WsPanel from '../panels/WsPanel.vue';
 import WsPanelEmpty from '../panels/WsPanelEmpty.vue';
-import PlaybookContentDialog from './PlaybookContentDialog.vue';
 
 const open = defineModel('open', { type: Boolean, default: true });
 // Panel contract: the shell forwards @preview/@editai to every dock panel
@@ -40,7 +39,6 @@ const error = ref('');
 const query = ref('');
 
 const projectId = computed(() => chat.activeProject?.id || '');
-const contentDialog = useTemplateRef('contentDialog');
 const filteredRows = computed(() => {
   const q = query.value.trim().toLowerCase();
   if (!q) return installed.value;
@@ -196,7 +194,8 @@ async function play(p) {
     }
     const text = `[PLAYBOOK_PLAY] Play the playbook "${p.name}".`;
     if (chat.isStreaming) {
-      // Steer the live run: the directive lands at the next tool boundary.
+      // Graceful steer: finish the current action, then run this directive as
+      // the next normal user turn.
       await chat.steer(text);
     } else {
       await chat.sendMessage(text);
@@ -233,8 +232,47 @@ onBeforeUnmount(() => {
 });
 defineExpose({ load });
 
-function viewPlaybook(p) {
-  contentDialog.value?.open({ name: p.name });
+/**
+ * Open a playbook in the SHARED preview dock — the same surface that edits
+ * skills and workspace markdown, so there is one editor in the app rather than
+ * a bespoke modal.
+ *
+ * Playbooks keep their own save contract: PUT /api/playbooks/{name} forks
+ * official content into the workspace, validates referenced files and rewrites
+ * the frontmatter name. The preview delegates to it via saveOverride instead of
+ * writing raw bytes into the folder.
+ */
+async function viewPlaybook(p) {
+  try {
+    const pid = projectId.value;
+    if (!pid) {
+      toast.add({ severity: 'error', summary: 'No project open', detail: 'Open a project to view its playbooks.', life: 4000 });
+      return;
+    }
+    const res = await api(`/api/playbooks/${encodeURIComponent(p.name)}?projectId=${encodeURIComponent(pid)}`);
+    const wsId = res.workspaceId || '';
+    // Playbooks live in the WORKSPACE library; fall back to the org scope only
+    // when the server reports no workspace (the read already resolved one).
+    const scope = wsId ? `workspace:${wsId}` : 'org';
+    emit('preview', {
+      path: `.playbooks/${p.name}/PLAYBOOK.md`,
+      name: 'PLAYBOOK.md',
+      scope,
+      readOnly: false,
+      saveOverride: async (markdown) => {
+        await api(`/api/playbooks/${encodeURIComponent(p.name)}`, {
+          method: 'PUT',
+          body: { markdown, projectId: pid },
+        });
+        window.dispatchEvent(new CustomEvent('aj:playbooks-changed', { detail: { action: 'edited', name: p.name } }));
+        toast.add({ severity: 'success', summary: `${p.name} saved`, life: 3000 });
+      },
+    });
+  } catch (e) {
+    if (!(e instanceof ApiUnauthorized)) {
+      toast.add({ severity: 'error', summary: 'Could not open playbook', detail: friendlyError(e, 'Try again.'), life: 4000 });
+    }
+  }
 }
 </script>
 
@@ -336,7 +374,6 @@ function viewPlaybook(p) {
     </template>
   </WsDialog>
 
-  <PlaybookContentDialog ref="contentDialog" />
 </template>
 
 <style scoped>

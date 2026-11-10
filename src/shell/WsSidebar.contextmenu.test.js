@@ -1,0 +1,111 @@
+// @vitest-environment happy-dom
+// Right-click a chat row opens the same actions the ellipsis menu offers.
+//
+// WsMenu anchors to its TRIGGER element, so it cannot open at the pointer. The
+// shared WsContextMenu primitive is cursor-anchored; the sidebar feeds it the
+// same item list so the two entry points cannot drift.
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mount } from '@vue/test-utils';
+import { createPinia, setActivePinia } from 'pinia';
+
+// storeToRefs only returns REAL refs, so these are created after the imports
+// below and attached to the mock (vi.hoisted runs before them).
+const chatMock = vi.hoisted(() => ({
+  chats: [{ id: 'c1', topic: 'First chat', starred: false }],
+  activeProject: { id: 'p1', name: 'Demo' },
+  projects: [{ id: 'p1', name: 'Demo' }],
+  agents: [],
+  isStreaming: false,
+  pendingTodosOf: () => 0,
+  pendingQuestions: [],
+  runningChatIds: new Set(),
+  toggleStar: vi.fn(),
+  deleteChat: vi.fn(),
+  renameChat: vi.fn(),
+  loadChats: vi.fn(),
+  loadProjects: vi.fn(async () => []),
+  loadAgents: vi.fn(),
+  loadModelCatalog: vi.fn(),
+  meta: { projectId: 'p1' },
+  switchProject: vi.fn(),
+  openChat: vi.fn(),
+}));
+
+vi.mock('../stores/chat.js', () => ({ useChatStore: () => chatMock }));
+
+// Real refs, created after hoisting so storeToRefs can unwrap them.
+const { ref } = await import('vue');
+chatMock.projectId = ref('p1');
+chatMock.chatId = ref('c1');
+chatMock.chatsLoading = ref(false);
+chatMock.chatsError = ref('');
+vi.mock('../stores/session.js', () => ({
+  useSessionStore: () => ({ user: { userName: 'A', email: 'a@b.c' }, logout: vi.fn(), workspaces: [], currentWorkspaceId: null }),
+}));
+vi.mock('../utils/api.js', () => ({ api: vi.fn(async () => ({})), friendlyError: (_e, f) => f }));
+vi.mock('primevue/usetoast', () => ({ useToast: () => ({ add: vi.fn() }) }));
+vi.mock('primevue/useconfirm', () => ({ useConfirm: () => ({ require: vi.fn() }) }));
+vi.mock('./useShell.js', () => ({
+  useShell: () => ({ resolvedTheme: { value: 'light' }, isMobile: { value: false }, setTheme: vi.fn() }),
+}));
+
+import WsSidebar from './WsSidebar.vue';
+
+function mountSidebar() {
+  setActivePinia(createPinia());
+  return mount(WsSidebar, {
+    props: { open: true },
+    global: {
+      stubs: {
+        WsMenu: { template: '<div><slot name="trigger" :toggle="() => {}" :open="false" /><slot name="default" :close="() => {}" /></div>' },
+        WsMenuItem: { template: '<div><slot /></div>' },
+        WsMenuDivider: true, WsDialog: true, WsInput: true, WsButton: true,
+        WsIcon: true, UiSpinner: true, WsPanelEmpty: true, WorkspaceMembersDialog: true,
+        WsContextMenu: {
+          props: ['open', 'x', 'y', 'items', 'label'],
+          emits: ['select', 'close'],
+          template: '<div v-if="open" class="ctx-stub"><button v-for="i in items.filter(x => !x.separator)" :key="i.key" class="ctx-item" @click="$emit(\'select\', i)">{{ i.label }}</button></div>',
+        },
+      },
+      directives: { tooltip: {} },
+    },
+  });
+}
+
+beforeEach(() => { chatMock.toggleStar.mockClear(); chatMock.deleteChat.mockClear(); });
+
+describe('chat row context menu', () => {
+  it('opens on right-click and lists the row actions', async () => {
+    const w = mountSidebar();
+    const row = w.find('.chat-row');
+    expect(row.exists()).toBe(true);
+    await row.trigger('contextmenu', { clientX: 40, clientY: 60 });
+    await new Promise(r => setTimeout(r, 10));
+    const ctx = w.find('.ctx-stub');
+    expect(ctx.exists()).toBe(true);
+    expect(ctx.text()).toContain('Rename');
+    expect(ctx.text()).toContain('Star');
+    expect(ctx.text()).toContain('Export as Markdown');
+    expect(ctx.text()).toContain('Delete');
+    w.unmount();
+  });
+
+  it('does not open a chat or navigate on right-click', async () => {
+    const w = mountSidebar();
+    chatMock.openChat.mockClear();
+    await w.find('.chat-row').trigger('contextmenu', { clientX: 10, clientY: 10 });
+    await new Promise(r => setTimeout(r, 10));
+    expect(chatMock.openChat).not.toHaveBeenCalled();
+    w.unmount();
+  });
+
+  it('runs the action from the context menu', async () => {
+    const w = mountSidebar();
+    await w.find('.chat-row').trigger('contextmenu', { clientX: 10, clientY: 10 });
+    await new Promise(r => setTimeout(r, 10));
+    const star = w.findAll('.ctx-item').find(b => b.text().includes('Star'));
+    await star.trigger('click');
+    expect(chatMock.toggleStar).toHaveBeenCalledWith('c1');
+    w.unmount();
+  });
+});

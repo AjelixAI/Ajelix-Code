@@ -7,7 +7,8 @@
 // the file on demand via its tools (no token blowup, no 413s, no size cliff).
 // `uploading` counts in-flight storage uploads; sendMessage awaits it so a
 // send can't outrun its own attachments.
-import { ref } from 'vue';
+import { ref, reactive } from 'vue';
+
 import { compressImage, blobToBase64 } from '../utils/compressImage.js';
 
 export function useAttachments({ onError, scope } = {}) {
@@ -135,7 +136,12 @@ export function useAttachments({ onError, scope } = {}) {
       // budget can only be enforced on the bytes that will really be sent.
       // A 6MB photo becomes ~250-600KB at 1568px; enforcing on the original
       // would refuse images that actually fit.
-      const entry = {
+      // reactive(), not a plain object: the async decode writes entry.busy /
+      // entry.data afterwards. A raw object pushed into ref([]) is stored as-is,
+      // so those writes never notify Vue and the chip's spinner kept running
+      // after the upload had finished (user-reported). Reactive proxies the
+      // object, so every later assignment re-renders the chip.
+      const entry = reactive({
         filename: file.name || 'image-' + crypto.randomUUID().slice(0, 8) + '.jpg',
         contentType: file.type || 'application/octet-stream',
         size: file.size,        // updated to the compressed size once known
@@ -145,7 +151,7 @@ export function useAttachments({ onError, scope } = {}) {
         previewUrl: URL.createObjectURL(file),
         compressing: true,
         busy: true,     // spinner until the decode settles (see the chip)
-      };
+      });
       pendingFiles.value.push(entry);
 
       // MEASURED SERIALLY, not concurrently.
@@ -202,7 +208,10 @@ export function useAttachments({ onError, scope } = {}) {
 
   /** Stage a NON-image: it uploads to storage and rides the send as a path. */
   function stageFile(file) {
-    const entry = {
+    // reactive() for the same reason as stageImage: the upload settles later and
+    // writes busy / storagePath / uploadError. A raw object inside ref([]) never
+    // notifies Vue, so the chip's spinner outlived the upload (user-reported).
+    const entry = reactive({
       filename: file.name || ('file-' + crypto.randomUUID().slice(0, 8)),
       contentType: file.type || 'application/octet-stream',
       size: file.size,
@@ -210,11 +219,13 @@ export function useAttachments({ onError, scope } = {}) {
       storagePath: null,
       uploadError: null,
       previewUrl: null,
-    };
-    // `busy` drives the chip's spinner. It must be EXPLICIT: the chip cannot
-    // infer "still working" from the absence of a storagePath, because an image
-    // never gets one (it rides inline) and so showed a spinner forever.
-    entry.busy = true;
+      // `busy` drives the chip's spinner. It must be EXPLICIT: the chip cannot
+      // infer "still working" from the absence of a storagePath, because an
+      // image never gets one (it rides inline) and so showed a spinner forever.
+      busy: true,
+      // Scope the upload used, so a cancel can delete the stored blob.
+      uploadScope: null,
+    });
     pendingFiles.value.push(entry);
     // Background storage upload → path reference for the agent.
     uploading.value++;
@@ -227,6 +238,9 @@ export function useAttachments({ onError, scope } = {}) {
     // queried project B — the match missed and the fallback path pointed
     // at a file that didn't exist in the sending chat's workspace.
     const uploadScope = resolvedScope();
+    // Kept on the entry so a cancel can DELETE the blob it produced. Without it
+    // the scope is unknown at removal time and the file is orphaned in storage.
+    entry.uploadScope = uploadScope;
     fetch(`/api/storage/upload?scope=${uploadScope}`, { method: 'POST', body: dfd, credentials: 'include' })
       .then(async (r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -261,13 +275,69 @@ export function useAttachments({ onError, scope } = {}) {
       .finally(() => {
         entry.busy = false;
         uploading.value = Math.max(0, uploading.value - 1);
+        // The user may have cancelled WHILE this upload was in flight: at that
+        // moment storagePath was still null, so removePendingFile could not
+        // delete anything. Now that the path is known, clean up the blob it
+        // produced — deleteStoredBlob no-ops when the entry is still staged.
+        void deleteStoredBlob(entry);
       });
   }
 
+  /**
+   * Drop a staged file. If its upload already landed, DELETE the stored blob
+   * too — otherwise cancelling leaves an orphan in chat-attachments that the
+   * user never sent and cannot see, and it counts against their storage quota.
+   *
+   * Fire-and-forget on purpose: removal must feel instant, and a failed delete
+   * leaves exactly the pre-fix state (an orphan), so there is nothing to roll
+   * back or report.
+   */
   function removePendingFile(f) {
     if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
     measuredImageBytes.delete(f);
     pendingFiles.value = pendingFiles.value.filter(x => x !== f);
+    void deleteStoredBlob(f);
+  }
+
+  /**
+   * DELETE the entry's uploaded blob when it is no longer staged. Covers both
+   * cancel paths: an entry removed AFTER its upload landed (has storagePath),
+   * and one removed WHILE uploading — the .finally() calls this after the
+   * upload settles, by which point the entry is gone from pendingFiles.
+   *
+   * SCOPE ENCODING: uploadScope is ALREADY percent-encoded ("project%3A<id>"),
+   * which is the form the upload URL uses. Building the query with
+   * URLSearchParams encoded the '%' again to '%25', so the API received
+   * "project%3A<id>" as the token, rejected the scope and answered 400 — the
+   * file was never deleted (found live). Path is encoded; scope passes through.
+   */
+  async function deleteStoredBlob(f) {
+    if (!f || !f.storagePath || !f.uploadScope) return;
+    // Still staged → the user kept it. Never delete an attachment in the message.
+    if (pendingFiles.value.includes(f)) return;
+    try {
+      const url = '/api/storage/file?path=' + encodeURIComponent(f.storagePath)
+                + '&scope=' + f.uploadScope;
+      const r = await fetch(url, { method: 'DELETE', credentials: 'include' });
+      if (!r.ok) {
+        // Surface a failure: a 4xx here means the blob outlives the cancel and
+        // keeps counting against the tenant's quota, which is invisible otherwise.
+        console.warn('[attachments] delete failed', f.storagePath, r.status);
+        return;
+      }
+      // The Workspace panel caches its tree and only re-reads on this event.
+      // Without it the blob was gone server-side but the panel kept listing the
+      // cancelled file until a manual refresh (reported after the delete fix:
+      // "shows old file still when I cancel, after refresh it's gone").
+      // Upload already dispatches this; delete did not.
+      try {
+        window.dispatchEvent(new CustomEvent('aj:workspace-changed', {
+          detail: { type: 'delete', name: f.filename },
+        }));
+      } catch { /* notify is best-effort */ }
+    } catch (e) {
+      console.warn('[attachments] delete failed', f.storagePath, e);
+    }
   }
 
   async function takeForSend() {
@@ -303,12 +373,21 @@ export function useAttachments({ onError, scope } = {}) {
   // counters are RELEASED (a hung fetch previously left uploading > 0
   // forever and burned the next chat's full 20s bounded wait on its first
   // send); the orphaned entry is filtered out on its finally.
+  //
+  // Any blob already in storage is DELETED: these files were staged for a
+  // message that will never exist, so leaving them orphaned in
+  // chat-attachments would burn the user's quota for nothing.
   function discardAll() {
-    for (const f of pendingFiles.value) if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
+    // Snapshot, then CLEAR first: deleteStoredBlob refuses to delete an entry
+    // that is still staged (that guard is what protects a kept attachment), so
+    // the list must no longer contain these before the deletes are issued.
+    const dropped = [...pendingFiles.value];
+    for (const f of dropped) if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
     pendingFiles.value = [];
     uploading.value = 0;
     imageDecodes.clear();
     measuredImageBytes.clear();
+    for (const f of dropped) void deleteStoredBlob(f);
   }
 
   return { pendingFiles, uploading, acceptFiles, removePendingFile, takeForSend, discardAll };

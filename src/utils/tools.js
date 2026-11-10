@@ -40,7 +40,12 @@ const GENERATING_LABELS = {
 
 export function formatToolName(name) {
   if (!name) return 'Tool';
-  return TOOL_NAMES[name] || String(name).replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+  const raw = String(name);
+  // MCP tools are namespaced `<server>__<tool>`. When both segments are the
+  // same ("fetch__fetch"), repeating them reads as a bug, not a namespace.
+  const duplicateMcp = raw.match(/^([^_]+)__\1$/i);
+  if (duplicateMcp) return duplicateMcp[1].replace(/\b\w/g, l => l.toUpperCase());
+  return TOOL_NAMES[name] || raw.replace(/_/g, ' ').replace(/\s+/g, ' ').trim().replace(/\b\w/g, l => l.toUpperCase());
 }
 
 export function formatGeneratingLabel(name) {

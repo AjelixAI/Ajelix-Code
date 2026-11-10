@@ -142,3 +142,49 @@ describe('loadChats workspace scoping', () => {
     expect(store.chats).toHaveLength(1);
   });
 });
+
+describe('runningChatIds reconciliation', () => {
+  async function load(rows) {
+    const list = routeDeferred('/api/projects/p1/chats');
+    const pendingLoad = store.loadChats('p1');
+    list.resolve(rows);
+    await pendingLoad;
+  }
+
+  it.each(['Completed', 'Failed', 'Cancelled'])('clears Running immediately on a %s snapshot', async (state) => {
+    await load([{ id: 'p1-chat-1', run: { runId: 'run-1', state: 'Running' } }]);
+    expect(store.runningChatIds.has('p1-chat-1')).toBe(true);
+
+    await load([{ id: 'p1-chat-1', run: { runId: 'run-1', state } }]);
+    expect(store.runningChatIds.has('p1-chat-1')).toBe(false);
+  });
+
+  it('keeps a same-run terminal record absorbing and lets a newer run supersede it', async () => {
+    await load([{ id: 'p1-chat-1', run: { runId: 'run-1', state: 'Completed' } }]);
+    await load([{ id: 'p1-chat-1', run: { runId: 'run-1', state: 'Running' } }]);
+    expect(store.runningChatIds.has('p1-chat-1')).toBe(false);
+
+    await load([{ id: 'p1-chat-1', run: { runId: 'run-2', state: 'Running' } }]);
+    expect(store.runningChatIds.has('p1-chat-1')).toBe(true);
+  });
+
+  it('retains the legacy isActive fallback when no run snapshot exists', async () => {
+    await load([{ id: 'p1-chat-1', isActive: true }]);
+    expect(store.runningChatIds.has('p1-chat-1')).toBe(true);
+    await load([{ id: 'p1-chat-1', isActive: false }]);
+    expect(store.runningChatIds.has('p1-chat-1')).toBe(false);
+  });
+
+  it('does not let legacy isActive override a run-scoped record', async () => {
+    await load([{ id: 'p1-chat-1', run: { runId: 'run-1', state: 'Completed' } }]);
+    await load([{ id: 'p1-chat-1', isActive: true }]);
+    expect(store.runningChatIds.has('p1-chat-1')).toBe(false);
+  });
+
+  it('drops records for chats that left the list', async () => {
+    await load([{ id: 'gone-chat', run: { runId: 'run-1', state: 'Running' } }]);
+    expect(store.runningChatIds.has('gone-chat')).toBe(true);
+    await load([{ id: 'p1-chat-1' }]);
+    expect(store.runningChatIds.has('gone-chat')).toBe(false);
+  });
+});

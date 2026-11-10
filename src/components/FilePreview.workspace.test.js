@@ -45,10 +45,18 @@ afterEach(() => {
 });
 
 describe('workspace native app preview', () => {
-  it('keeps Preview/Code transitions intact without rewriting workspace HTML', async () => {
+  it('keeps Preview/Edit transitions intact without rewriting workspace HTML', async () => {
     wrapper = mount(FilePreview, {
       props: { file: { path: 'dist/index.html', name: 'index.html', size: html.length }, projectId: 'gpu' },
       attachTo: document.body,
+      global: {
+        stubs: {
+          MonacoEditor: {
+            props: ['value'],
+            template: '<textarea class="edit-stub" :value="value"></textarea>',
+          },
+        },
+      },
     });
     await flushPromises();
     await flushPromises();
@@ -59,10 +67,12 @@ describe('workspace native app preview', () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('assets/app.js'))).toBe(false);
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('assets/app.css'))).toBe(false);
 
-    await wrapper.find('button[title="Code"]').trigger('click');
+    await wrapper.find('button[title="Edit"]').trigger('click');
     await flushPromises();
-    expect(wrapper.text()).toContain('<script type="module" src="/assets/app.js"></script>');
-    expect(wrapper.text()).toContain('href="/assets/app.css"');
+    const editor = wrapper.find('textarea.edit-stub');
+    expect(editor.exists()).toBe(true);
+    expect(editor.element.value).toContain('<script type="module" src="/assets/app.js"></script>');
+    expect(editor.element.value).toContain('href="/assets/app.css"');
     expect(wrapper.text()).not.toContain('Native app preview');
 
     await wrapper.find('button[title="Preview"]').trigger('click');

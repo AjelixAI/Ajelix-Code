@@ -20,7 +20,7 @@ import { useConfirm } from 'primevue/useconfirm';
 import { useChatStore } from '../stores/chat.js';
 import { api, ApiError, ApiUnauthorized, friendlyError } from '../utils/api.js';
 import { usePanelFeed } from '../composables/usePanelFeed.js';
-import { WsChip, WsDialog, WsIcon, WsIconButton, WsInput, WsButton } from '../ui/index.js';
+import { WsChip, WsDialog, WsIcon, WsIconButton, WsInput, WsButton, WsMenu, WsMenuItem, WsMenuDivider } from '../ui/index.js';
 import WsPanel from '../panels/WsPanel.vue';
 import WsPanelEmpty from '../panels/WsPanelEmpty.vue';
 import SkillContentDialog from './SkillContentDialog.vue';
@@ -46,7 +46,6 @@ const busy = ref('');
 const contentDialog = useTemplateRef('contentDialog');
 const query = ref('');
 
-const galleryOpen = ref(false);
 const customOpen = ref(false);
 const customBusy = ref(false);
 const customError = ref('');
@@ -153,10 +152,7 @@ async function addCustomManual() {
     if (!(e instanceof ApiUnauthorized)) customError.value = friendlyError(e, 'Could not create the skill.');
   } finally { customBusy.value = false; }
 }
-function openGallery() {
-  galleryOpen.value = true;
-  customError.value = '';
-}
+
 async function addCustom() {
   const f = customForm.value;
   const name = (f.name || '').trim().toLowerCase();
@@ -164,16 +160,29 @@ async function addCustom() {
   customBusy.value = true;
   customError.value = '';
   try {
-    await api('/api/skills/custom', {
-      method: 'POST',
-      body: { name, description: (f.description || '').trim() || `Custom skill ${name}`, githubUrl: f.githubUrl.trim() },
-    });
+    // GitHub ingest downloads and extracts a whole repo server-side, so it is
+    // legitimately slow — but a spinner that never resolves is worse than a
+    // clear timeout. 90s is well past a normal repo and short enough that a
+    // stuck request surfaces while the dialog is still open.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 90_000);
+    try {
+      await api('/api/skills/custom', {
+        method: 'POST',
+        signal: ctrl.signal,
+        body: { name, description: (f.description || '').trim() || `Custom skill ${name}`, githubUrl: f.githubUrl.trim() },
+      });
+    } finally { clearTimeout(timer); }   // never leave a pending abort behind
     lastDirLoadedAt = 0;                 // bust the directory TTL
     customOpen.value = false;
     toast.add({ severity: 'success', summary: `${name} added to your team's skills`, detail: 'Install it into a project from the gallery', life: 4500 });
     await load();
   } catch (e) {
-    if (!(e instanceof ApiUnauthorized)) customError.value = friendlyError(e, 'Could not add the skill — please try again.');
+    if (!(e instanceof ApiUnauthorized)) {
+      customError.value = e?.name === 'AbortError'
+        ? 'The import took too long and was stopped. Check the GitHub URL points at ONE skill folder (the one containing SKILL.md), then try again.'
+        : friendlyError(e, 'Could not add the skill — please try again.');
+    }
   } finally { customBusy.value = false; }
 }
 
@@ -297,8 +306,83 @@ function toggleSkill(s) {
   install(s);
 }
 
-function viewSkill(s) {
-  contentDialog.value?.open({ name: s.name, source: installedNames.value.has(s.name) ? 'installed' : 'catalog', id: s.id, githubUrl: s.githubUrl });
+/**
+ * Open a skill's SKILL.md in the SHARED preview dock — the same editor that
+ * already edits workspace markdown, so there is one editing surface rather than
+ * a bespoke modal.
+ *
+ * Official/tenant-wide skills are read-only in place (writing there would change
+ * every tenant's copy), but the preview still offers Edit: the first edit forks
+ * the skill into this workspace and switches the dock to that copy. The fork
+ * keeps the NAME, and the resolver prefers the nearer layer, so the copy shadows
+ * the original with no extra rule.
+ */
+/**
+ * Save an official/tenant-wide skill's edit as a NEW skill.
+ *
+ * The original stays untouched — platform-owned content is never written. The
+ * server copies the skill's whole folder (supporting files included) and writes
+ * the edited SKILL.md into the copy, under a distinct name ("pdf (edited)"), so
+ * the user can see exactly what they created instead of a same-name row that is
+ * indistinguishable from the original.
+ *
+ * Resolves to the new copy's target so the dock retargets to it; a later Save
+ * then writes to the copy, which IS editable in place.
+ */
+async function forkSkillForEdit(s, markdown) {
+  try {
+    const res = await api(`/api/skills/directory/${s.id}/fork`, {
+      method: 'POST',
+      body: { markdown },
+    });
+    // Invalidate the directory cache so the new copy appears immediately.
+    lastDirLoadedAt = 0;
+    await load();
+    const data = await api(`/api/skills/directory/${res.id}/content`);
+    toast.add({
+      severity: 'success',
+      summary: `Saved as “${res.name}”`,
+      detail: 'The original is unchanged — this copy is yours to edit.',
+      life: 5000,
+    });
+    return {
+      path: `.skills/${data.name}/SKILL.md`,
+      scope: data.scope || 'org',
+      content: data.skillMd,
+      // The dock adopts the copy as the file it is editing from now on.
+      id: res.id,
+      name: data.name,
+    };
+  } catch (e) {
+    if (!(e instanceof ApiUnauthorized)) {
+      toast.add({ severity: 'error', summary: 'Could not save the copy',
+        detail: friendlyError(e, 'Try again.'), life: 4000 });
+    }
+    return null;
+  }
+}
+
+async function viewSkill(s) {
+  try {
+    const data = await api(`/api/skills/directory/${s.id}/content`);
+    const scope = data.scope || 'org';
+    emit('preview', {
+      // MUST match SkillCatalog.ContentRoot: the canonical folder is
+      // `.skills/{name}`. A bare `{name}/SKILL.md` 404s, which FilePreview
+      // reports as "This file isn't in the workspace."
+      path: `.skills/${data.name}/SKILL.md`,
+      name: 'SKILL.md',
+      skillId: s.id,
+      skillName: data.name,
+      scope,
+      // A workspace row is ours to edit in place; anything else forks first.
+      readOnly: data.editable !== true,
+      // Only meaningful while read-only: Edit forks into this workspace.
+      forkForEdit: data.editable === true ? null : (markdown) => forkSkillForEdit(s, markdown),
+    });
+  } catch (e) {
+    if (!(e instanceof ApiUnauthorized)) toast.add({ severity: 'error', summary: 'Could not open skill', detail: friendlyError(e, 'Try again.'), life: 4000 });
+  }
 }
 
 defineExpose({ load });
@@ -306,13 +390,27 @@ defineExpose({ load });
 
 <template>
   <WsPanel v-model:open="open" panel-id="skills" title="Skills" :count="installed.length || null"
+           hint="Skills installed here apply to this project only. Agent skill overrides any project skill of the same name while the agent works in this project."
            :busy="loading" :error="error" @retry="load" :width="272">
     <template #search>
       <input v-model="query" type="text" placeholder="Search skills" aria-label="Search skills"
              class="panel-search" />
     </template>
     <template #actions>
-      <WsIconButton icon="plus" label="Add skill" @click="openGallery" />
+      <!-- Add skill: a 3-option menu, not a modal. The old gallery dialog
+           re-listed this same panel as cards and only added the source
+           buttons — two renderings of one list. -->
+      <WsMenu align="right">
+        <template #trigger="{ toggle: tgl, open: mo }">
+          <WsIconButton icon="plus" label="Add skill" :aria-expanded="mo" @click="tgl" />
+        </template>
+        <template #default="{ close }">
+          <WsMenuItem icon="download" @click="close(); openCustomMode('github')">From GitHub</WsMenuItem>
+          <WsMenuItem icon="box" @click="close(); openCustomMode('zip')">Upload .zip</WsMenuItem>
+          <WsMenuDivider />
+          <WsMenuItem icon="pencil" @click="close(); openCustomMode('manual')">Write manually</WsMenuItem>
+        </template>
+      </WsMenu>
     </template>
 
     <!-- No active project: the startup race / empty workspace -->
@@ -325,10 +423,10 @@ defineExpose({ load });
          project" (on = active, off = not installed). -->
     <WsPanelEmpty v-else-if="!filteredRows.length" icon="bolt" label="No skills yet"
                   hint="Browse the gallery or add your own from GitHub."
-                  cta-label="Add skill" cta-variant="primary" @cta="openGallery" />
+                  cta-label="Add skill" cta-variant="primary" @cta="openCustomMode('github')" />
     <ul v-else class="rows">
       <li v-for="s in filteredRows" :key="s.id" class="row-item">
-        <div class="row-main" role="button" tabindex="0" :aria-label="`View skill ${s.name}`"
+        <div class="row-main" role="button" tabindex="0" :aria-label="`Open ${s.name}`"
              @click="viewSkill(s)" @keydown.enter="viewSkill(s)" @keydown.space.prevent="viewSkill(s)">
           <span class="row-leading">
             <WsIcon name="bolt" :size="14" :class="installedNames.has(s.name) ? 'led-on' : 'led-off'" />
@@ -358,49 +456,6 @@ defineExpose({ load });
       </li>
     </ul>
   </WsPanel>
-
-  <!-- Add skill: the gallery (agent/MCP/playbooks pattern). Catalog skills
-       as cards — install-and-enable in one act — and "Custom skill" as the
-       quiet dashed default (GitHub ingest, member-allowed). -->
-  <WsDialog :open="galleryOpen" width="640px" @close="galleryOpen = false">
-    <template #title>
-      <span>Add skills</span>
-      <span class="dialog-sub">Install into {{ chat.activeProject?.name || 'this project' }} — toggle on to activate</span>
-    </template>
-    <div class="dlg-col">
-      <div class="gallery-scroll">
-        <div class="card-grid">
-          <button v-for="s in filteredRows" :key="s.id" type="button"
-                  :disabled="busy === s.id || busy === s.name"
-                  class="card" :class="{ 'card-on': installedNames.has(s.name) }"
-                  @click="toggleSkill(s)">
-            <span class="card-head">
-              <WsIcon name="bolt" :size="14" :class="installedNames.has(s.name) ? 'led-on' : 'led-off'" />
-              <span class="card-name ws-truncate">{{ s.name }}</span>
-            </span>
-            <span v-if="s.description" class="card-desc">{{ s.description }}</span>
-            <span class="card-state" :class="installedNames.has(s.name) ? 'state-on' : ''">
-              {{ installedNames.has(s.name) ? 'Active in project' : 'Not in project' }}
-            </span>
-          </button>
-        </div>
-      </div>
-      <div class="src-grid">
-        <button type="button" class="src-card" @click="openCustomMode('github')">
-          <WsIcon name="download" :size="14" />
-          From GitHub
-        </button>
-        <button type="button" class="src-card" @click="openCustomMode('zip')">
-          <WsIcon name="box" :size="14" />
-          Upload .zip
-        </button>
-        <button type="button" class="src-card" @click="openCustomMode('manual')">
-          <WsIcon name="pencil" :size="14" />
-          Write manually
-        </button>
-      </div>
-    </div>
-  </WsDialog>
 
   <!-- Custom skill: GitHub URL + name + description → ingested into org
        storage and the tenant catalog (member-allowed). -->
@@ -507,40 +562,6 @@ defineExpose({ load });
 
 /* Gallery dialog (40rem cards grid + 3 dashed sources) */
 .dlg-col { display: flex; flex-direction: column; gap: 14px; }
-.gallery-scroll { max-height: 50dvh; overflow-y: auto; overflow-x: hidden; padding-right: 4px; }
-.card-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.card {
-  display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
-  padding: 12px; text-align: left; cursor: pointer;
-  background: none; border: 1px solid var(--ws-border); border-radius: var(--ws-radius-lg);
-  font-family: var(--ws-font-ui);
-  transition: border-color var(--ws-dur-fast) ease, background var(--ws-dur-fast) ease,
-              transform var(--ws-dur-fast) var(--ws-ease-press);
-}
-.card:hover:not(:disabled) { border-color: var(--ws-primary); background: color-mix(in srgb, var(--ws-primary-light) 30%, transparent); }
-.card:active:not(:disabled) { transform: scale(.985); }
-.card:disabled { opacity: .5; cursor: not-allowed; }
-.card-on { border-color: color-mix(in srgb, var(--ws-primary) 35%, var(--ws-border)); background: color-mix(in srgb, var(--ws-primary-light) 25%, transparent); }
-.card-head { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; }
-.card-name { font-size: var(--ws-fs-13); font-weight: 600; color: var(--ws-ink); }
-.card-desc {
-  font-size: var(--ws-fs-12); color: var(--ws-muted); line-height: 18px;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-}
-.card-state { font-size: var(--ws-fs-11); font-weight: 500; color: var(--ws-muted); }
-.card-state.state-on { color: var(--ws-primary); }
-.src-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.src-card {
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
-  height: 60px; cursor: pointer; color: var(--ws-muted);
-  background: none; border: 1px dashed var(--ws-border); border-radius: var(--ws-radius-lg);
-  font-size: var(--ws-fs-12); font-weight: 500; font-family: var(--ws-font-ui);
-  transition: color var(--ws-dur-fast) ease, border-color var(--ws-dur-fast) ease,
-              transform var(--ws-dur-fast) var(--ws-ease-press);
-}
-.src-card:hover { color: var(--ws-ink); border-color: var(--ws-muted); }
-.src-card:active { transform: scale(.985); }
-.src-card:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: 2px; }
 
 /* Custom-skill dialog */
 .field { display: flex; flex-direction: column; gap: 4px; }

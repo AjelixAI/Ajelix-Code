@@ -11,6 +11,14 @@ export function useQuestions({ apiFetch }) {
   const pendingQuestionSentinel = sessionPersisted('aj.pendingQuestion', {});
   const pendingQuestions = ref([]);
 
+  // NOTE — "was this question already answered?" is deliberately NOT tracked
+  // here. It is derived from the STREAM (utils/stream.js keeps the set of
+  // toolCallIds whose tool_complete has arrived), because the answer must be
+  // identical on every device: a phone attaching mid-run, a second browser, or
+  // a refresh. A per-tab ledger (sessionStorage) looked tempting but is wrong
+  // — it is empty on mobile, so the card would come back there while staying
+  // hidden on the desktop that answered it.
+
   // Fast-path handler: emits a synthetic 'tool_request'-shaped payload into
   // the SSE switch so resumed-card logic stays in one place.
   async function submitProxyToolResult(requestId, result, error) {

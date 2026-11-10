@@ -47,12 +47,14 @@ serialized messages; o200k_base with chars/4 fallback.
 Use Tauri's app-data directory for account-level state:
 
 - `settings.json` — non-secret preferences and last active project/chat.
-- `projects.json` — local workspace registry.
+- `projects.json` — local workspace registry, instructions, colors, and optional icons.
 - `skills/<id>/SKILL.md` — local skills and metadata.
 - `agents/<id>.json` — local agent builder definitions.
 - `mcp.json` — stdio/streamable-HTTP connection manifests, `secretRef` only.
 - `playbooks/<id>.md`, `knowledge/<id>/…` — local product content.
 - `chats/<project-id>/<chat-id>.jsonl` — durable message/update history.
+- Web storage `aj.steerQueues` — per-chat pending steering FIFOs. Queue item
+  UUIDs are reused as `clientRequestId` during ordinary-send delivery.
 
 Each project may also have `.ajelix/` for project-local tasks, checkpoints, and
 logs. Never read or write outside the selected workspace for workspace tools
@@ -84,8 +86,11 @@ Projects/chats:
 - `chat_get(chatId) -> ChatHistory`
 - `chat_rename(chatId, topic)`, `chat_star(chatId, starred)`, `chat_delete(chatId)`
 - `send_message({chatId, content, agentId?, model?, parentMessageId?,
-  clientRequestId, reasoningEffort?}) -> {runId, chatId}`
-- `cancel_run(chatId)`, `steer_run(chatId, content)`
+  clientRequestId, reasoningEffort?, version?, steerAfter?, files}) -> {runId, chatId}`
+- `cancel_run(chatId)`, `steer_run(chatId, content)`,
+  `steer_sync(chatId, pending)`
+- `run_events(chatId, runId, after?) -> RunEvent[]` (strictly after the cursor,
+  including the terminal `done` record)
 - `submit_tool_result({requestId, result?, error?})`
 - `todos_set(chatId, todos)`
 
@@ -111,15 +116,20 @@ Settings:
 ## Events
 
 `run-event` payload:
-`{runId, chatId, event: string, data: string}` where `data` is the JSON string
-expected by Cloud Chat's `utils/stream.js` reducer. Keep event names exactly:
+`{runId, chatId, sequence: string, event: string, data: string}` where `data` is
+the JSON string expected by Cloud Chat's `utils/stream.js` reducer. Sequence is
+monotonic within a run and has the comparable `<n>-0` form. Persist the event
+before emitting it. Keep event names exactly:
 `message_start`, `content`, `reasoning`, `tool_call_delta`, `tool_executing`,
 `tool_complete`, `turn_complete`, `message_complete`, `loop_complete`,
 `retrying`, `stream_reset`, `error`, `run_timeout`, `cancelled`, `topic`,
 `todo_updated`, `tool_request`, `heartbeat`, `playbooks_changed`,
 `knowledgebases_changed`, `agent_handoff`.
 
-`run-done` payload: `{runId, chatId}`.
+`run-done` payload: `{runId, chatId, sequence, state}` where `state` is
+`Completed`, `Failed`, or `Cancelled`. Chat list/history snapshots expose the
+current `{runId, state}` (`Running` or terminal). Terminal state is absorbing
+for the same run; stale runs and old event cursors cannot finalize a newer run.
 `auth-changed`: `{signedIn, account?}`.
 `product-changed`: `{kind, id?}` for skills/agents/mcp/playbooks/knowledge/files.
 

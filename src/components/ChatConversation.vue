@@ -60,30 +60,35 @@ const displayRows = computed(() => {
   return rows;
 });
 
-// auto-scroll: stick to bottom while content grows; release upward scroll (B2C behavior)
+// ── Follow the bottom, in one rule ──
+//
+// `stick` = "the user wants to be at the bottom". Two things set it:
+//   • the direction they scrolled (up releases, back-to-bottom re-arms)
+//   • an explicit send, which is a request to see the new turn
+// Content growth then pins to the bottom while it holds. There is no timer:
+// ResizeObserver reports growth as an event, which is what a timer was
+// approximating by polling.
 const stick = ref(true);
+const AT_BOTTOM_PX = 30;
+let lastScrollTop = 0;
 function onScroll() {
   const c = scroller.value;
   if (!c) return;
   const dist = c.scrollHeight - c.scrollTop - c.clientHeight;
-  // stick RE-ENGINES only through user input (wheel/touch/keys below) or
-  // the explicit FAB. A scroll EVENT cannot decide here: under a per-frame
-  // pin the user's scroll-up is overwritten before its event fires, so an
-  // event-driven gate either misses the release (pin wins the race) or
-  // re-enables stick on the pin's own events.
-  if (dist <= 30 && userScrolledUp.value) stick.value = true;   // user scrolled back down
-  if (dist <= 30 && !userScrolledUp.value && !chat.isStreaming) stick.value = true;
+  const movedUp = c.scrollTop < lastScrollTop - 4;
+  lastScrollTop = c.scrollTop;
+  // Direction, not distance, is intent: a small upward nudge inside the
+  // 30px band must release, and scrolling back down to the bottom re-arms.
+  if (movedUp) stick.value = false;
+  else if (dist <= AT_BOTTOM_PX) stick.value = true;
   // Older-history preload: approaching the top pages in ancestors before the
   // browser hits the boundary (800px cushion = faster than scroll-jump).
   if (c.scrollTop < 800) preloadOlder();
 }
 // ── user-intent detection (input events, immune to programmatic scrolls) ──
-// The per-frame pin assigns scrollTop every frame; a wheel tick upward MUST
-// release the pin instantly or the view yanks back (worse than any hop).
-// wheel/touchmove/keydown are the ground truth — the pin cannot synthesize
-// them. userScrolledUp tracks "away from bottom" until the user is at the
-// bottom again (wheel down / touch / Home/End keys).
-const userScrolledUp = ref(false);
+// A wheel/key tick is acted on IMMEDIATELY rather than waiting for the scroll
+// event it will produce: releasing before the pin can react is what keeps an
+// upward gesture from being yanked back.
 function onUserIntent(e) {
   const c = scroller.value;
   if (!c) return;
@@ -91,12 +96,10 @@ function onUserIntent(e) {
     : e.type === 'touchmove' ? undefined   // direction unknown; only release when moving up — handled by delta sampling below
     : ['ArrowUp', 'PageUp', 'Home'].includes(e.key);
   if (up) {
-    userScrolledUp.value = true;
     stick.value = false;
   } else if (e.type === 'wheel' && e.deltaY > 0 || e.type === 'keydown' && ['ArrowDown', 'PageDown', 'End'].includes(e.key)) {
-    // scrolling down: re-arm stick when reaching the bottom (onScroll decides)
-    const dist = c.scrollHeight - c.scrollTop - c.clientHeight;
-    if (dist <= 30) { userScrolledUp.value = false; stick.value = true; }
+    // scrolling down: re-arm only once actually at the bottom
+    if (c.scrollHeight - c.scrollTop - c.clientHeight <= AT_BOTTOM_PX) stick.value = true;
   } else if (e.type === 'touchmove') {
     // touch: compare against the touchstart position (recorded in onTouchStart).
     // scrollTop DECREASES when the finger drags toward older content — that
@@ -104,19 +107,52 @@ function onUserIntent(e) {
     // fired when scrolling TOWARD the bottom (drag up), which is a no-op
     // release, and left the true gesture unhandled: the per-frame pin
     // overwrote the up-scroll every frame → yank-back to the live row.
-    if (touchStartTop != null && c.scrollTop < touchStartTop - 4) { userScrolledUp.value = true; stick.value = false; }
+    if (touchStartTop != null && c.scrollTop < touchStartTop - 4) stick.value = false;
     else if (touchStartTop != null && c.scrollTop > touchStartTop + 4) {
-      // dragged toward the bottom: re-arm when reaching it (onScroll decides,
-      // same contract as wheel-down).
-      const dist = c.scrollHeight - c.scrollTop - c.clientHeight;
-      if (dist <= 30) { userScrolledUp.value = false; stick.value = true; }
+      // dragged toward the bottom: re-arm once actually there
+      if (c.scrollHeight - c.scrollTop - c.clientHeight <= AT_BOTTOM_PX) stick.value = true;
     }
   }
 }
 let touchStartTop = null;
-function onTouchStart() {
+let touchStartY = null;
+let touchStartX = null;
+function onTouchStart(e) {
   const c = scroller.value;
   touchStartTop = c ? c.scrollTop : null;
+  touchStartY = e.touches?.[0]?.clientY ?? null;
+  touchStartX = e.touches?.[0]?.clientX ?? null;
+}
+
+// stream-markdown's table wrapper stops wheel/touch propagation, so the
+// conversation never receives the gesture. Capture it HERE, before the library,
+// and scroll the conversation directly for VERTICAL intent. Horizontal intent
+// stays with the table (wide tables still pan horizontally).
+function scrollByUserDelta(delta) {
+  const c = scroller.value;
+  if (!c || !delta) return;
+  if (delta < 0) stick.value = false;
+  const next = c.scrollTop + delta;
+  if (delta > 0 && c.scrollHeight - next - c.clientHeight <= AT_BOTTOM_PX) stick.value = true;
+  c.scrollTop = next;
+}
+function onTableWheel(e) {
+  if (!e.target.closest?.('[data-stream-markdown="table-inner-wrapper"]')) return;
+  if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+  e.preventDefault();
+  scrollByUserDelta(e.deltaY);
+}
+function onTableTouchMove(e) {
+  if (!e.target.closest?.('[data-stream-markdown="table-inner-wrapper"]')) return;
+  const touch = e.touches?.[0];
+  if (!touch || touchStartY == null || touchStartX == null) return;
+  const dy = touchStartY - touch.clientY;
+  const dx = touchStartX - touch.clientX;
+  touchStartY = touch.clientY;
+  touchStartX = touch.clientX;
+  if (Math.abs(dx) > Math.abs(dy)) return;
+  e.preventDefault();
+  scrollByUserDelta(dy);
 }
 function scrollToBottom() {
   const c = scroller.value;
@@ -129,7 +165,6 @@ function scrollToBottom() {
 // Manual jump (FAB): force the pin back on — the next scroll event keeps it
 // consistent — then scroll immediately, bypassing the stick gate.
 function jumpToBottom() {
-  userScrolledUp.value = false;
   stick.value = true;
   const c = scroller.value;
   if (c) c.scrollTop = c.scrollHeight;
@@ -175,61 +210,43 @@ async function preloadOlder() {
   if (c) c.scrollTop += (c.scrollHeight - prevHeight);
   preloading = false;
 }
-// ── ONE scroll pump ──
-// Replaces the previous TWO uncoordinated machines: a hand-built rAF loop
-// with a Symbol-token starvation fallback (its own comments recorded a
-// shipped stale-token bug), and loadPin — a second setTimeout(…,16) pump
-// for history loads plus a 20-iteration settle loop. Both wrote scrollTop
-// every 16ms and could run concurrently (switch to a chat that immediately
-// streams → loadingHistory AND isStreaming overlap).
+// ── Follow content growth ──
 //
-// The unified pump: a single 16ms interval that runs while
-// `isStreaming || loadingHistory || settleFrames > 0`. Timer mode is
-// uniform — no tokens, no starvation detector, no rafDead; rAF's only real
-// advantage here was frame alignment, and the cost of a misaligned pin on
-// a scroll container is nothing. `stick` gates the write: when the user
-// has scrolled away, the loop idles without touching the DOM.
-// The settle window (deferred Shiki/KaTeX hydration after history load)
-// survives: loadingHistory's false edge arms settleFrames.
-let pumpTimer = null;
-let settleFrames = 0;
-function pumpTick() {
+// One mechanism, no timing: a ResizeObserver on the rows container fires
+// whenever the document grows — streamed tokens, a finalized row, a page of
+// older history, Shiki highlighting a block, KaTeX typesetting, an image
+// decoding. If the user wants the bottom (stick), we go to the bottom.
+//
+// This replaced a 16ms interval that polled for the same signal, plus a
+// settle window that guessed how long deferred renderers would keep expanding
+// the document. The guess was the bug: on a long chat hydration outlived the
+// window, the pin expired mid-document, and opening the chat stranded the
+// viewport on an old turn (2026-11-09). An event cannot outlive its guess.
+let contentObserver = null;
+const contentEl = ref(null);
+function onContentResize() {
+  if (!stick.value) return;
   const c = scroller.value;
-  if (!c) return;
-  if (stick.value) c.scrollTop = c.scrollHeight - c.clientHeight;
-  if (settleFrames > 0) { settleFrames--; syncPump(); }
+  if (c) c.scrollTop = c.scrollHeight - c.clientHeight;
 }
-function pumpNeeded() {
-  return (chat.isStreaming || chat.loadingHistory || settleFrames > 0);
-}
-function syncPump() {
-  const need = pumpNeeded();
-  if (need && pumpTimer == null) pumpTimer = setInterval(pumpTick, 16);
-  else if (!need && pumpTimer != null) { clearInterval(pumpTimer); pumpTimer = null; }
-}
-watch(() => [chat.isStreaming, chat.loadingHistory], syncPump, { immediate: true });
-watch(() => chat.loadingHistory, (loading, wasLoading) => {
-  // Deferred renderers hydrate AFTER the loading flag clears and still
-  // expand content — keep pinning ~20 frames (≈320ms) past the edge.
-  if (wasLoading && !loading) { settleFrames = 20; syncPump(); }
+onMounted(() => {
+  if (typeof ResizeObserver === 'undefined') return;   // happy-dom / older engines
+  contentObserver = new ResizeObserver(onContentResize);
+  if (contentEl.value) contentObserver.observe(contentEl.value);
 });
-onBeforeUnmount(() => { if (pumpTimer != null) clearInterval(pumpTimer); });
-watch(() => chat.chatId, () => {
-  // Chat switch: the view force-scrolls to the bottom (the pump), but
-  // stick still described the PREVIOUS chat — a run starting in the new
-  // chat didn't pin and the FAB showed while already at the bottom.
-  stick.value = true;
+onBeforeUnmount(() => {
+  contentObserver?.disconnect();
+  contentObserver = null;
 });
-// Discrete structure changes (finalized rows, tool cards, page loads) snap.
-watch(() => chat.messages.length, () => nextTick(scrollToBottom));
-// Sending or steering is explicit intent to see the new turn, even after
-// reading older messages. Re-arm as the supplied user row is appended.
+// Chat switch: stick described the PREVIOUS chat, so a run starting in the new
+// one did not pin and the FAB showed while already at the bottom.
+watch(() => chat.chatId, () => { stick.value = true; lastScrollTop = 0; });
+// A SEND is explicit intent to see the new turn: re-arm before the row lands,
+// or a user reading older turns never sees their own message or the reply.
 watch(() => chat.messages.length, (now, before) => {
-  if (now > before && chat.messages[now - 1]?.role === 'user') {
-    userScrolledUp.value = false;
-    stick.value = true;
-  }
+  if (now > before && chat.messages[now - 1]?.role === 'user') stick.value = true;
 });
+
 onMounted(() => nextTick(scrollToBottom));
 </script>
 
@@ -246,8 +263,8 @@ onMounted(() => nextTick(scrollToBottom));
          the scroller stays a plain overflow box (an abs-positioned child of
          the scroll container itself would scroll away with the content). -->
     <div class="relative flex-1 min-h-0">
-      <div ref="scroller" class="absolute inset-0 overflow-y-auto" @scroll.passive="onScroll" @wheel.passive="onUserIntent" @touchstart.passive="onTouchStart" @touchmove.passive="onUserIntent" @keydown="onUserIntent">
-        <div class="max-w-2xl mx-auto py-6 px-4 conversation-rows">
+      <div ref="scroller" class="absolute inset-0 overflow-y-auto" @scroll.passive="onScroll" @wheel.passive="onUserIntent" @wheel.capture="onTableWheel" @touchstart.passive="onTouchStart" @touchmove.passive="onUserIntent" @touchmove.capture="onTableTouchMove" @keydown="onUserIntent">
+        <div ref="contentEl" class="max-w-2xl mx-auto py-6 px-4 conversation-rows">
           <template v-for="row in displayRows" :key="row.id">
             <ChatMessageRow :msg="row.m" :live-streaming="chat.isStreaming" @zoom="lightboxSrc = $event" />
           </template>
@@ -257,9 +274,9 @@ onMounted(() => nextTick(scrollToBottom));
            runs and the user has scrolled away, the LIVE ACTIVITY DOCK replaces
            it — current status + progress + jump-to-live in one affordance. -->
       <button v-show="!stick" type="button"
-              class="absolute bottom-4 right-4 w-9 h-9 rounded-full bg-white border border-gray-200 shadow-md text-gray-600 hover:text-gray-900 hover:bg-gray-50 flex items-center justify-center transition-colors press-dip focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#715cf7]"
+              class="absolute bottom-4 right-4 w-9 h-9 rounded-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-white/15 shadow-md text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center justify-center transition-colors press-dip focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#715cf7]"
               aria-label="Jump to latest" @click="jumpToBottom">
-        <WsIcon name="chevron-up" :size="14" />
+        <WsIcon name="chevron-down" :size="14" />
       </button>
     </div>
 
@@ -287,9 +304,9 @@ onMounted(() => nextTick(scrollToBottom));
             </div>
           </div>
           <div v-else class="user-bubble rounded-2xl rounded-tr-sm opacity-70">
-            <p class="text-[15px] text-gray-700 whitespace-pre-wrap leading-relaxed">{{ q.text }}</p>
+            <p class="text-[15px] text-gray-700 dark:text-gray-200 whitespace-pre-wrap leading-relaxed">{{ q.text }}</p>
           </div>
-          <button class="msg-action mt-1 flex items-center gap-1 text-[12px] text-gray-500 hover:text-red-500 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#715cf7]"
+          <button class="msg-action mt-1 flex items-center gap-1 text-[12px] text-gray-500 dark:text-gray-400 hover:text-red-500 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#715cf7]"
                   :aria-label="'Remove queued message'" title="Remove from queue"
                   @click="chat.removeQueued(q.id)">
             <WsIcon name="times" :size="12" />
@@ -309,18 +326,18 @@ onMounted(() => nextTick(scrollToBottom));
                  slot — the agent's current action is always visible where the
                  user already is. Click = jump to the live row. -->
             <button v-if="showLiveLine" type="button" @click="jumpToBottom"
-                    class="w-full flex items-center gap-2.5 px-4 pt-2.5 pb-1 text-left cursor-pointer bg-main-50/60 border-b border-gray-100 group/live"
+                    class="w-full flex items-center gap-2.5 px-4 pt-2.5 pb-1 text-left cursor-pointer bg-main-50/60 dark:bg-main-950/40 border-b border-gray-100 dark:border-white/10 group/live"
                     aria-label="Jump to the agent's live activity">
               <span class="w-4 h-4 flex items-center justify-center flex-shrink-0" aria-hidden="true">
                 <UiSpinner :size="12" />
               </span>
-              <span class="text-[12px] text-gray-600 truncate flex-1">{{ liveStatus }}</span>
-              <span class="text-[12px] text-main-600 opacity-0 group-hover/live:opacity-100 transition-opacity flex-shrink-0">view live</span>
+              <span class="text-[12px] text-gray-600 dark:text-gray-300 truncate flex-1">{{ liveStatus }}</span>
+              <span class="text-[12px] text-main-600 dark:text-main-400 opacity-0 group-hover/live:opacity-100 transition-opacity flex-shrink-0">view live</span>
             </button>
           </template>
         </ChatComposer>
       </div>
-      <p class="text-center text-[12px] text-gray-500 mt-1.5">AI can make mistakes. Verify important information.</p>
+      <p class="text-center text-[12px] text-gray-500 dark:text-gray-400 mt-1.5">AI can make mistakes. Verify important information.</p>
     </div>
 
     <!-- Singleton image lightbox (rows emit 'zoom') -->
@@ -336,12 +353,35 @@ onMounted(() => nextTick(scrollToBottom));
 </template>
 
 <style>
-  /* Rows are direct children, so turn boundaries and answer interiors can
-     have distinct rhythm instead of one ineffective wrapper-level gap. */
+
+  /* ── Row rhythm ────────────────────────────────────────────────────────────
+     Rows are siblings inside `.conversation-rows`. Spacing is a function of
+     what the row IS, not one flat value, because two different relationships
+     live in this list:
+
+       turn boundary  (… → user)  the loudest break: a new request begins
+       within a turn  (user → assistant → tool → assistant)
+                                  one continuous answer; tight, so it reads as
+                                  a single unit rather than a list of items
+
+     A uniform gap made every row look equally unrelated — a tool row sat as
+     far from its own assistant prose as from the next question. These rules
+     replace a `space-y-6` that never applied: it sat on the column, whose only
+     direct child is the wrapper, so it matched nothing and every row rendered
+     flush against the next (reported 2026-11-07). */
   .conversation-rows > .msg-row + .msg-row { margin-top: .75rem; }
+
+  /* A user message opens a turn: clear air above it. */
   .conversation-rows > .row-user + .msg-row { margin-top: 2rem; }
+
+  /* The reply that answers a user message belongs to it: close. */
   .conversation-rows > .row-user + .row-assistant { margin-top: .875rem; }
+
+  /* Consecutive assistant/tool rows are one answer's interior. */
   .conversation-rows > .row-assistant + .row-assistant { margin-top: .5rem; }
+
+  /* Separated, but tighter than a full turn break when a tool row precedes
+     the next question. */
   .conversation-rows > .row-assistant + .row-user { margin-top: 1.75rem; }
 
   /* RESTORED chat-switch loading bar: hairline overlay at the column top.

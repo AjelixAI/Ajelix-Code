@@ -91,6 +91,8 @@ pub fn run() {
             commands::send_message,
             commands::cancel_run,
             commands::steer_run,
+            commands::steer_sync,
+            commands::run_events,
             commands::submit_tool_result,
             preview::open_workspace_preview,
             preview::set_workspace_preview_bounds,

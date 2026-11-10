@@ -5,11 +5,10 @@
                 except retry/edit, which the streaming gate hides)
     assistant → copy · retry · TTS · save-as-playbook + model label
 
-  Retry: FORKS a branch from the last user turn (retryForkTarget +
-  sendMessage(editOf)), never a bare re-send. PORTED AS-IS including the
-  known bug: for an ASSISTANT row retryLast re-sends the assistant's own
-  text (fork target resolves, but the resent content is the assistant
-  message) — flagged, not fixed.
+  Retry: FORKS a branch from the last visible user turn (retryForkTarget +
+  sendMessage(editOf)), regardless of whether the action was clicked on a
+  user or assistant row. Content and attachments always come from that user
+  turn, never from the assistant response.
 
   Toasts ride the EXISTING globalToast funnel (utils/globalToast.js) —
   WsToast's host is already mounted by the app; useToast() is not wired
@@ -34,6 +33,13 @@ import { copyMessageAsRich } from '../utils/richCopy.js';
 const props = defineProps({
   msg: { type: Object, required: true },
   streaming: { type: Boolean, default: false },
+  /**
+   * The agent run is working — ANY row, not just the live one. `streaming` is
+   * per-ROW ("this row is the placeholder"), so a finished user row always had
+   * streaming=false and kept its Retry/Edit buttons visible while a run was in
+   * flight; pressing them forked a branch mid-run (reported 2026-11-09).
+   */
+  runActive: { type: Boolean, default: false },
   /** text used for copy + TTS + save-as-prompt (displayText or contentText) */
   text: { type: String, default: '' },
   variant: { type: String, default: 'assistant' }, // user | assistant
@@ -43,24 +49,26 @@ const emit = defineEmits(['edit']);
 
 const chat = useChatStore();
 
+/** A run is in flight: either this row is the live one, or the chat is busy. */
+const busy = computed(() => props.streaming || props.runActive);
+/** Why the branch actions are inert — shown in place of their normal tooltip. */
+const BUSY_HINT = 'Wait for the current response to finish';
+
 // Row actions. Retry FORKS a branch from the last user message
 // (edit-resend machinery with unchanged text): the original turn stays
 // intact and the retried run appears as a sibling the version arrows can
 // swing to — NOT a bare re-send that appends to the tip and buries the
 // failed attempt.
 function retryLast() {
-  // Retry re-runs the CURRENTLY DISPLAYED text: the new version's content
-  // comes from the displayed row (props.msg — the selected version clone
-  // for versioned slots), while the fork lands under the SLOT ROOT so the
-  // slot's arrows count it. Forking from the clone would nest invisibly.
-  // KNOWN BUG (ported as-is): for an ASSISTANT row, forkTarget resolves to
-  // the user turn that produced the run, but `text` below is the
-  // assistant's own message — the resend carries assistant prose as the
-  // new USER turn. Flagged in the port report; not fixed here.
-  const m = props.msg;
-  const text = typeof m?.content === 'string'
+  // BOTH retry buttons rerun the LAST VISIBLE USER turn. Using props.msg here
+  // resent assistant prose as a new user message when retry was clicked on an
+  // assistant row. displayMessages respects the selected version, and
+  // retryForkTarget maps that visible row back to its slot root for the fork.
+  const m = [...chat.displayMessages].reverse().find(row => row.role === 'user');
+  if (!m) return;
+  const text = typeof m.content === 'string'
     ? m.content
-    : (m?.content || []).filter(p => p?.type === 'text').map(p => p.text).join('\n');
+    : (m.content || []).filter(p => p?.type === 'text').map(p => p.text).join('\n');
   const inlineImages = (Array.isArray(m?.content) ? m.content : [])
     .filter(p => p?.type === 'image_url')
     .map((p, i) => {
@@ -157,6 +165,8 @@ async function onSaveAsPrompt() {
 // the plumbing. Directive text VERBATIM from the old row.
 function onSaveAsPlaybook() {
   const text = `[PLAYBOOK_CREATE] The user pressed "Save as playbook" on your previous reply above. Distill the ENTIRE workflow that produced it — the tools you ran, files you read or created, questions you asked and the user's answers, intermediate results — not just the final message text — into a reusable, replayable playbook using the playbook tool (mode=save). Rules: (1) Steps = one imperative action each, written so a fresh agent with the same tools could execute them from scratch; include the concrete tools/commands each step needs. (2) Generalize run-specific values (file names, dates, recipients, URLs) into inputs referenced by the steps — note them in the '## Notes' section as 'Inputs required when playing: ...'. (3) Choose a short, clear folder name yourself (lowercase, hyphens, descriptive of the workflow — e.g. "invoice-cleanup"; do NOT derive it from the literal first words of the reply). (4) Follow the exact PLAYBOOK.md format from the tool description: YAML frontmatter (name matching the folder name, description, version), '## Steps' with '- [ ]' checkboxes, '## Success criteria', '## Notes'. Extract supporting scripts into the playbook folder if needed. (5) CONFIRMATION FORMAT: after saving, reply with exactly one short user-facing sentence — "Saved <name> — <one-line description>. You can replay it from the Playbooks panel." — and NOTHING else: do not enumerate the steps, do not report file paths or technical internals, do not summarize the distillation. The user can inspect the playbook in the panel.`;
+  // A live run finishes its current response/tool batch; this directive then
+  // drains as the next ordinary run instead of waiting for the whole task.
   if (chat.isStreaming) chat.steer(text);
   else chat.sendMessage(text);
   emitGlobalToast({ severity: 'success', detail: 'Your workflow will be ready for one-click replay — check the playbooks panel', life: 4000 });
@@ -177,15 +187,15 @@ async function toggleAudio() {
 <template>
   <!-- USER variant: retry (not while streaming) · copy · save-as-prompt · edit -->
   <div v-if="variant === 'user'" class="row-actions">
-    <WsIconButton v-if="!props.streaming" icon="replay" small label="Retry this message in a new version" @click="retryLast" />
+    <WsIconButton icon="replay" small :disabled="busy" :label="busy ? BUSY_HINT : 'Retry this message in a new version'" @click="retryLast" />
     <WsIconButton :icon="copied ? 'check' : 'copy'" small :label="copied ? 'Copied' : 'Copy message as formatted text'" @click="copyMessage" />
     <WsIconButton icon="bookmark" small label="Save this message as a reusable prompt" @click="onSaveAsPrompt" />
-    <WsIconButton v-if="!props.streaming" icon="pencil" small label="Edit this message" @click="emit('edit')" />
+    <WsIconButton icon="pencil" small :disabled="busy" :label="busy ? BUSY_HINT : 'Edit this message'" @click="emit('edit')" />
   </div>
   <!-- ASSISTANT variant: copy · retry · TTS · save-as-playbook + label -->
   <div v-else class="row-actions">
     <WsIconButton :icon="copied ? 'check' : 'copy'" small :label="copied ? 'Copied' : 'Copy response as formatted text'" @click="copyMessage" />
-    <WsIconButton icon="replay" small label="Retry this response in a new version" @click="retryLast" />
+    <WsIconButton icon="replay" small :disabled="busy" :label="busy ? BUSY_HINT : 'Retry this response in a new version'" @click="retryLast" />
     <!-- TTS tri-state: idle → read aloud (headphones); loading → spinner;
          speaking → stop (primary tint). The old v-if/v-else rendered 'stop'
          whenever NOT loading — i.e. always, even when nothing plays. -->

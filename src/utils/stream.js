@@ -45,6 +45,11 @@ export function createStreamDraft(overrides = {}) {
     activeTopic: ref('New conversation'),
     model: ref(''),
     pendingQuestions: ref([]),
+    // Tool calls whose tool_complete has arrived in THIS draft's transcript.
+    // A replayed tool_request consults it, so an answered question never
+    // re-raises its card. Derived from the stream (not from local storage), so
+    // every device reaches the same answer.
+    completedToolCalls: ref(new Set()),
     ...overrides,
   };
 }
@@ -105,6 +110,17 @@ export function finalizePlaceholder(draft) {
     delete p.answerTo;
   }
   delete p.generatingTool;
+  // Settle tools the run never finished. A cancelled run leaves its last tool
+  // in 'executing' (or a composing slot in 'pending'), and the group derives
+  // 'running' from exactly that status — so the header spinner and "Asking
+  // you · step 5 of 5" kept animating forever after Stop (reported
+  // 2026-11-09). 'cancelled' is its own status so the row can say why instead
+  // of claiming a success it never had.
+  if (Array.isArray(p.tools)) {
+    for (const t of p.tools) {
+      if (t && (t.status === 'executing' || t.status === 'pending')) t.status = 'cancelled';
+    }
+  }
   // Transient stream-state flags must NOT survive finalization: a row that
   // keeps isStalled/isRetrying/retryInfo/awaitingNextTurn renders 'Still
   // working…' forever once it lands in history (ChatMessageRow has no
@@ -143,6 +159,14 @@ export function handleStreamEvent(draft, eventType, raw, effects = {}) {
   const submitProxyToolResult = effects.submitProxyToolResult || (async () => {});
 
   switch (eventType) {
+    case 'user_message': {
+      // An echo of a send (normal or steered). The steered message is NOT part
+      // of this run: the run ends and the server starts it as its own run,
+      // which renders the user row through the normal history path. So there is
+      // nothing to append here — appending is what produced duplicates and put
+      // the row after the answer it belonged before.
+      break;
+    }
     case 'message_start': {
       // Cloud semantics (verified against the platform's own SPA): one RUN = ONE
       // visible assistant row. message_start fires per ITERATION (after tool calls),
@@ -294,6 +318,18 @@ export function handleStreamEvent(draft, eventType, raw, effects = {}) {
       }
       break;
     case 'tool_complete':
+      // Record the call as resolved BEFORE anything else. This is the durable
+      // signal that closes a question card: a replayed tool_request for the
+      // same toolCallId is an answered question, on any device.
+      if (parsed.toolCallId) draft.completedToolCalls.value.add(parsed.toolCallId);
+      // Close the card for this call if one is showing. On the LIVE path
+      // useQuestions removes it after the POST succeeds, but a REPLAY never
+      // posts anything — the completion is simply in the transcript. Without
+      // this the card stayed up on reconnect until the run ended.
+      if (parsed.toolCallId) {
+        draft.pendingQuestions.value = draft.pendingQuestions.value
+          .filter(q => q.toolCallId !== parsed.toolCallId);
+      }
       if (draft.currentPlaceholder.value && parsed.toolCallId) {
         const t = draft.currentPlaceholder.value.tools.find(x => x.id === parsed.toolCallId);
         if (t) {
@@ -417,6 +453,17 @@ export function handleStreamEvent(draft, eventType, raw, effects = {}) {
       // ANY other proxy tool is auto-rejected so the suspended loop resumes
       // instead of hanging on a UI we don't render.
       if (!parsed || !parsed.requestId) break;
+      // A REPLAY re-sends every tool_request from the run head (the event is a
+      // persisted boundary). The card must not come back for a question that
+      // was already answered — and "already answered" is answered by the
+      // STREAM, not by anything local: the same tool call always emits
+      // tool_complete{toolCallId} once it returns (AgentLoop emits
+      // ToolCallComplete for proxy tools too), and that event is in the same
+      // replayed transcript. Correlating on toolCallId is therefore identical
+      // on every device — a phone attaching mid-run, a second browser, a
+      // refresh — with no per-tab state to diverge.
+      const callId = parsed.toolCallId || parsed.ToolCallId;
+      if (callId && draft.completedToolCalls?.value?.has(callId)) break;
       const toolName = parsed.tool || parsed.Tool;
       if (toolName !== 'question') {
         void submitProxyToolResult(parsed.requestId, null,
@@ -435,6 +482,9 @@ export function handleStreamEvent(draft, eventType, raw, effects = {}) {
       // (see toggleQuestionOption).
       draft.pendingQuestions.value.push({
         requestId: parsed.requestId,
+        // The tool call this card belongs to. tool_complete carries the same
+        // id, which is how a replay knows the question was answered.
+        toolCallId: callId || null,
         // Chat ownership: parallel runs mean a background chat's question
         // card must render ONLY in its own chat (the conversation filters
         // by the viewed chat id).

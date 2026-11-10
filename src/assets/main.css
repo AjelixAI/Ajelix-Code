@@ -65,8 +65,8 @@
   height: 36px;
   font-size: var(--ws-fs-14);
   color: var(--ws-ink);
-  background: #ffffff;
-  border: 1px solid #e5e7eb;
+  background: var(--ws-surface);
+  border: 1px solid var(--ws-border);
   border-radius: var(--ws-radius-lg);
   padding: 0 10px;
   outline: none;
@@ -127,13 +127,17 @@ textarea.aj-input,
    the emitted anatomy to pv-grid semantics: outer radius, hairline row
    borders only, muted 12px header, white cells, hover wash. */
 .sm-host [data-stream-markdown="table"] {
-  border: 1px solid rgba(17, 24, 39, .10);
+  /* Tokens, not literals: this block is shared by light and dark, and the
+     hardcoded #fff/#f4f4f5/#e5e7eb version rendered a white table with
+     invisible cells under .app-dark (user-reported). Every colour here now
+     flips with the theme. */
+  border: 1px solid var(--ws-border);
   border-radius: var(--ws-radius-lg);
   overflow: hidden;
   border-collapse: separate;
   border-spacing: 0;
   font-size: var(--ws-fs-14);
-  background: #fff;
+  background: var(--ws-surface);
 }
 .sm-host [data-stream-markdown="thead"],
 .sm-host [data-stream-markdown="tbody"] {
@@ -147,17 +151,17 @@ textarea.aj-input,
   font-weight: 400;                          /* lib sets font-semibold on tbody */
 }
 .sm-host [data-stream-markdown="th"] {
-  background: #f4f4f5;                      /* surface-100 */
-  color: var(--ws-muted);                           /* muted header text */
+  background: var(--ws-surface-50);
+  color: var(--ws-muted);
   font-size: var(--ws-fs-12); font-weight: 600;
   border: 0 !important;                      /* kill the per-cell grid */
-  border-bottom: 1px solid #e5e7eb !important;
+  border-bottom: 1px solid var(--ws-border) !important;
   white-space: nowrap;                        /* natural sizing with auto layout */
 }
 .sm-host [data-stream-markdown="td"] {
-  background: #fff;
+  background: var(--ws-surface);
   border: 0 !important;
-  border-bottom: 1px solid #e4e4e7 !important;  /* surface-200 hairline */
+  border-bottom: 1px solid var(--ws-border) !important;
   color: var(--ws-ink);
   overflow-wrap: break-word;
 }
@@ -181,13 +185,61 @@ textarea.aj-input,
   border-bottom: 0 !important;               /* panel footer seam */
 }
 .sm-host [data-stream-markdown="tbody"] [data-stream-markdown="tr"]:hover [data-stream-markdown="td"] {
-  background: #f4f4f5;                       /* row hover wash */
+  background: var(--ws-surface-50);           /* row hover wash */
 }
 
 .sm-host [data-stream-markdown="table-wrapper"] {
   width: 100%;
   /* keep the library's intent (controls right-aligned) but stretch the block */
   align-items: stretch;
+  /* Wide tables (many columns, long cells) were clipped at the right edge with
+     no way to reach the hidden columns. `auto` shows the scrollbar ONLY when
+     the table's min-content width exceeds the card, so normal tables keep no
+     scrollbar and the layout is unchanged. min-width:0 lets this flex/grid
+     child actually shrink instead of forcing the parent wider. */
+  overflow-x: auto;
+  min-width: 0;
+  /* Keep a horizontal swipe inside the table rather than scrolling the page. */
+  overscroll-behavior-x: contain;
+}
+
+/* Table scrollbars are an AFFORDANCE, not decoration.
+   A global rule hides every content scrollbar (.overflow-x-auto etc.), which is
+   right for the conversation scroller but wrong for a wide table: the wrapper
+   genuinely scrolls (measured: a 1115px table inside a 492px wrapper, max
+   scrollLeft 623) yet with the bar hidden the table just looks cut off
+   mid-column with no sign that more exists. Same exception the file preview
+   already receives.
+   Both the library's own `overflow-x-auto` wrapper and our table-wrapper are
+   covered, because either can end up as the scroll container. */
+.sm-host [data-stream-markdown="table-wrapper"],
+.sm-host [data-stream-markdown="table-wrapper"] .overflow-x-auto,
+.sm-host .w-full.overflow-x-auto {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.55) transparent;
+}
+.sm-host [data-stream-markdown="table-wrapper"]::-webkit-scrollbar,
+.sm-host [data-stream-markdown="table-wrapper"] .overflow-x-auto::-webkit-scrollbar,
+.sm-host .w-full.overflow-x-auto::-webkit-scrollbar {
+  display: block;
+  width: 8px;
+  height: 8px;
+}
+.sm-host [data-stream-markdown="table-wrapper"]::-webkit-scrollbar-track,
+.sm-host [data-stream-markdown="table-wrapper"] .overflow-x-auto::-webkit-scrollbar-track,
+.sm-host .w-full.overflow-x-auto::-webkit-scrollbar-track {
+  background: transparent;
+}
+.sm-host [data-stream-markdown="table-wrapper"]::-webkit-scrollbar-thumb,
+.sm-host [data-stream-markdown="table-wrapper"] .overflow-x-auto::-webkit-scrollbar-thumb,
+.sm-host .w-full.overflow-x-auto::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.55);
+  border-radius: 4px;
+}
+.sm-host [data-stream-markdown="table-wrapper"]::-webkit-scrollbar-thumb:hover,
+.sm-host [data-stream-markdown="table-wrapper"] .overflow-x-auto::-webkit-scrollbar-thumb:hover,
+.sm-host .w-full.overflow-x-auto::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.8);
 }
 .sm-host [data-stream-markdown="table"] {
   /* THE whitespace fix. The library emits the table with INLINE
@@ -199,9 +251,14 @@ textarea.aj-input,
      width:100% fills the card and the columns distribute across it. */
   display: table !important;
   width: 100%;
-  /* auto layout + width:100%: columns size to content, surplus distributes —
-     fills the card with no dead space AND no equal-width flattening.
-     (table-layout:fixed would force equal columns unless widths are hinted.) */
+  /* width:100% alone makes the table shrink to the card, so wide content is
+     squeezed or clipped instead of overflowing. max-content is the floor: when
+     the columns genuinely need more room the table grows past 100% and the
+     wrapper's overflow-x:auto reveals a scrollbar. When the content fits,
+     width:100% still wins and no scrollbar appears — scrollbar only when
+     needed. (table-layout:fixed would force equal columns unless widths are
+     hinted.) */
+  min-width: max-content;
 }
 
 /* Drop the table Maximize button: the fullscreen modal is a power feature we

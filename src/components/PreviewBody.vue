@@ -51,6 +51,27 @@ const props = defineProps({
 });
 const emit = defineEmits(['update:viewTab']);
 
+// ── Table wheel relay ──
+//
+// stream-markdown wraps every table in `overflow-y-auto` — a scroll container.
+// With no maxHeight configured it never scrolls itself, but the BROWSER still
+// gives it the wheel gesture: the event lands on that wrapper and the outer
+// preview never moves, so hovering a table froze the whole pane (reported
+// 2026-11-09). The chat conversation hit exactly this and relays the gesture
+// manually; the preview needs the same.
+//
+// Vertical intent scrolls the preview. Horizontal intent is left to the table,
+// which genuinely needs it for wide tables.
+const mdHost = useTemplateRef('mdHost');
+function onTableWheel(e) {
+  if (!e.target.closest?.('[data-stream-markdown="table-inner-wrapper"]')) return;
+  if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+  const host = mdHost.value;
+  if (!host) return;
+  e.preventDefault();
+  host.scrollTop += e.deltaY;
+}
+
 const ext = computed(() => {
   const n = props.file?.name || '';
   const i = n.lastIndexOf('.');
@@ -79,9 +100,15 @@ const isSvg    = computed(() => resolvedType.value === 'svg');
 // Wrap a bare mermaid file in a fence so the md pipeline emits the element the
 // renderer expects. Markdown files already carry their own fences — untouched.
 const mdSource = computed(() => {
-  // Markdown files use the same display boundary as chat prose, including
-  // workspace-path pills and clean relative directory names. Mermaid keeps
-  // its own fence handling below; native previews are unchanged.
+  // Markdown FILES render through the same display seam as chat prose, so a
+  // workspace path inside a document becomes a pill (or a clean relative name)
+  // exactly as it does in a message. The preview pane used to render raw
+  // content, which is how `/mnt/workspace/...` reached the user as plain text
+  // (reported 2026-11-07). Mermaid keeps its own fence handling below.
+  // forDisplay returns { text, keys } — the hoisted-artifact wrapper, not a
+  // string. Passing that object to <Markdown :content> made the renderer emit
+  // an empty <div class="stream-markdown">, so the Preview tab was blank while
+  // Code worked. Chat avoided it by passing hoistRef.text; unwrap here.
   if (isMd.value) return forDisplay(props.content).text;
   if (!isMermaid.value) return props.content;
   const body = props.content ?? '';
@@ -321,7 +348,8 @@ watch(() => [props.file, props.content, props.previewUrl], ([f, c, purl]) => {
 
     <!-- ── Markdown / LaTeX / Mermaid (md pipeline + tabs) ── -->
     <template v-else-if="isMd || isLatex || isMermaid">
-      <div v-if="tab === 'preview'" ref="mdHost" class="sm-host flex-1 overflow-auto pv-grid-scroll p-4 prose prose-sm max-w-none mt-2"><Markdown :content="mdSource" mode="static" :extensions="smExtensions" :components="smComponents" :harden-options="smHardenOptions" :ui-components="smUiComponents" /></div>
+      <div v-if="tab === 'preview'" ref="mdHost" class="sm-host flex-1 overflow-auto pv-grid-scroll p-4 prose prose-sm max-w-none mt-2"
+           @wheel.capture="onTableWheel"><Markdown :content="mdSource" mode="static" :extensions="smExtensions" :components="smComponents" :harden-options="smHardenOptions" :ui-components="smUiComponents" /></div>
       <pre v-else class="flex-1 overflow-auto pv-grid-scroll px-4 py-3 leading-relaxed pv-code-text pv-code-surface"><code v-html="highlighted"></code></pre>
     </template>
 

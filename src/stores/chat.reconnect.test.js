@@ -1,5 +1,5 @@
 // Stores/chat.js reconnect-on-open contract (Tier 1 stability).
-// GET /api/chats/:id returns isActive (camelCase — ChatsEndpoints.cs:190).
+// GET /api/chats/:id returns run snapshots (and legacy isActive).
 // loadHistory must attach SSE exactly when the run is live AND this tab is
 // not already streaming it — never otherwise. Mock the transport boundary
 // (EventSource + global fetch which utils/api.js drives), assert on attach.
@@ -9,13 +9,18 @@ import { createPinia, setActivePinia } from 'pinia';
 
 const eventSourceInstances = [];
 class FakeEventSource {
+  static CLOSED = 2;
   constructor(url) {
     this.url = url;
+    this.readyState = 1;
     this.listeners = {};
     this.closed = false;
     eventSourceInstances.push(this);
   }
   addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  emit(ev, data, lastEventId = '') {
+    for (const fn of this.listeners[ev] || []) fn({ data, lastEventId });
+  }
   close() { this.closed = true; }
 }
 
@@ -53,6 +58,7 @@ beforeEach(async () => {
   store.chats = [{ id: 'chat-1', topic: 'T' }];
 });
 afterEach(() => {
+  vi.useRealTimers();
   // Restore EVERY stubbed global: under --isolate=false (or any shared
   // worker) the fake localStorage otherwise leaks into later files —
   // happy-dom suites then hit `localStorage.clear is not a function`.
@@ -141,5 +147,114 @@ describe('reconnect-on-open', () => {
     await store.loadHistory('chat-1', 'T');
     expect(eventSourceInstances).toHaveLength(0);
     expect(store.activeTopic).toBe('Legacy');
+  });
+});
+
+describe('run-scoped stream state', () => {
+  function routeHistory(getRun) {
+    route('/api/chats/chat-1', () => ({
+      topic: 'T', messages: [], todos: [], run: getRun(),
+    }));
+  }
+
+  it.each(['Completed', 'Failed', 'Cancelled'])('applies a %s snapshot immediately with a fresh source', async (state) => {
+    routeHistory(() => ({ runId: 'run-1', state: 'Running' }));
+    route('/api/projects/p1/chats', () => [{ id: 'chat-1', run: { runId: 'run-1', state } }]);
+    await store.loadHistory('chat-1', 'T');
+    const source = eventSourceInstances[0];
+    expect(store.runningChatIds.has('chat-1')).toBe(true);
+
+    await store.loadChats('p1');
+
+    expect(store.runningChatIds.has('chat-1')).toBe(false);
+    expect(source.closed).toBe(false);
+  });
+
+  it('reconciles a terminal history snapshot with a live source', async () => {
+    let run = { runId: 'run-1', state: 'Running' };
+    routeHistory(() => run);
+    await store.loadHistory('chat-1', 'T');
+    const source = eventSourceInstances[0];
+
+    run = { runId: 'run-1', state: 'Failed' };
+    await store.loadHistory('chat-1', 'T', { clearQueue: false });
+
+    expect(store.runningChatIds.has('chat-1')).toBe(false);
+    expect(source.closed).toBe(false);
+  });
+
+  it('deduplicates replay and out-of-order Redis IDs while accepting forward jumps', async () => {
+    routeHistory(() => ({ runId: 'run-1', state: 'Running' }));
+    await store.loadHistory('chat-1', 'T');
+    const source = eventSourceInstances[0];
+
+    source.emit('content', JSON.stringify({ runId: 'run-1', content: 'hello' }), '10-1');
+    source.emit('content', JSON.stringify({ runId: 'run-1', content: 'hello' }), '10-1');
+    source.emit('content', JSON.stringify({ runId: 'run-1', content: ' stale' }), '9-9');
+    source.emit('content', JSON.stringify({ runId: 'run-1', content: ' world' }), '12-0');
+    source.emit('done', JSON.stringify({ runId: 'run-1', sequence: '13-0', state: 'Completed' }), '13-0');
+
+    expect(store.messages.map(m => m.content)).toEqual(['hello world']);
+    expect(store.runningChatIds.has('chat-1')).toBe(false);
+    expect(store.isStreaming).toBe(false);
+  });
+
+  it('ignores an old source and old-run done after a newer run supersedes it', async () => {
+    let run = { runId: 'run-1', state: 'Running' };
+    routeHistory(() => run);
+    await store.loadHistory('chat-1', 'T');
+    const oldSource = eventSourceInstances[0];
+    oldSource.emit('content', JSON.stringify({ runId: 'run-1', content: 'old' }), '1-0');
+
+    run = { runId: 'run-2', state: 'Running' };
+    await store.loadHistory('chat-1', 'T', { clearQueue: false });
+    const newSource = eventSourceInstances[1];
+    oldSource.emit('done', JSON.stringify({ runId: 'run-1', sequence: '99-0', state: 'Completed' }), '99-0');
+
+    expect(store.isStreaming).toBe(true);
+    expect(store.runningChatIds.has('chat-1')).toBe(true);
+    expect(store.messages).toHaveLength(0);
+    expect(newSource.closed).toBe(false);
+
+    newSource.emit('done', JSON.stringify({ runId: 'run-2', sequence: '2-0', state: 'Completed' }), '2-0');
+    expect(store.isStreaming).toBe(false);
+    expect(store.runningChatIds.has('chat-1')).toBe(false);
+  });
+
+  it.each(['Completed', 'Failed', 'Cancelled'])('clears the spinner on terminal done state %s', async (state) => {
+    routeHistory(() => ({ runId: 'run-1', state: 'Running' }));
+    await store.loadHistory('chat-1', 'T');
+    eventSourceInstances[0].emit('done',
+      JSON.stringify({ runId: 'run-1', sequence: '1-0', state }), '1-0');
+    expect(store.runningChatIds.has('chat-1')).toBe(false);
+  });
+
+  it('carries after and runId across a manual reconnect without marking transport failure terminal', async () => {
+    routeHistory(() => ({ runId: 'run-1', state: 'Running' }));
+    route('/api/me', () => ({}));
+    await store.loadHistory('chat-1', 'T');
+    const oldSource = eventSourceInstances[0];
+    oldSource.emit('content', JSON.stringify({ runId: 'run-1', content: 'hello' }), '10-2');
+
+    oldSource.readyState = FakeEventSource.CLOSED;
+    await oldSource.onerror();
+
+    expect(eventSourceInstances).toHaveLength(2);
+    const reconnectUrl = new URL(eventSourceInstances[1].url, 'http://localhost');
+    expect(reconnectUrl.searchParams.get('after')).toBe('10-2');
+    expect(reconnectUrl.searchParams.get('runId')).toBe('run-1');
+    expect(store.runningChatIds.has('chat-1')).toBe(true);
+  });
+
+  it('treats a raw [DONE] as Completed and finalizes once', async () => {
+    routeHistory(() => ({ runId: 'run-1', state: 'Running' }));
+    await store.loadHistory('chat-1', 'T');
+    const source = eventSourceInstances[0];
+    source.emit('content', JSON.stringify({ runId: 'run-1', content: 'once' }), '1-0');
+    source.emit('done', '[DONE]', '2-0');
+    source.emit('done', '[DONE]', '3-0');
+
+    expect(store.messages.map(m => m.content)).toEqual(['once']);
+    expect(store.runningChatIds.has('chat-1')).toBe(false);
   });
 });
