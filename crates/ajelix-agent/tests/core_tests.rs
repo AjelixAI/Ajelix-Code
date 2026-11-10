@@ -434,3 +434,101 @@ async fn cancellation_during_provider_stream_emits_one_terminal_and_persists_par
         Some("partial")
     );
 }
+
+#[test]
+fn provider_auth_errors_keep_status_and_upstream_detail() {
+    use ajelix_agent::error::{AgentError, ErrorKind};
+    let error = AgentError::new(
+        ErrorKind::Http,
+        "Provider returned 403: {\"error\":{\"message\":\"tenant mismatch\"}}",
+    )
+    .with_status(403);
+    let reason = ajelix_agent::agent_loop::provider_auth_message(&error);
+    assert!(reason.starts_with("HTTP 403:"));
+    assert!(reason.contains("tenant mismatch"));
+}
+
+/// An agent's `tools` list is a POLICY, not a hint: a tool outside it must not
+/// be advertised to the model AND must be refused if the model calls it anyway.
+/// Only the schema filter used to exist, so a hallucinated call still ran.
+#[tokio::test]
+async fn tool_policy_hides_and_refuses_tools_outside_the_agent_list() {
+    use ajelix_agent::tools::{
+        AgentTool, ToolExecutionContext, ToolExecutor, ToolRegistry, ToolResult,
+    };
+    use ajelix_agent::AgentToolCall;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    struct Echo(&'static str);
+    #[async_trait::async_trait]
+    impl AgentTool for Echo {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "echo"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn execute(
+            &self,
+            _arguments: serde_json::Value,
+            _context: ToolExecutionContext,
+            _cancellation: ajelix_agent::CancellationToken,
+        ) -> ajelix_agent::Result<ToolResult> {
+            Ok(ToolResult::success("ran"))
+        }
+    }
+
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(Echo("read_file")));
+    registry.register(Arc::new(Echo("write_file")));
+
+    let allowed: std::collections::BTreeSet<String> =
+        ["read_file".to_string()].into_iter().collect();
+    let context = AgentRunContext {
+        allowed_tools: Some(allowed.clone()),
+        ..AgentRunContext::default()
+    };
+
+    // 1. The schema list must not offer the excluded tool.
+    let advertised = registry
+        .to_provider_tools_for_context(
+            Some(&context),
+            Some(&allowed),
+            &ajelix_agent::CancellationToken::new(),
+        )
+        .await;
+    let names: Vec<&str> = advertised.iter().map(|tool| tool.function.name.as_str()).collect();
+    assert_eq!(names, vec!["read_file"], "only the allowed tool is offered");
+
+    // 2. Execution must refuse it even though the registry can resolve it.
+    let executor = ToolExecutor::new(registry);
+    let call = AgentToolCall::new("call-1", 0, "write_file", "{}");
+    let result = executor
+        .execute(
+            "write_file",
+            json!({}),
+            ToolExecutionContext::new(&call, &context, ajelix_agent::CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert!(result.is_error, "out-of-policy tool must not run");
+    assert_eq!(result.error_code.as_deref(), Some("TOOL_NOT_ALLOWED"));
+    assert_ne!(result.output, "ran");
+
+    // 3. An allowed tool still runs.
+    let call = AgentToolCall::new("call-2", 0, "read_file", "{}");
+    let ok = executor
+        .execute(
+            "read_file",
+            json!({}),
+            ToolExecutionContext::new(&call, &context, ajelix_agent::CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert!(!ok.is_error);
+    assert_eq!(ok.output, "ran");
+}

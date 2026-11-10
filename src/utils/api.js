@@ -80,16 +80,100 @@ const projectBody = (project) => ({
   updatedAt: project.updatedAt,
 });
 const skillBody = (skill) => ({ ...skill, id: skill.id, name: skill.name, description: skill.description, content: skill.content, enabled: skill.enabled });
-const agentBody = (agent) => ({
-  ...agent,
-  key: agent.id,
-  name: agent.name,
-  description: agent.description,
-  defaultModel: agent.model,
-  systemPromptAppend: agent.instructions,
-  promptMode: agent.promptMode || 'append',
-  tools: agent.tools || ['bash', 'read_file', 'write_file', 'edit_file', 'glob', 'grep', 'skill', 'playbook', 'todo_write', 'question'],
-});
+const BUILTIN_AGENT_TOOLS = [
+  { token: 'bash', name: 'bash', category: 'built-in', description: 'Run shell commands inside the project workspace.' },
+  { token: 'read_file', name: 'read_file', category: 'built-in', description: 'Read a workspace file.' },
+  { token: 'write_file', name: 'write_file', category: 'built-in', description: 'Create or replace a workspace file.' },
+  { token: 'edit_file', name: 'edit_file', category: 'built-in', description: 'Make targeted edits to a workspace file.' },
+  { token: 'glob', name: 'glob', category: 'built-in', description: 'Find files by glob pattern.' },
+  { token: 'grep', name: 'grep', category: 'built-in', description: 'Search file contents with regular expressions.' },
+  { token: 'todo_write', name: 'todo_write', category: 'built-in', description: 'Maintain the task list for this chat.' },
+  { token: 'question', name: 'question', category: 'built-in', description: 'Ask structured questions when the answer changes the implementation.' },
+  {
+    token: 'generate_image',
+    name: 'generate_image',
+    category: 'capability',
+    description: 'Generate an image from a text description. Use when the user asks to create, draw, design, or visualize something (illustrations, logos, posters, scenes, concept art). Write a detailed visual prompt: subject, action, style (photorealistic, watercolor, flat vector…), composition, lighting, mood. The generated image is saved to the project workspace and shown to the user inline. To refine an image, call again with an adjusted prompt describing what to keep and what to change.',
+  },
+  {
+    token: 'memory',
+    name: 'memory',
+    category: 'capability',
+    description: 'Save a durable fact across chats. Two stores: target="project" for per-project notes (file layout, conventions, fixes, env quirks); target="user" for the cross-project profile (name, preferences, communication style). Actions: add (append), replace (old_text = short unique substring of the entry; content = new full text), remove (old_text = short unique substring). Char-budget enforced; replace or remove an existing entry if full. One fact per entry.',
+  },
+  {
+    token: 'ocr',
+    name: 'ocr',
+    category: 'capability',
+    description: 'Extract ALL text from a PDF or image (scans, screenshots, photos of pages, forms, tables). Bills per page: every page of a PDF, or one page per image. Send the whole document — pass the /mnt/workspace/... path and the engine pages it. Returns the full text, page by page. Prefer this over bash-based PDF tools whenever the document is scanned or the goal is text extraction.',
+  },
+  {
+    token: 'transcribe',
+    name: 'transcribe',
+    category: 'capability',
+    description: 'Transcribe an AUDIO file (mp3, wav, m4a, webm, ogg, flac...) to text via speech recognition. Bills per audio second. Use when the user uploads a recording, meeting, voicemail, or podcast and wants its spoken content as text. Pass the /mnt/workspace/... path of the audio file. For PDFs or images use the ocr tool instead — this is audio only.',
+  },
+  {
+    token: 'web_search',
+    name: 'web_search',
+    category: 'capability',
+    description: "Search the web for current information or fetch content from a specific URL. Use 'search' mode when you need to find information, news, or data. Use 'fetch' mode when you need to scrape/read a specific web page URL.",
+  },
+  { token: 'recall', name: 'recall', category: 'capability', description: 'Recall exact archived conversation content after context compaction.' },
+  { token: 'skill', name: 'skill', category: 'capability', description: 'Load instructions from an installed local skill.' },
+  { token: 'playbook', name: 'playbook', category: 'capability', description: 'Load and follow a reusable local engineering playbook.' },
+];
+const DEFAULT_AGENT_TOOLS = [
+  'bash', 'read_file', 'write_file', 'edit_file', 'glob', 'grep',
+  'recall', 'skill', 'playbook', 'todo_write', 'question',
+  'generate_image', 'memory', 'ocr', 'transcribe', 'web_search',
+];
+const unique = values => [...new Set(values)];
+const mcpIdsFromTools = (tools, fallback = []) => {
+  if (!Array.isArray(tools)) return fallback;
+  return unique(tools
+    .filter(token => typeof token === 'string' && token.startsWith('mcp:'))
+    .map(token => token.slice(4))
+    .filter(Boolean));
+};
+const agentBody = (agent) => {
+  const tools = Array.isArray(agent.tools) ? agent.tools : DEFAULT_AGENT_TOOLS;
+  const mcpIds = Array.isArray(agent.mcpIds) ? agent.mcpIds : [];
+  return {
+    ...agent,
+    key: agent.id,
+    name: agent.name,
+    displayName: agent.name,
+    description: agent.description,
+    defaultModel: agent.model,
+    systemPromptAppend: agent.instructions,
+    promptMode: agent.promptMode || 'append',
+    enabled: agent.enabled !== false,
+    tools: unique([...tools, ...mcpIds.map(id => `mcp:${id}`)]),
+  };
+};
+
+function nativeAgent(body, id, existing = null) {
+  const tools = Array.isArray(body.tools)
+    ? unique(body.tools)
+    : (Array.isArray(existing?.tools) ? existing.tools : null);
+  return {
+    id: id || body.id || existing?.id || '',
+    name: body.name || body.displayName || existing?.name || '',
+    description: body.description ?? existing?.description ?? '',
+    instructions: body.instructions ?? body.systemPromptAppend ?? existing?.instructions ?? '',
+    model: body.model ?? existing?.model ?? null,
+    tools,
+    enabled: body.enabled !== false,
+    skillIds: Array.isArray(body.skillIds) ? unique(body.skillIds) : (existing?.skillIds || []),
+    mcpIds: Array.isArray(body.mcpIds)
+      ? unique(body.mcpIds)
+      : mcpIdsFromTools(tools, existing?.mcpIds || []),
+    playbookIds: Array.isArray(body.playbookIds) ? unique(body.playbookIds) : (existing?.playbookIds || []),
+    createdAt: existing?.createdAt || '',
+    updatedAt: existing?.updatedAt || '',
+  };
+}
 
 const generalAgent = () => agentBody({
   id: 'general-agent', name: 'General agent', description: 'Local software engineering agent',
@@ -372,20 +456,25 @@ async function dispatch(path, init = {}) {
     return response(agents);
   }
   if (pathname === '/api/agent-definitions/tools') {
-    const builtins = ['bash', 'read_file', 'write_file', 'edit_file', 'glob', 'grep', 'skill', 'playbook', 'todo_write', 'question'];
-    const tools = builtins.map(name => ({ token: name, name, description: name.replaceAll('_', ' ') }));
+    const tools = BUILTIN_AGENT_TOOLS.map(tool => ({ ...tool }));
     for (const server of await command('mcp_list')) {
-      try {
-        const discovered = await command('mcp_test', { manifest: server });
-        for (const tool of discovered.tools) tools.push({ token: `mcp:${server.id}:${tool.name}`, name: `${server.name} / ${tool.name}`, description: tool.description || '' });
-      } catch { /* unavailable servers stay visible in MCP settings, not as tools */ }
+      const discovered = Array.isArray(server.tools) ? server.tools.length : 0;
+      tools.push({
+        token: `mcp:${server.id}`,
+        name: `mcp:${server.id}`,
+        displayName: server.name,
+        category: 'mcp',
+        description: discovered
+          ? `${server.name} · ${discovered} discovered tools`
+          : `${server.name} · all tools from this MCP server`,
+      });
     }
-    return response(tools);
+    return response({ tools });
   }
   if (pathname === '/api/agent-definitions/guardrails') return response([]);
   if (pathname === '/api/agent-definitions/engines') return response([{ key: 'ajelix-agent', name: 'Ajelix Agent (Rust)' }]);
   if (pathname === '/api/agent-definitions/official') return response([generalAgent()]);
-  if (pathname === '/api/agent-definitions/import' && method === 'POST') return response(agentBody(await command('agent_save', { agent: body.agent || body })));
+  if (pathname === '/api/agent-definitions/import' && method === 'POST') return response(agentBody(await command('agent_save', { agent: nativeAgent(body.agent || body) })));
   if (pathname === '/api/agent-definitions/official/general-agent/use' && method === 'POST') return response(generalAgent());
   const agentMatch = pathname.match(/^\/api\/agent-definitions\/me\/([^/]+)(?:\/(tools|clone|export))?$/);
   if (agentMatch) {
@@ -395,19 +484,18 @@ async function dispatch(path, init = {}) {
     const agent = agents.find(item => item.id === id);
     if (area === 'tools' && method === 'PATCH') {
       const current = agent || { id, name: id, description: '', instructions: '', skillIds: [], mcpIds: [], playbookIds: [] };
-      const tokens = new Set(current.tools || agentBody(current).tools);
+      const tokens = new Set(Array.isArray(current.tools) ? current.tools : DEFAULT_AGENT_TOOLS);
       if (body.attach) tokens.add(body.token); else tokens.delete(body.token);
-      current.tools = [...tokens];
-      const saved = await command('agent_save', { agent: current });
-      return response({ tools: saved.tools || agentBody(saved).tools });
+      const saved = await command('agent_save', { agent: nativeAgent({ ...current, tools: [...tokens] }, id, current) });
+      return response({ tools: saved.tools || [] });
     }
     if (area === 'clone' && method === 'POST') {
-      const clone = { ...(agent || agentBody({ id, name: id, description: '', instructions: '', skillIds: [], mcpIds: [], playbookIds: [] })), id: crypto.randomUUID(), name: `${agent?.name || id} copy` };
-      delete clone.key;
+      const source = agent || { id, name: id, description: '', instructions: '', skillIds: [], mcpIds: [], playbookIds: [] };
+      const clone = nativeAgent({ ...source, name: `${source.name || id} copy` }, crypto.randomUUID());
       return response(agentBody(await command('agent_save', { agent: clone })));
     }
     if (area === 'export' && agent) return response(agent);
-    if (method === 'PUT') return response(agentBody(await command('agent_save', { agent: { ...body, id } })));
+    if (method === 'PUT') return response(agentBody(await command('agent_save', { agent: nativeAgent(body, id, agent) })));
     if (method === 'DELETE') { await command('agent_delete', { id }); return response(null, 204); }
     if (agent) return response(agentBody(agent));
   }
@@ -452,10 +540,12 @@ async function dispatch(path, init = {}) {
     if (action === 'install') {
       const skillId = body.id || body.skillId;
       agent.skillIds = [...new Set([...(agent.skillIds || []), skillId])];
-      await command('agent_save', { agent }); return response(agentBody(agent));
+      await command('agent_save', { agent: nativeAgent(agent, id, agent) });
+      return response(agentBody(agent));
     }
     agent.skillIds = (agent.skillIds || []).filter(skillId => skillId !== decodeURIComponent(agentSkillMatch[3]));
-    await command('agent_save', { agent }); return response(null, 204);
+    await command('agent_save', { agent: nativeAgent(agent, id, agent) });
+    return response(null, 204);
   }
   const uninstallSkill = pathname.match(/^\/api\/skills\/uninstall\/([^/]+)$/);
   if (uninstallSkill) {

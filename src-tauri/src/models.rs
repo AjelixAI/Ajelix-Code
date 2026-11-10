@@ -176,6 +176,10 @@ pub struct AgentDefinition {
     #[serde(default)]
     pub playbook_ids: Vec<String>,
     #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,

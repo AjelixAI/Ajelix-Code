@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod capabilities;
 pub mod commands;
 pub mod engine_host;
 pub mod error;

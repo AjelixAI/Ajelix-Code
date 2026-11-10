@@ -487,6 +487,8 @@ mod tests {
                 skill_ids: vec![],
                 mcp_ids: vec![],
                 playbook_ids: vec![],
+                tools: None,
+                enabled: true,
                 created_at: String::new(),
                 updated_at: String::new(),
                 extra: JsonObject::new(),

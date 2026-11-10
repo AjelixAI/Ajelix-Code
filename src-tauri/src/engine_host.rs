@@ -488,6 +488,8 @@ impl EngineHost {
                     skill_ids: Vec::new(),
                     mcp_ids: Vec::new(),
                     playbook_ids: Vec::new(),
+                    tools: None,
+                    enabled: true,
                     created_at: String::new(),
                     updated_at: String::new(),
                     extra: Default::default(),
@@ -507,6 +509,8 @@ impl EngineHost {
             skill_ids: Vec::new(),
             mcp_ids: Vec::new(),
             playbook_ids: Vec::new(),
+            tools: None,
+            enabled: true,
             created_at: String::new(),
             updated_at: String::new(),
             extra: Default::default(),
@@ -571,6 +575,31 @@ impl EngineHost {
             chat_id: chat.id.clone(),
         }));
         registry.register(Arc::new(QuestionTool));
+        let hosted_capabilities =
+            crate::capabilities::HostedCapabilityConfig::from_provider_settings(&provider_settings);
+        if let Ok(tool) = crate::capabilities::GenerateImageTool::new(
+            hosted_capabilities.clone(),
+            self.workspace.clone(),
+        ) {
+            registry.register(Arc::new(tool));
+        }
+        if let Ok(tool) =
+            crate::capabilities::OcrTool::new(hosted_capabilities.clone(), self.workspace.clone())
+        {
+            registry.register(Arc::new(tool));
+        }
+        if let Ok(tool) = crate::capabilities::TranscribeTool::new(
+            hosted_capabilities.clone(),
+            self.workspace.clone(),
+        ) {
+            registry.register(Arc::new(tool));
+        }
+        if let Ok(tool) = crate::capabilities::WebSearchTool::new(hosted_capabilities) {
+            registry.register(Arc::new(tool));
+        }
+        registry.register(Arc::new(crate::capabilities::MemoryTool::new(
+            self.storage.clone(),
+        )));
         if let Err(error) = self.register_mcp_tools(&registry, &definition).await {
             fail_run(&sink, error.to_string()).await;
             self.finish_run(&run_id, &chat.id).await;
@@ -580,6 +609,10 @@ impl EngineHost {
         if let Some(tenant) = provider_settings.tenant_id {
             headers.insert("X-Ajelix-Tenant-Id".into(), tenant);
         }
+        // The Cloud API's ledger classifies usage by surface, and identifies
+        // AjelixCode by this User-Agent prefix. Without it every inference call
+        // is indistinguishable from Cloud Chat and reports as "console".
+        headers.insert("User-Agent".into(), crate::auth::USER_AGENT.into());
         let config = ProviderConfig {
             base_url: provider_settings.base_url,
             api_key: provider_settings.access_token,
@@ -600,6 +633,7 @@ impl EngineHost {
             ResilienceOptions::default(),
         )));
         let prompt = build_system_prompt(&root, &definition);
+        let allowed_tools = agent_tool_policy(&definition);
         let agent = Agent::new(
             AgentConfig {
                 id: Some(definition.id.clone()),
@@ -607,7 +641,7 @@ impl EngineHost {
                 description: Some(definition.description.clone()),
                 default_model: Some(model.clone()),
                 system_prompt: prompt,
-                allowed_tools: None,
+                allowed_tools,
                 on_loop_complete: None,
             },
             agent_loop,
@@ -676,7 +710,7 @@ impl EngineHost {
         definition: &AgentDefinition,
     ) -> Result<()> {
         let selected = if definition.mcp_ids.is_empty() {
-            self.products.mcp()?
+            Vec::new()
         } else {
             self.products
                 .mcp()?
@@ -807,6 +841,16 @@ fn pipeline_with_circuit(registry: ProviderCircuitBreakerRegistry) -> DefaultRes
         .build()
 }
 
+fn agent_tool_policy(definition: &AgentDefinition) -> Option<std::collections::BTreeSet<String>> {
+    definition.tools.as_ref().map(|tools| {
+        tools
+            .iter()
+            .filter(|tool| !tool.starts_with("mcp:"))
+            .map(|tool| tool.to_ascii_lowercase())
+            .collect()
+    })
+}
+
 fn build_system_prompt(root: &std::path::Path, definition: &AgentDefinition) -> String {
     let mut prompt = format!(
         "You are Ajelix, a local agentic software engineering assistant.\n\
@@ -814,6 +858,11 @@ Workspace root: {}. All file and shell tools operate in this folder.\n\
 Inspect before editing. Make targeted changes with the available tools. Run relevant checks and report real evidence; never claim success without it. Keep answers concise. Use the user's language. Do not require a plan, deployment, or project manifest for ordinary conversation.\n",
         root.display()
     );
+    if let Some(tools) = definition.tools.as_ref().filter(|tools| !tools.is_empty()) {
+        prompt.push_str("\nEnabled tool policy:\n");
+        prompt.push_str(&tools.join(", "));
+        prompt.push('\n');
+    }
     if !definition.instructions.trim().is_empty() {
         prompt.push_str("\nAgent-specific instructions:\n");
         prompt.push_str(&definition.instructions);
@@ -1974,5 +2023,35 @@ mod run_tests {
             Some(RunState::Cancelled)
         );
         assert_eq!(terminal_state_for_update(UpdateType::LoopComplete), None);
+    }
+    #[test]
+    fn agent_tool_policy_excludes_mcp_tokens_and_keeps_local_tools() {
+        let definition = AgentDefinition {
+            id: "agent".into(),
+            name: "Agent".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model: None,
+            tools: Some(vec!["Read_File".into(), "bash".into(), "mcp:server".into()]),
+            enabled: true,
+            skill_ids: Vec::new(),
+            mcp_ids: Vec::new(),
+            playbook_ids: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            extra: Default::default(),
+        };
+        let allowed = agent_tool_policy(&definition);
+        assert_eq!(
+            allowed,
+            Some(["bash".into(), "read_file".into()].into_iter().collect())
+        );
+        let context = AgentRunContext {
+            allowed_tools: allowed,
+            ..AgentRunContext::default()
+        };
+        assert!(context.allows_tool("READ_FILE"));
+        assert!(!context.allows_tool("write_file"));
+        assert!(!context.allows_tool("mcp:server"));
     }
 }

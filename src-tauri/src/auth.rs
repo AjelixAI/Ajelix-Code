@@ -54,6 +54,10 @@ const CALLBACK_ADDRESS: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 45_871);
 const API_BASE_URL: &str = "https://console.api.ajelix.com/api/v1";
 const MODELS_URL: &str = "https://console.api.ajelix.com/api/v1/models";
 const TENANT_HEADER: &str = "X-Ajelix-Tenant-Id";
+/// Outbound User-Agent for every AjelixCode request. The Cloud API's ledger
+/// keys the "code" usage surface on this prefix, so inference calls must carry
+/// it too — not just the auth and capability clients.
+pub const USER_AGENT: &str = concat!("ajelix-code/", env!("CARGO_PKG_VERSION"));
 const KEYRING_SERVICE: &str = "com.ajelix.desktop";
 const KEYRING_REFRESH_USER: &str = "oidc-refresh-token";
 const ACCOUNT_FILE: &str = "account.json";
@@ -466,7 +470,7 @@ impl AuthManager {
         let built = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
-            .user_agent(concat!("ajelix-code/", env!("CARGO_PKG_VERSION")))
+            .user_agent(USER_AGENT)
             .build()
             .map_err(|_| {
                 AuthError::new(

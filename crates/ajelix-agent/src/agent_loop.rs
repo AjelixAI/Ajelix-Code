@@ -247,13 +247,13 @@ impl AgentLoop {
                         state.error_message = Some(error.message.clone());
                         state.exception = Some(error.clone());
                         let message = if error.kind == ErrorKind::Timeout {
-                            "The request timed out. Please try again."
+                            "The request timed out. Please try again.".into()
                         } else if transient {
-                            "Temporarily unavailable. Please try again in a moment."
-                        } else if error.http_status == Some(401) || error.http_status == Some(403) {
-                            "Authentication error. Please check your API configuration."
+                            "Temporarily unavailable. Please try again in a moment.".into()
+                        } else if matches!(error.http_status, Some(401 | 403)) {
+                            provider_auth_message(&error)
                         } else {
-                            "Something went wrong. Please try again."
+                            "Something went wrong. Please try again.".into()
                         };
                         let code = error.http_status.map(|status| format!("HTTP_{status}"))
                             .unwrap_or_else(|| if error.kind == ErrorKind::Timeout { "TIMEOUT".into() } else { "PROVIDER_ERROR".into() });
@@ -526,6 +526,24 @@ pub fn extract_user_facing_reason(error: &AgentError) -> String {
         "Connection lost".into()
     } else {
         "Temporary interruption".into()
+    }
+}
+
+pub fn provider_auth_message(error: &AgentError) -> String {
+    let status = error
+        .http_status
+        .map(|status| format!("HTTP {status}"))
+        .unwrap_or_else(|| "Authentication failed".into());
+    let detail = error
+        .message
+        .strip_prefix("Provider authentication failed: ")
+        .or_else(|| error.message.strip_prefix("Provider returned "))
+        .unwrap_or(&error.message)
+        .trim();
+    if detail.is_empty() {
+        format!("{status}: the inference endpoint rejected the request.")
+    } else {
+        format!("{status}: {detail}")
     }
 }
 
