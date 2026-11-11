@@ -1,5 +1,5 @@
 <!--
-  WsSidebar — the conversations sidebar (replaces ChatSidebar.vue).
+  WsSidebar — the sessions sidebar (replaces ChatSidebar.vue).
 
   Desktop: 260px expanded ↔ 52px collapsed rail, one width transition
   (280ms expo-out); the body is FIXED-width inside a clipping container so
@@ -25,7 +25,7 @@ import ConfirmDialog from 'primevue/confirmdialog';
 import { useConfirm } from 'primevue/useconfirm';
 import { useToast } from 'primevue/usetoast';
 import UiSpinner from '../components/UiSpinner.vue';
-import { api as apiFetch, ApiUnauthorized } from '../utils/api.js';
+import { api as apiFetch, ApiUnauthorized, chooseProjectFolder } from '../utils/api.js';
 import * as history from '../utils/history.js';
 import { WsMenu, WsMenuItem, WsMenuDivider, WsDialog, WsInput, WsButton, WsIcon, WsContextMenu } from '../ui/index.js';
 
@@ -180,15 +180,15 @@ function railInitial(c) { return chatTitle(c).charAt(0).toUpperCase(); }
 
 function railWord(c) {
   const t = chatTitle(c);
-  const stop = new Set(['a', 'the', 'for', 'with', 'and', 'in', 'of', 'to', 'new', 'conversation', 'on']);
+  const stop = new Set(['a', 'the', 'for', 'with', 'and', 'in', 'of', 'to', 'new', 'session', 'conversation', 'on']);
   const words = t.split(/\s+/).filter(w => w && !stop.has(w.toLowerCase()));
   const w = (words[0] || t).replace(/[^\w\u00C0-\u024F-]/g, '');
   return (w || t).slice(0, 7);
 }
 
 function chatTitle(c) {
-  if (!c) return 'New conversation';
-  return pick(c, 'topic') || 'New conversation';
+  if (!c) return 'New session';
+  return pick(c, 'topic') || 'New session';
 }
 function chatIdOf(c) { return pick(c, 'id'); }
 function isActive(c) { return chatIdOf(c) === chatId.value; }
@@ -399,14 +399,59 @@ function tileStyle(p) {
   return { backgroundColor: hex + '20', color: projectColorDark(p) };
 }
 const creatingProject = computed(() => !editProj.value.id);
+// A new project needs a folder before it can exist; an edit keeps its folder.
+const editProjPath = ref('');
 function openCreateDialog() {
   editProj.value = { id: null, name: '', context: '', colorHex: PROJECT_COLORS[8] };
+  editProjPath.value = '';
   pendingIcon.value = null;
   editError.value = '';
   editProjOpen.value = true;
 }
+async function pickProjectFolder() {
+  try {
+    const folder = await chooseProjectFolder();
+    if (!folder) return;
+    editProjPath.value = folder;
+    // The folder name is the best default project name; the user can rename it.
+    if (!editProj.value.name.trim()) {
+      editProj.value.name = folder.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+    }
+    editError.value = '';
+  } catch (e) {
+    editError.value = e?.message || 'Could not open the folder picker.';
+  }
+}
+
+// Resume work in a folder that is already on disk. This is the "I have an
+// existing project" path: pick it, and it becomes (or re-opens as) a project
+// with its own sessions.
+async function openExistingFolder() {
+  try {
+    const folder = await chooseProjectFolder();
+    if (!folder) return;
+    const project = await apiFetch('/api/projects/open', { method: 'POST', body: { path: folder } });
+    await chat.loadProjects();
+    const fresh = chat.projects.find(x => (x.id || x.Id) === (project.id || project.Id)) || project;
+    if (chat.isStreaming) {
+      toast.add({ severity: 'info', summary: 'Folder opened', detail: 'Switching mid-run is blocked; it is now in the project menu.', life: 5000 });
+      return;
+    }
+    chat.switchProject(fresh);
+  } catch (e) {
+    if (!(e instanceof ApiUnauthorized)) {
+      toast.add({ severity: 'error', summary: 'Could not open the folder', detail: e?.message || 'Please try again.', life: 5000 });
+    }
+  }
+}
 function openEditDialog(p) {
-  editProj.value = { id: p.id, name: p.name || '', context: p.context || '', colorHex: p.colorHex || null };
+  // `path` is carried so the dialog can SHOW the project's folder. It is not
+  // editable here: the root is what every tool call is resolved against, so
+  // changing it silently would repoint an existing project's sessions.
+  editProj.value = {
+    id: p.id, name: p.name || '', context: p.context || '', colorHex: p.colorHex || null,
+    path: p.path || '',
+  };
   pendingIcon.value = null;   // fresh dialog = no pending icon change
   editError.value = '';
   editProjOpen.value = true;
@@ -464,6 +509,12 @@ async function saveProject() {
     editError.value = 'Project name is required.';
     return;
   }
+  // A project is a folder. Creating one without a folder is exactly the bug
+  // this replaced: it used to invent a directory under Documents.
+  if (creatingProject.value && !editProjPath.value) {
+    editError.value = 'Choose a project folder first.';
+    return;
+  }
   editSaving.value = true;
   editError.value = '';
   try {
@@ -471,6 +522,7 @@ async function saveProject() {
       name: editProj.value.name.trim(),
       context: editProj.value.context,
       colorHex: editProj.value.colorHex || '',
+      ...(creatingProject.value ? { path: editProjPath.value } : {}),
     };
     let created = null;
     if (creatingProject.value) {
@@ -574,7 +626,7 @@ onMounted(async () => {
               @click="open = true">
         {{ (activeProject?.name || 'P').charAt(0).toUpperCase() }}
       </button>
-      <button type="button" class="sb-tile sb-tile--action ws-press" aria-label="New chat" title="New chat"
+      <button type="button" class="sb-tile sb-tile--action ws-press" aria-label="New session" title="New session"
               @click="onNewChat(); open = true">
         <WsIcon name="plus" :size="14" />
       </button>
@@ -640,6 +692,7 @@ onMounted(async () => {
                 </WsMenuItem>
                 <WsMenuDivider />
                 <WsMenuItem icon="plus" @click="close(); openCreateDialog()">New project</WsMenuItem>
+                <WsMenuItem icon="folder" @click="close(); openExistingFolder()">Open folder…</WsMenuItem>
               </template>
             </WsMenu>
             <button v-if="activeProject" type="button" class="sb-project-settings ws-press" aria-label="Edit project"
@@ -655,16 +708,16 @@ onMounted(async () => {
 
         <!-- Mockup .btn-new: bordered quiet button, centered, accent-free -->
         <div class="sb-newchat-band">
-          <WsButton variant="secondary" size="lg" aria-label="New chat" @click="onNewChat()">
+          <WsButton variant="secondary" size="lg" aria-label="New session" @click="onNewChat()">
             <WsIcon name="plus" :size="14" />
-            New chat
+            New session
           </WsButton>
         </div>
 
         <div class="sb-hairline" aria-hidden="true"></div>
 
         <div class="sb-body">
-          <div class="sb-sec-label ws-microlabel">Recent conversations</div>
+          <div class="sb-sec-label ws-microlabel">Recent sessions</div>
           <!-- Mockup .sidebar-search: borderless input row between hairlines -->
           <div class="sb-search">
             <WsIcon name="search" :size="14" class="sb-search-ico" />
@@ -695,7 +748,7 @@ onMounted(async () => {
               <button type="button" @click="chat.loadChats(projectId)" class="sb-retry ws-press">Retry</button>
             </div>
             <WsPanelEmpty v-else-if="filteredChats.length === 0" icon="comments"
-                          label="No conversations yet" hint="Start a new chat to begin" />
+                          label="No sessions yet" hint="Start a new session to begin" />
 
             <template v-else v-for="[groupName, list] in groups" :key="groupName">
               <div class="sb-group-label ws-microlabel">{{ groupName }}</div>
@@ -807,6 +860,7 @@ onMounted(async () => {
               </WsMenuItem>
               <WsMenuDivider />
               <WsMenuItem icon="plus" @click="close(); openCreateDialog()">New project</WsMenuItem>
+              <WsMenuItem icon="folder" @click="close(); openExistingFolder()">Open folder…</WsMenuItem>
             </template>
           </WsMenu>
           <button v-if="activeProject" type="button" class="sb-project-settings ws-press" aria-label="Edit project"
@@ -821,16 +875,16 @@ onMounted(async () => {
       </div>
 
       <div class="sb-newchat-band">
-        <WsButton variant="secondary" size="lg" aria-label="New chat" @click="onNewChat()">
+        <WsButton variant="secondary" size="lg" aria-label="New session" @click="onNewChat()">
           <WsIcon name="plus" :size="14" />
-          New chat
+          New session
         </WsButton>
       </div>
 
       <div class="sb-hairline" aria-hidden="true"></div>
 
       <div class="sb-body">
-        <div class="sb-sec-label ws-microlabel">Recent conversations</div>
+        <div class="sb-sec-label ws-microlabel">Recent sessions</div>
         <div class="sb-search">
           <WsIcon name="search" :size="14" class="sb-search-ico" />
           <input v-model="search" type="text" aria-label="Search chats" placeholder="Search chats" class="ws-search" />
@@ -853,7 +907,7 @@ onMounted(async () => {
             <button type="button" @click="chat.loadChats(projectId)" class="sb-retry ws-press">Retry</button>
           </div>
           <WsPanelEmpty v-else-if="filteredChats.length === 0" icon="comments"
-                        label="No conversations yet" hint="Start a new chat to begin" />
+                        label="No sessions yet" hint="Start a new session to begin" />
 
           <template v-else v-for="[groupName, list] in groups" :key="groupName">
             <div class="sb-group-label ws-microlabel">{{ groupName }}</div>
@@ -932,6 +986,24 @@ onMounted(async () => {
                  placeholder="e.g. Q4 Marketing Campaign" aria-label="Project name" />
       </div>
     </div>
+    <!-- A project IS a folder. Creating one asks for it up front; an existing
+         project shows its folder read-only (the root is what tools operate in). -->
+    <div v-if="creatingProject" class="dlg-field">
+      <span class="ws-microlabel">Project folder</span>
+      <button type="button" class="dlg-folder ws-press" aria-label="Choose project folder"
+              @click="pickProjectFolder">
+        <WsIcon name="folder" :size="14" />
+        <span class="dlg-folder-path" :class="{ 'is-empty': !editProjPath }">
+          {{ editProjPath || 'Choose folder…' }}
+        </span>
+        <span class="dlg-folder-action">{{ editProjPath ? 'Change' : 'Browse' }}</span>
+      </button>
+      <p class="dlg-hint">AjelixCode reads and edits files in this folder. Pick an existing project or make a new folder in the picker.</p>
+    </div>
+    <div v-else class="dlg-field">
+      <span class="ws-microlabel">Project folder</span>
+      <p class="dlg-folder-static">{{ editProj.path || '—' }}</p>
+    </div>
     <div class="dlg-field">
       <span class="ws-microlabel">Color</span>
       <div class="dlg-swatches">
@@ -961,7 +1033,7 @@ onMounted(async () => {
       <span class="dlg-footer-spacer"></span>
       <WsButton variant="ghost" size="lg" @click="editProjOpen = false">Cancel</WsButton>
       <WsButton variant="primary" size="lg"
-                :disabled="editSaving || !editProj.name.trim()" @click="saveProject">
+                :disabled="editSaving || !editProj.name.trim() || (creatingProject && !editProjPath)" @click="saveProject">
         <UiSpinner v-if="editSaving" :size="12" inverse />
         {{ editSaving ? (creatingProject ? 'Creating…' : 'Saving…') : (creatingProject ? 'Create project' : 'Save changes') }}
       </WsButton>
@@ -971,7 +1043,7 @@ onMounted(async () => {
   <!-- Right-click menu on a chat row. Cursor-anchored, and the primitive
        teleports to body so the sidebar's transform cannot clip it. -->
   <WsContextMenu :open="ctxOpen" :x="ctxX" :y="ctxY" :items="ctxItems"
-                 label="Chat actions" @select="onCtxSelect" @close="ctxOpen = false" />
+                 label="Session actions" @select="onCtxSelect" @close="ctxOpen = false" />
 </template>
 
 <style scoped>
@@ -1270,6 +1342,25 @@ onMounted(async () => {
 .dlg-field { display: flex; flex-direction: column; gap: 6px; }
 .dlg-field .ws-microlabel { color: var(--ws-muted); }
 .dlg-name-row { display: flex; align-items: center; gap: 10px; }
+.dlg-folder {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 8px 10px; text-align: left; cursor: pointer;
+  border: 1px solid var(--ws-border); border-radius: var(--ws-radius-md);
+  background: var(--ws-surface-50); color: var(--ws-ink);
+  font-size: var(--ws-fs-13);
+}
+.dlg-folder:hover { background: var(--ws-surface-100); }
+.dlg-folder-path {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--ws-font-mono, ui-monospace, monospace); font-size: var(--ws-fs-12);
+}
+.dlg-folder-path.is-empty { color: var(--ws-muted); font-family: inherit; }
+.dlg-folder-action { flex-shrink: 0; font-size: var(--ws-fs-12); color: var(--ws-primary); font-weight: 500; }
+.dlg-folder-static {
+  margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--ws-font-mono, ui-monospace, monospace); font-size: var(--ws-fs-12);
+  color: var(--ws-muted);
+}
 .dlg-tile {
   width: 36px; height: 36px; border-radius: var(--ws-radius-md); flex-shrink: 0;
   display: grid; place-items: center; font-size: var(--ws-fs-13); font-weight: 600;

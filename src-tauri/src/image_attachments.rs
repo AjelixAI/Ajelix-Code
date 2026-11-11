@@ -1,7 +1,7 @@
 //! Content-addressed chat image storage and model-time hydration.
 
 use crate::error::{error, Result};
-use crate::workspace::Workspace;
+use crate::workspace::FileTree;
 use ajelix_agent::message::{AgentContent, AgentContentPart};
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
@@ -68,7 +68,7 @@ pub fn admit_image(media_type: &str, bytes: usize, aggregate: usize) -> Result<(
 }
 
 pub fn store_image(
-    workspace: &Workspace,
+    workspace: &FileTree,
     project_id: &str,
     media_type: &str,
     bytes: &[u8],
@@ -85,7 +85,7 @@ pub fn store_image(
 /// Replace inline base64 parts with resolvable references. The live message is
 /// never mutated; this projection is used only when persisting a chat row.
 pub fn reference_images(
-    workspace: &Workspace,
+    workspace: &FileTree,
     project_id: &str,
     content: AgentContent,
 ) -> AgentContent {
@@ -118,7 +118,7 @@ pub fn reference_images(
 }
 
 fn hydrate_url(
-    workspace: &Workspace,
+    workspace: &FileTree,
     project_id: &str,
     url: &str,
     detail: Option<String>,
@@ -148,7 +148,7 @@ fn hydrate_url(
 
 /// Hydrate references back to byte-identical inline images for the model.
 pub fn hydrate_images(
-    workspace: &Workspace,
+    workspace: &FileTree,
     project_id: &str,
     content: AgentContent,
 ) -> AgentContent {
@@ -197,7 +197,7 @@ mod tests {
     use crate::storage::Storage;
     use std::sync::Arc;
 
-    fn fixture() -> (tempfile::TempDir, Workspace, String) {
+    fn fixture() -> (tempfile::TempDir, FileTree, String) {
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(Storage::new(temp.path().join("app-data")).unwrap());
         let now = chrono::Utc::now().to_rfc3339();
@@ -210,7 +210,7 @@ mod tests {
             extra: Default::default(),
         };
         storage.save_project(&project).unwrap();
-        let workspace = Workspace::new(storage);
+        let workspace = FileTree::new(storage);
         (temp, workspace, project.id)
     }
 

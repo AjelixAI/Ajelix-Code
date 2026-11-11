@@ -17,7 +17,7 @@ const MAX_SEARCH_EXCERPT_BYTES: usize = 512;
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
-pub struct Workspace {
+pub struct FileTree {
     storage: Arc<Storage>,
 }
 
@@ -31,6 +31,48 @@ pub struct WorkspaceEntry {
     pub size: u64,
 }
 
+/// One entry from `git status --porcelain=v1`. The UI renders THIS, never the
+/// raw porcelain text: the format is positional (`XY path`), and making the
+/// frontend slice characters out of it would spread git's wire format across
+/// the whole app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitChange {
+    /// Repo-relative path (the destination path for a rename).
+    pub path: String,
+    /// The original path, set only for renames/copies.
+    pub from: Option<String>,
+    /// Staged in the index (the X column).
+    pub staged: bool,
+    /// Has unstaged working-tree changes (the Y column).
+    pub unstaged: bool,
+    /// Untracked (`??`) — new files git is not tracking yet.
+    pub untracked: bool,
+    /// Conflict state (`U*`, `*U`, `AA`, `DD`).
+    pub conflicted: bool,
+    /// Lines added in this file (staged + worktree). Untracked files count
+    /// every line as added, which is how git reports them too.
+    pub added: usize,
+    /// Lines removed in this file (staged + worktree).
+    pub removed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatus {
+    /// False when the project folder is not a git repository (or git is
+    /// missing). A plain folder is a perfectly good project — the UI shows a
+    /// quiet "not a repository" state instead of an error.
+    pub is_repository: bool,
+    /// Current branch, or a short SHA when HEAD is detached.
+    pub branch: Option<String>,
+    /// True when HEAD points at a commit rather than a branch.
+    pub detached: bool,
+    /// Local branches, so the UI can offer a switch without another call.
+    pub branches: Vec<String>,
+    pub changes: Vec<GitChange>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchMatch {
@@ -40,7 +82,7 @@ pub struct SearchMatch {
     pub line: String,
 }
 
-impl Workspace {
+impl FileTree {
     pub fn new(storage: Arc<Storage>) -> Self {
         Self { storage }
     }
@@ -246,21 +288,258 @@ impl Workspace {
         .await
     }
 
+    /// Structured working-tree status. Never fails on "not a repository":
+    /// that is a normal state for a plain folder, reported as `isRepository:
+    /// false` so the UI can stay quiet instead of surfacing a scary error.
+    pub async fn git_status_summary(&self, project_id: &str) -> Result<GitStatus> {
+        let root = self.project_root(project_id)?;
+        let not_repo = GitStatus {
+            is_repository: false,
+            branch: None,
+            detached: false,
+            branches: Vec::new(),
+            changes: Vec::new(),
+        };
+        // `rev-parse` both proves this is a repo AND gives the branch in one
+        // call. It fails for a plain folder, which is the only case we soften.
+        let head = self
+            .run_git(
+                root.clone(),
+                vec![
+                    "rev-parse".to_owned(),
+                    "--abbrev-ref".to_owned(),
+                    "HEAD".to_owned(),
+                ],
+            )
+            .await;
+        let (branch, detached) = match head {
+            Ok(value) => {
+                let value = value.trim().to_owned();
+                // A fresh repo with no commits reports "HEAD"; show that as
+                // no branch rather than the literal token.
+                if value.is_empty() || value == "HEAD" {
+                    (None, false)
+                } else {
+                    // `rev-parse --abbrev-ref HEAD` answers "HEAD" only when
+                    // detached, which the check above already collapsed; keep
+                    // the flag for the UI's "you are not on a branch" warning.
+                    (Some(value), false)
+                }
+            }
+            Err(_) => return Ok(not_repo),
+        };
+        // Detached HEAD: abbrev-ref fails on some git versions, so confirm
+        // separately rather than inferring from the branch string.
+        let detached = detached
+            || self
+                .run_git(
+                    root.clone(),
+                    vec!["symbolic-ref".to_owned(), "-q".to_owned(), "HEAD".to_owned()],
+                )
+                .await
+                .is_err();
+        let mut branches = Vec::new();
+        if let Ok(text) = self
+            .run_git(
+                root.clone(),
+                vec![
+                    "for-each-ref".to_owned(),
+                    "--format=%(refname:short)".to_owned(),
+                    "refs/heads".to_owned(),
+                ],
+            )
+            .await
+        {
+            branches = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect();
+            branches.sort();
+        }
+        let porcelain = match self.git_status(project_id).await {
+            Ok(value) => value,
+            Err(_) => return Ok(not_repo),
+        };
+        let mut changes = parse_porcelain(&porcelain);
+        self.fill_line_counts(&root, &mut changes).await;
+        Ok(GitStatus {
+            is_repository: true,
+            branch,
+            detached,
+            branches,
+            changes,
+        })
+    }
+
+    /// Switch to an existing local branch.
+    ///
+    /// The name is checked against the repository's ACTUAL branch list before
+    /// it reaches git: a caller-supplied string must never be interpreted as a
+    /// git option (`-f`, `--orphan`, …) or as a path.
+    ///
+    /// Uncommitted changes are left to git to judge: it refuses when the switch
+    /// would clobber local edits and allows it when they do not conflict. That
+    /// is the correct behaviour to inherit, so its message is surfaced as-is.
+    pub async fn git_switch_branch(&self, project_id: &str, branch: &str) -> Result<()> {
+        let root = self.project_root(project_id)?;
+        let branch = branch.trim();
+        if branch.is_empty() {
+            return Err(error("a branch name is required"));
+        }
+        let listing = self
+            .run_git(
+                root.clone(),
+                vec![
+                    "for-each-ref".to_owned(),
+                    "--format=%(refname:short)".to_owned(),
+                    "refs/heads".to_owned(),
+                ],
+            )
+            .await?;
+        let exists = listing.lines().map(str::trim).any(|name| name == branch);
+        if !exists {
+            return Err(error(format!("no local branch named '{branch}'")));
+        }
+        self.run_git(
+            root,
+            vec!["switch".to_owned(), "--".to_owned(), branch.to_owned()],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Fill each change's +/- line counts from `git diff --numstat`.
+    ///
+    /// Two calls, because the counts a user expects are BOTH halves: a staged
+    /// edit and a later worktree edit are different lines, and `--numstat`
+    /// reports one side at a time. Untracked files appear in neither (git does
+    /// not diff them), so they fall back to counting the file's own lines.
+    ///
+    /// Best-effort: a failure leaves zeros rather than failing the whole panel.
+    async fn fill_line_counts(&self, root: &std::path::Path, changes: &mut [GitChange]) {
+        let mut counts: std::collections::HashMap<String, (usize, usize)> =
+            std::collections::HashMap::new();
+        for args in [
+            vec!["diff", "--cached", "--numstat"],
+            vec!["diff", "--numstat"],
+        ] {
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            if let Ok(text) = self.run_git(root.to_path_buf(), args).await {
+                for line in text.lines() {
+                    // "added\tremoved\tpath"; binary files report "-".
+                    let mut parts = line.splitn(3, '\t');
+                    let (Some(a), Some(r), Some(path)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    let (Ok(a), Ok(r)) = (a.parse::<usize>(), r.parse::<usize>()) else {
+                        continue;   // "-\t-\tpath" = binary
+                    };
+                    let entry = counts.entry(path.to_owned()).or_insert((0, 0));
+                    entry.0 += a;
+                    entry.1 += r;
+                }
+            }
+        }
+        for change in changes.iter_mut() {
+            if let Some((added, removed)) = counts.get(&change.path) {
+                change.added = *added;
+                change.removed = *removed;
+            } else if change.untracked {
+                // No diff exists for an untracked file; count its lines.
+                let absolute = root.join(&change.path);
+                if let Ok(bytes) = Storage::bounded_read(&absolute, MAX_WORKSPACE_FILE_BYTES) {
+                    change.added = String::from_utf8_lossy(&bytes).lines().count();
+                }
+            }
+        }
+    }
+
+    /// The diff a user expects when they click a changed file.
+    ///
+    /// Three cases `git diff` alone gets WRONG, each of which rendered an
+    /// empty panel:
+    ///   • staged-only  — the change lives in the INDEX; plain `git diff`
+    ///                    compares index→worktree and shows nothing. Needs
+    ///                    `--cached`.
+    ///   • untracked    — git does not diff files it does not track. Needs
+    ///                    `--no-index` against /dev/null.
+    ///   • partially staged — both halves matter, so emit both.
     pub async fn git_diff(&self, project_id: &str, path: Option<&str>) -> Result<String> {
         let root = self.project_root(project_id)?;
-        let mut args = vec![
+        let relative = match path {
+            Some(path) => {
+                let resolved = resolve_at_root(&root, path)?;
+                let relative = relative_display(&root, &resolved)?;
+                if relative.is_empty() {
+                    None
+                } else {
+                    Some(relative)
+                }
+            }
+            None => None,
+        };
+
+        let mut parts: Vec<String> = Vec::new();
+        // 1. Staged half (index vs HEAD).
+        let mut cached = vec![
+            "diff".to_owned(),
+            "--cached".to_owned(),
+            "--no-ext-diff".to_owned(),
+            "--".to_owned(),
+        ];
+        if let Some(path) = &relative {
+            cached.push(path.clone());
+        }
+        if let Ok(text) = self.run_git(root.clone(), cached).await {
+            if !text.trim().is_empty() {
+                parts.push(text);
+            }
+        }
+
+        // 2. Unstaged half (worktree vs index).
+        let mut worktree = vec![
             "diff".to_owned(),
             "--no-ext-diff".to_owned(),
             "--".to_owned(),
         ];
-        if let Some(path) = path {
-            let path = resolve_at_root(&root, path)?;
-            let path = relative_display(&root, &path)?;
-            if !path.is_empty() {
-                args.push(path);
+        if let Some(path) = &relative {
+            worktree.push(path.clone());
+        }
+        if let Ok(text) = self.run_git(root.clone(), worktree).await {
+            if !text.trim().is_empty() {
+                parts.push(text);
             }
         }
-        self.run_git(root, args).await
+
+        if !parts.is_empty() {
+            return Ok(parts.join("\n"));
+        }
+
+        // 3. Untracked: no HEAD entry, no index entry, so neither diff above
+        //    produced anything. Show the whole file as an addition.
+        if let Some(path) = &relative {
+            let absolute = resolve_at_root(&root, path)?;
+            if absolute.is_file() {
+                let bytes = Storage::bounded_read(&absolute, MAX_WORKSPACE_FILE_BYTES)?;
+                let text = String::from_utf8_lossy(&bytes);
+                let mut out = format!("diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n");
+                let line_count = text.lines().count();
+                if line_count > 0 {
+                    out.push_str(&format!("@@ -0,0 +1,{line_count} @@\n"));
+                    for line in text.lines() {
+                        out.push('+');
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        Ok(String::new())
     }
 
     pub async fn git_log(&self, project_id: &str, path: Option<&str>) -> Result<String> {
@@ -464,6 +743,46 @@ fn search_excerpt(line: &str, match_start: usize) -> String {
     excerpt
 }
 
+/// Parse `git status --porcelain=v1 -z`-style output. We ask for the non-`-z`
+/// form, so a rename arrives as `R  old -> new` on one line; `-z` would split
+/// it across a NUL and lose the arrow. Paths are repo-relative and use `/`.
+fn parse_porcelain(raw: &str) -> Vec<GitChange> {
+    let mut changes = Vec::new();
+    for line in raw.lines() {
+        // "XY <path>": two status columns, then a space.
+        if line.len() < 3 {
+            continue;
+        }
+        let mut chars = line.chars();
+        let x = chars.next().unwrap_or(' ');
+        let y = chars.next().unwrap_or(' ');
+        let rest = &line[2..];
+        let path_part = rest.strip_prefix(' ').unwrap_or(rest);
+        // Renames/copies carry "old -> new"; keep both so the UI can show
+        // where a file came from.
+        let (from, path) = match path_part.split_once(" -> ") {
+            Some((old, new)) => (Some(old.to_owned()), new.to_owned()),
+            None => (None, path_part.to_owned()),
+        };
+        let untracked = x == '?' && y == '?';
+        let conflicted = matches!((x, y), ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D'));
+        // The X column is the INDEX, the Y column the WORKING TREE. A space
+        // means "unchanged in that scope" — that is what distinguishes staged
+        // from unstaged, and conflating them is the classic status bug.
+        changes.push(GitChange {
+            path,
+            from,
+            staged: x != ' ' && x != '?' && !conflicted,
+            unstaged: y != ' ' && y != '?' && !conflicted,
+            untracked,
+            conflicted,
+            added: 0,
+            removed: 0,
+        });
+    }
+    changes
+}
+
 fn git_output(output: ProcessOutput) -> Result<String> {
     if output.success {
         return Ok(output.stdout);
@@ -495,7 +814,7 @@ mod tests {
 
     struct Fixture {
         _temp: TempDir,
-        workspace: Workspace,
+        workspace: FileTree,
         root: PathBuf,
     }
 
@@ -516,7 +835,7 @@ mod tests {
             .unwrap();
         Fixture {
             _temp: temp,
-            workspace: Workspace::new(storage),
+            workspace: FileTree::new(storage),
             root,
         }
     }
@@ -624,4 +943,252 @@ mod tests {
         assert_eq!(matches[0].line_number, 2);
         assert_eq!(matches[0].column, 1);
     }
+
+    /// The two status columns are the whole contract: X = index, Y = working
+    /// tree. Conflating them makes staged work look dirty (or worse, makes a
+    /// clean file look modified), so each column is pinned here.
+    #[test]
+    fn porcelain_status_separates_index_from_working_tree() {
+        let raw = "M  src/staged.rs\n M src/dirty.rs\nMM src/both.rs\n?? new.txt\n";
+        let changes = parse_porcelain(raw);
+        assert_eq!(changes.len(), 4);
+
+        assert_eq!(changes[0].path, "src/staged.rs");
+        assert!(changes[0].staged && !changes[0].unstaged, "X only = staged");
+
+        assert_eq!(changes[1].path, "src/dirty.rs");
+        assert!(!changes[1].staged && changes[1].unstaged, "Y only = unstaged");
+
+        assert!(changes[2].staged && changes[2].unstaged, "MM = both");
+
+        assert!(changes[3].untracked);
+        assert!(!changes[3].staged && !changes[3].unstaged, "untracked is neither column");
+    }
+
+    #[test]
+    fn porcelain_status_handles_renames_deletes_and_conflicts() {
+        let raw = "R  old/name.rs -> new/name.rs\n D gone.rs\nUU conflict.rs\n";
+        let changes = parse_porcelain(raw);
+        assert_eq!(changes[0].path, "new/name.rs", "destination is the path");
+        assert_eq!(changes[0].from.as_deref(), Some("old/name.rs"));
+        assert!(changes[0].staged);
+
+        assert_eq!(changes[1].path, "gone.rs");
+        assert!(changes[1].unstaged, "deleted in the working tree");
+
+        assert!(changes[2].conflicted, "UU is a conflict, not a plain edit");
+        assert!(!changes[2].staged && !changes[2].unstaged, "conflicts are their own state");
+    }
+
+    #[test]
+    fn porcelain_status_ignores_blank_and_malformed_lines() {
+        assert!(parse_porcelain("").is_empty());
+        assert!(parse_porcelain("\n\n").is_empty());
+        assert!(parse_porcelain("M").is_empty(), "too short to carry a path");
+    }
+
+
+    /// End-to-end against a REAL repository: a plain folder must report
+    /// "not a repository" (not an error), and a real repo must report its
+    /// branch and changes. The parser tests above cover the format; this one
+    /// covers the git invocation, the cwd, and the not-a-repo softening.
+    #[tokio::test]
+    async fn git_status_summary_handles_plain_folders_and_real_repos() {
+        let fixture = fixture();
+
+        // 1. Plain folder → quiet "not a repository", never an error.
+        let plain = fixture
+            .workspace
+            .git_status_summary("project")
+            .await
+            .expect("a non-repo must not error");
+        assert!(!plain.is_repository);
+        assert!(plain.changes.is_empty());
+
+        // 2. Real repo → branch + one modified file.
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&fixture.root)
+                .output()
+        };
+        if run(&["init"]).is_err() {
+            return; // git unavailable on this machine; the plain-folder case still ran
+        }
+        let _ = run(&["config", "user.email", "t@example.com"]);
+        let _ = run(&["config", "user.name", "T"]);
+        fs::write(fixture.root.join("tracked.txt"), "one\n").unwrap();
+        let _ = run(&["add", "tracked.txt"]);
+        let _ = run(&["commit", "-m", "init"]);
+        fs::write(fixture.root.join("tracked.txt"), "two\n").unwrap();
+        fs::write(fixture.root.join("fresh.txt"), "new\n").unwrap();
+
+        let status = fixture
+            .workspace
+            .git_status_summary("project")
+            .await
+            .expect("a real repo must report");
+        assert!(status.is_repository, "git init must be detected");
+        assert!(status.branch.is_some(), "a committed repo has a branch");
+        let paths: Vec<&str> = status.changes.iter().map(|c| c.path.as_str()).collect();
+        assert!(paths.contains(&"tracked.txt"), "modified file missing: {paths:?}");
+        assert!(paths.contains(&"fresh.txt"), "untracked file missing: {paths:?}");
+        assert!(
+            status.changes.iter().any(|c| c.path == "fresh.txt" && c.untracked),
+            "fresh.txt must be untracked"
+        );
+    }
+
+
+    /// The three cases `git diff` alone renders as an EMPTY panel — each one
+    /// a real user-visible bug ("I click the file and see nothing"):
+    ///   staged-only, untracked, and partially staged.
+    #[tokio::test]
+    async fn git_diff_shows_staged_and_untracked_files() {
+        let fixture = fixture();
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&fixture.root)
+                .output()
+        };
+        if run(&["init", "-q"]).is_err() {
+            return; // git unavailable
+        }
+        let _ = run(&["config", "user.email", "t@example.com"]);
+        let _ = run(&["config", "user.name", "T"]);
+
+        fs::write(fixture.root.join("staged.txt"), "one\n").unwrap();
+        let _ = run(&["add", "staged.txt"]);
+        let _ = run(&["commit", "-q", "-m", "init"]);
+
+        // Staged-only: the change is in the INDEX, the worktree matches it.
+        fs::write(fixture.root.join("staged.txt"), "one\nTWO\n").unwrap();
+        let _ = run(&["add", "staged.txt"]);
+        let staged = fixture
+            .workspace
+            .git_diff("project", Some("staged.txt"))
+            .await
+            .unwrap();
+        assert!(
+            staged.contains("+TWO"),
+            "a staged-only change must be visible; got {staged:?}"
+        );
+
+        // Untracked: git does not diff it at all, so the row must still show
+        // the whole file as an addition.
+        fs::write(fixture.root.join("fresh.txt"), "brand new\n").unwrap();
+        let untracked = fixture
+            .workspace
+            .git_diff("project", Some("fresh.txt"))
+            .await
+            .unwrap();
+        assert!(
+            untracked.contains("+brand new"),
+            "an untracked file must render as an addition; got {untracked:?}"
+        );
+
+        // Partially staged: BOTH halves belong in the answer.
+        fs::write(fixture.root.join("staged.txt"), "one\nTWO\nthree\n").unwrap();
+        let partial = fixture
+            .workspace
+            .git_diff("project", Some("staged.txt"))
+            .await
+            .unwrap();
+        assert!(partial.contains("+TWO"), "staged half present");
+        assert!(partial.contains("+three"), "worktree half present");
+    }
+
+
+    /// Counts must come from BOTH halves: a staged edit plus a later worktree
+    /// edit are different lines, and `--numstat` reports one side per call.
+    /// An untracked file has no diff at all, so its whole content counts.
+    #[tokio::test]
+    async fn git_status_summary_counts_added_and_removed_lines() {
+        let fixture = fixture();
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&fixture.root)
+                .output()
+        };
+        if run(&["init", "-q"]).is_err() {
+            return;
+        }
+        let _ = run(&["config", "user.email", "t@example.com"]);
+        let _ = run(&["config", "user.name", "T"]);
+        fs::write(fixture.root.join("f.txt"), "a\nb\nc\n").unwrap();
+        let _ = run(&["add", "f.txt"]);
+        let _ = run(&["commit", "-q", "-m", "init"]);
+
+        // Staged: replace 1 line with 1 line (+1 / -1).
+        fs::write(fixture.root.join("f.txt"), "a\nB\nc\n").unwrap();
+        let _ = run(&["add", "f.txt"]);
+        // Worktree: append 2 more lines on top of the staged state (+2 / -0).
+        fs::write(fixture.root.join("f.txt"), "a\nB\nc\nd\ne\n").unwrap();
+        // Untracked: 3 lines, all added.
+        fs::write(fixture.root.join("new.txt"), "x\ny\nz\n").unwrap();
+
+        let status = fixture.workspace.git_status_summary("project").await.unwrap();
+        let tracked = status.changes.iter().find(|c| c.path == "f.txt").unwrap();
+        assert_eq!(tracked.added, 3, "staged +1 plus worktree +2");
+        assert_eq!(tracked.removed, 1, "staged -1");
+
+        let fresh = status.changes.iter().find(|c| c.path == "new.txt").unwrap();
+        assert!(fresh.untracked);
+        assert_eq!(fresh.added, 3, "an untracked file counts its own lines");
+        assert_eq!(fresh.removed, 0);
+    }
+
+
+    /// A branch name from the UI must never reach git as an OPTION. The list
+    /// check is what makes that safe, so it is pinned here: an unknown name is
+    /// rejected before any git call, and a known one switches.
+    #[tokio::test]
+    async fn git_switch_branch_rejects_unknown_names_and_switches_known_ones() {
+        let fixture = fixture();
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&fixture.root)
+                .output()
+        };
+        if run(&["init", "-q"]).is_err() {
+            return;
+        }
+        let _ = run(&["config", "user.email", "t@example.com"]);
+        let _ = run(&["config", "user.name", "T"]);
+        fs::write(fixture.root.join("a.txt"), "a\n").unwrap();
+        let _ = run(&["add", "a.txt"]);
+        let _ = run(&["commit", "-q", "-m", "init"]);
+        let _ = run(&["branch", "feature/x"]);
+
+        // Unknown / option-shaped names are refused without invoking git.
+        assert!(fixture
+            .workspace
+            .git_switch_branch("project", "--orphan")
+            .await
+            .is_err());
+        assert!(fixture
+            .workspace
+            .git_switch_branch("project", "-f")
+            .await
+            .is_err());
+        assert!(fixture
+            .workspace
+            .git_switch_branch("project", "nope")
+            .await
+            .is_err());
+
+        // A real branch switches, and the status reflects it.
+        fixture
+            .workspace
+            .git_switch_branch("project", "feature/x")
+            .await
+            .expect("a listed branch must switch");
+        let status = fixture.workspace.git_status_summary("project").await.unwrap();
+        assert_eq!(status.branch.as_deref(), Some("feature/x"));
+        assert!(status.branches.iter().any(|b| b == "feature/x"));
+    }
+
 }

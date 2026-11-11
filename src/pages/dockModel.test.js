@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
   closed, activePanel, showPanel, togglePanel, closePanel,
-  shouldRedockTasks, openTaskCount,
+  shouldRedockTasks, openTaskCount, PANEL_KEYS,
 } from './dockModel.js';
+import { PANELS } from '../shell/registry.js';
 
 /**
  * The Tasks panel closed when a task was DELETED.
@@ -99,5 +100,30 @@ describe('tasks re-dock trigger', () => {
       { status: 'pending' }, { status: 'in_progress' },
       { status: 'completed' }, { status: 'cancelled' },
     ])).toBe(2);
+  });
+});
+
+// The regression this locks: adding a panel to the registry used to leave it
+// unreachable. `closed()` was a literal map, so showPanel('changes') rebuilt a
+// map WITHOUT that key — the rail rendered the button and the dock never
+// opened. Every registry panel must be a first-class dock key.
+describe('dock keys track the registry', () => {
+  it('every registered panel is a dock key', () => {
+    for (const panel of PANELS) {
+      expect(PANEL_KEYS).toContain(panel.name);
+      expect(closed()).toHaveProperty(panel.name);
+    }
+  });
+
+  it('showing any registered panel opens exactly that one', () => {
+    for (const panel of PANELS) {
+      const next = showPanel(closed(), panel.name);
+      expect(activePanel(next)).toBe(panel.name);
+    }
+  });
+
+  it('has no keys the registry does not declare', () => {
+    const registered = new Set(PANELS.map(p => p.name));
+    for (const key of Object.keys(closed())) expect(registered.has(key)).toBe(true);
   });
 });

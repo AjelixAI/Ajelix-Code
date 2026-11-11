@@ -44,6 +44,7 @@ pub async fn app_bootstrap(state: State<'_, HostedState>) -> CommandResult<Boots
             projects,
             active_project,
             active_chat,
+            workspace: state.products.workspace(),
         })
     })
     .await
@@ -157,18 +158,13 @@ pub async fn project_delete(id: String, state: State<'_, HostedState>) -> Comman
 }
 
 #[tauri::command]
-pub async fn project_create_named(
-    name: String,
+pub async fn project_open_folder(
+    path: String,
     state: State<'_, HostedState>,
 ) -> CommandResult<Project> {
-    let path = default_project_directory(&name).map_err(|e| e.to_string())?;
-    open_project(
-        state.inner().clone(),
-        path.to_string_lossy().into_owned(),
-        Some(name),
-        true,
-    )
-    .await
+    // Opening an EXISTING folder as a project. `create: false` keeps a typo or
+    // a deleted folder from silently materializing an empty project.
+    open_project(state.inner().clone(), path, None, false).await
 }
 
 #[tauri::command]
@@ -429,6 +425,35 @@ pub async fn git_status(
 }
 
 #[tauri::command]
+pub async fn git_status_summary(
+    project_id: String,
+    state: State<'_, HostedState>,
+) -> CommandResult<crate::workspace::GitStatus> {
+    state
+        .workspace
+        .git_status_summary(&project_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn git_switch_branch(
+    project_id: String,
+    branch: String,
+    app: AppHandle,
+    state: State<'_, HostedState>,
+) -> CommandResult<()> {
+    state
+        .workspace
+        .git_switch_branch(&project_id, &branch)
+        .await
+        .map_err(|e| e.to_string())?;
+    // The working tree changed wholesale — tell the file panel to reload.
+    product_changed(&app, "files", None);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn git_diff(
     project_id: String,
     path: Option<String>,
@@ -603,6 +628,23 @@ pub async fn playbook_delete(
 }
 
 #[tauri::command]
+pub async fn workspace_get(
+    state: State<'_, HostedState>,
+) -> CommandResult<crate::models::Workspace> {
+    let state = state.inner().clone();
+    blocking(move || Ok(state.products.workspace())).await
+}
+
+#[tauri::command]
+pub async fn workspace_save(
+    workspace: crate::models::Workspace,
+    state: State<'_, HostedState>,
+) -> CommandResult<crate::models::Workspace> {
+    let state = state.inner().clone();
+    blocking(move || state.products.save_workspace(workspace)).await
+}
+
+#[tauri::command]
 pub async fn knowledge_list(state: State<'_, HostedState>) -> CommandResult<Vec<KnowledgeBase>> {
     let state = state.inner().clone();
     blocking(move || state.products.knowledge()).await
@@ -768,33 +810,6 @@ pub async fn submit_tool_result(
         .engine
         .submit_tool_result(request)
         .map_err(|e| e.to_string())
-}
-
-fn default_project_directory(name: &str) -> Result<PathBuf> {
-    let slug: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .split('-')
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    let slug = if slug.is_empty() {
-        "default-project".to_owned()
-    } else {
-        slug
-    };
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    Ok(home.join("Documents").join("Ajelix Projects").join(slug))
 }
 
 fn task_path(state: &AppState, chat_id: &str) -> Result<PathBuf> {

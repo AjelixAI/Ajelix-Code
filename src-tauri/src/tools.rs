@@ -1,17 +1,17 @@
 use crate::error::{error, Result};
 use crate::process::{self, ProcessOutput};
-use crate::workspace::{SearchMatch, Workspace};
+use crate::workspace::{FileTree, SearchMatch};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct LocalTools {
-    workspace: Arc<Workspace>,
+    workspace: Arc<FileTree>,
 }
 
 impl LocalTools {
-    pub fn new(workspace: Arc<Workspace>) -> Self {
+    pub fn new(workspace: Arc<FileTree>) -> Self {
         Self { workspace }
     }
 

@@ -5,14 +5,14 @@ use crate::mcp::McpService;
 use crate::products::ProductStore;
 use crate::secrets::KeyringSecrets;
 use crate::storage::Storage;
-use crate::workspace::Workspace;
+use crate::workspace::FileTree;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct AppState {
     pub storage: Arc<Storage>,
     pub products: ProductStore,
-    pub workspace: Arc<Workspace>,
+    pub workspace: Arc<FileTree>,
     pub mcp: McpService,
     pub auth: Arc<AuthManager>,
     pub engine: EngineHost,
@@ -22,7 +22,7 @@ impl AppState {
     pub fn new(data_dir: PathBuf) -> Result<Self> {
         let storage = Arc::new(Storage::new(data_dir)?);
         let products = ProductStore::new(storage.clone());
-        let workspace = Arc::new(Workspace::new(storage.clone()));
+        let workspace = Arc::new(FileTree::new(storage.clone()));
         let mcp = McpService::new(Arc::new(KeyringSecrets));
         let auth = Arc::new(AuthManager::new(storage.root().to_path_buf()));
         let engine = EngineHost::new(

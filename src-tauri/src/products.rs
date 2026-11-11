@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+/// The single workspace every product belongs to until multiple workspaces
+/// exist. Kept as a constant (not a setting) so the storage layout is stable:
+/// `workspaces/<id>/<product>`.
+pub const DEFAULT_WORKSPACE_ID: &str = "default";
+
 #[derive(Clone)]
 pub struct ProductStore {
     storage: Arc<Storage>,
@@ -24,8 +29,60 @@ impl ProductStore {
         }
     }
 
+    /// The root that owns every product (agents, skills, playbooks, knowledge,
+    /// MCP). Products are scoped to a WORKSPACE, not to a project folder: a
+    /// project is where code lives, a workspace is what the agent knows.
+    fn workspace_root(&self) -> PathBuf {
+        self.storage
+            .root()
+            .join("workspaces")
+            .join(DEFAULT_WORKSPACE_ID)
+    }
+
+    /// The workspace's own record: name + workspace-wide instructions. Stored
+    /// beside the products it owns so the two can never drift apart.
+    pub fn workspace(&self) -> crate::models::Workspace {
+        let path = self.workspace_root().join("workspace.json");
+        let now = Utc::now().to_rfc3339();
+        let mut item: crate::models::Workspace = Storage::read_json(&path, MAX_PRODUCT_BYTES)
+            .unwrap_or_else(|_| crate::models::Workspace {
+                id: DEFAULT_WORKSPACE_ID.to_owned(),
+                name: "Personal".to_owned(),
+                instructions: String::new(),
+                created_at: now.clone(),
+                updated_at: now,
+                extra: Default::default(),
+            });
+        // A record written before the layout changed must still report the
+        // canonical id — the storage path is keyed on it.
+        item.id = DEFAULT_WORKSPACE_ID.to_owned();
+        item
+    }
+
+    pub fn save_workspace(
+        &self,
+        mut item: crate::models::Workspace,
+    ) -> Result<crate::models::Workspace> {
+        ensure_content_size(&item.instructions)?;
+        let current = self.workspace();
+        item.id = DEFAULT_WORKSPACE_ID.to_owned();
+        item.name = if item.name.trim().is_empty() {
+            current.name
+        } else {
+            item.name.trim().to_owned()
+        };
+        item.created_at = if current.created_at.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            current.created_at
+        };
+        item.updated_at = Utc::now().to_rfc3339();
+        Storage::write_json(&self.workspace_root().join("workspace.json"), &item)?;
+        Ok(item)
+    }
+
     pub fn skills(&self) -> Result<Vec<Skill>> {
-        let directory = self.storage.root().join("skills");
+        let directory = self.workspace_root().join("skills");
         let mut items = Vec::new();
         for path in directories(&directory)? {
             let mut item: Skill = read_metadata(&path.join("metadata.json"))?;
@@ -71,7 +128,7 @@ impl ProductStore {
             &mut item.created_at,
             &mut item.updated_at,
         )?;
-        let directory = self.storage.root().join("skills").join(&item.id);
+        let directory = self.workspace_root().join("skills").join(&item.id);
         if item.created_at.is_empty() {
             item.created_at = existing_created_at::<Skill>(&directory.join("metadata.json"))
                 .unwrap_or_else(|| item.updated_at.clone());
@@ -82,11 +139,11 @@ impl ProductStore {
     }
 
     pub fn delete_skill(&self, id: &str) -> Result<()> {
-        delete_directory(&self.storage.root().join("skills"), id)
+        delete_directory(&self.workspace_root().join("skills"), id)
     }
 
     pub fn agents(&self) -> Result<Vec<AgentDefinition>> {
-        let mut items = json_files::<AgentDefinition>(&self.storage.root().join("agents"))?;
+        let mut items = json_files::<AgentDefinition>(&self.workspace_root().join("agents"))?;
         items.sort_by_key(|item| item.name.to_lowercase());
         Ok(items)
     }
@@ -98,11 +155,7 @@ impl ProductStore {
             &mut item.created_at,
             &mut item.updated_at,
         )?;
-        let path = self
-            .storage
-            .root()
-            .join("agents")
-            .join(format!("{}.json", item.id));
+        let path = self.workspace_root().join("agents").join(format!("{}.json", item.id));
         if item.created_at.is_empty() {
             item.created_at = existing_created_at::<AgentDefinition>(&path)
                 .unwrap_or_else(|| item.updated_at.clone());
@@ -112,11 +165,11 @@ impl ProductStore {
     }
 
     pub fn delete_agent(&self, id: &str) -> Result<()> {
-        delete_file(&self.storage.root().join("agents"), id, "json")
+        delete_file(&self.workspace_root().join("agents"), id, "json")
     }
 
     pub fn mcp(&self) -> Result<Vec<McpManifest>> {
-        let path = self.storage.root().join("mcp.json");
+        let path = self.workspace_root().join("mcp.json");
         if !path.exists() {
             return Ok(Vec::new());
         }
@@ -135,7 +188,7 @@ impl ProductStore {
             &mut item.updated_at,
         )?;
         validate_mcp(&item)?;
-        let path = self.storage.root().join("mcp.json");
+        let path = self.workspace_root().join("mcp.json");
         let mut items = self.mcp()?;
         if let Some(existing) = items.iter().find(|existing| existing.id == item.id) {
             if item.created_at.is_empty() {
@@ -159,7 +212,7 @@ impl ProductStore {
             .lock()
             .map_err(|_| error("MCP registry lock is poisoned"))?;
         validate_id(id)?;
-        let path = self.storage.root().join("mcp.json");
+        let path = self.workspace_root().join("mcp.json");
         let mut items = self.mcp()?;
         let old_len = items.len();
         items.retain(|item| item.id != id);
@@ -170,7 +223,7 @@ impl ProductStore {
     }
 
     pub fn playbooks(&self) -> Result<Vec<Playbook>> {
-        let directory = self.storage.root().join("playbooks");
+        let directory = self.workspace_root().join("playbooks");
         let mut items = Vec::new();
         for path in files_with_extension(&directory, "md")? {
             let metadata_path = path.with_extension("json");
@@ -190,7 +243,7 @@ impl ProductStore {
             &mut item.created_at,
             &mut item.updated_at,
         )?;
-        let directory = self.storage.root().join("playbooks");
+        let directory = self.workspace_root().join("playbooks");
         let metadata_path = directory.join(format!("{}.json", item.id));
         if item.created_at.is_empty() {
             item.created_at = existing_created_at::<Playbook>(&metadata_path)
@@ -206,7 +259,7 @@ impl ProductStore {
 
     pub fn delete_playbook(&self, id: &str) -> Result<()> {
         validate_id(id)?;
-        let directory = self.storage.root().join("playbooks");
+        let directory = self.workspace_root().join("playbooks");
         let path = directory.join(format!("{id}.md"));
         if !path.exists() {
             return Err(error("playbook not found"));
@@ -220,7 +273,7 @@ impl ProductStore {
     }
 
     pub fn knowledge(&self) -> Result<Vec<KnowledgeBase>> {
-        let directory = self.storage.root().join("knowledge");
+        let directory = self.workspace_root().join("knowledge");
         let mut items = Vec::new();
         for path in directories(&directory)? {
             let mut item: KnowledgeBase = read_metadata(&path.join("metadata.json"))?;
@@ -239,7 +292,7 @@ impl ProductStore {
             &mut item.created_at,
             &mut item.updated_at,
         )?;
-        let directory = self.storage.root().join("knowledge").join(&item.id);
+        let directory = self.workspace_root().join("knowledge").join(&item.id);
         if item.created_at.is_empty() {
             item.created_at =
                 existing_created_at::<KnowledgeBase>(&directory.join("metadata.json"))
@@ -251,7 +304,7 @@ impl ProductStore {
     }
 
     pub fn delete_knowledge(&self, id: &str) -> Result<()> {
-        delete_directory(&self.storage.root().join("knowledge"), id)
+        delete_directory(&self.workspace_root().join("knowledge"), id)
     }
 }
 
@@ -576,7 +629,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.mcp().unwrap(), vec![item]);
-        let raw = fs::read_to_string(store.storage.root().join("mcp.json")).unwrap();
+        let raw = fs::read_to_string(store.workspace_root().join("mcp.json")).unwrap();
         assert!(raw.contains("secretRef"));
         assert!(!raw.contains("actual-secret"));
         store.delete_mcp("local").unwrap();
@@ -602,5 +655,87 @@ mod tests {
             rejected.is_err(),
             "an inline credential must still be rejected"
         );
+    }
+
+    /// Products belong to the WORKSPACE, not to the app-data root. If they ever
+    /// drift back to the root, a second workspace would silently share the
+    /// first one's agents — and the migration below would re-run on top of a
+    /// live layout.
+    #[test]
+    fn products_live_under_the_workspace_root() {
+        let (temp, store) = store();
+        let workspace = temp
+            .path()
+            .join("app-data")
+            .join("workspaces")
+            .join(DEFAULT_WORKSPACE_ID);
+        assert_eq!(store.workspace_root(), workspace);
+
+        store
+            .save_agent(AgentDefinition {
+                id: String::new(),
+                name: "Scoped".into(),
+                description: String::new(),
+                instructions: String::new(),
+                model: None,
+                skill_ids: vec![],
+                mcp_ids: vec![],
+                playbook_ids: vec![],
+                tools: None,
+                enabled: true,
+                created_at: String::new(),
+                updated_at: String::new(),
+                extra: JsonObject::new(),
+            })
+            .unwrap();
+        assert!(workspace.join("agents").is_dir());
+        assert!(!temp.path().join("app-data").join("agents").exists());
+    }
+
+    /// An install from before the workspace split keeps its products: the old
+    /// flat folders are moved into the default workspace exactly once.
+    #[test]
+    fn legacy_flat_products_migrate_into_the_default_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("app-data");
+        let legacy_agents = root.join("agents");
+        std::fs::create_dir_all(&legacy_agents).unwrap();
+        std::fs::write(
+            legacy_agents.join("kept.json"),
+            r#"{"id":"kept","name":"Kept","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("skills")).unwrap();
+        std::fs::write(root.join("mcp.json"), "[]").unwrap();
+
+        let storage = Arc::new(Storage::new(root.clone()).unwrap());
+        let store = ProductStore::new(storage);
+
+        let agents = store.agents().unwrap();
+        assert_eq!(agents.len(), 1, "the pre-split agent must survive");
+        assert_eq!(agents[0].name, "Kept");
+        assert!(store.workspace_root().join("mcp.json").exists());
+        assert!(!root.join("agents").exists(), "the flat layout is gone");
+    }
+
+    #[test]
+    fn workspace_record_keeps_its_id_and_name() {
+        let (_temp, store) = store();
+        let saved = store
+            .save_workspace(crate::models::Workspace {
+                id: "ignored".into(),
+                name: "  Engineering  ".into(),
+                instructions: "Prefer Rust.".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                extra: Default::default(),
+            })
+            .unwrap();
+        assert_eq!(saved.id, DEFAULT_WORKSPACE_ID, "the storage path is keyed on the id");
+        assert_eq!(saved.name, "Engineering");
+
+        let reloaded = store.workspace();
+        assert_eq!(reloaded.name, "Engineering");
+        assert_eq!(reloaded.instructions, "Prefer Rust.");
     }
 }

@@ -30,9 +30,7 @@ export const useSessionStore = defineStore('session', () => {
         user.value = null;
         status.value = 'unauthed';
       }
-      if (!workspaces.value.length) {
-        workspaces.value = [{ id: 'local', name: 'Personal', isDefault: true, isPrivate: true, myAction: 'manage' }];
-      }
+      await loadWorkspaces();
     } catch {
       status.value = 'error';
     }
@@ -52,6 +50,25 @@ export const useSessionStore = defineStore('session', () => {
 
   async function loadOrgs() {
     orgsLoaded.value = true;
+  }
+
+  /** Workspaces are instruction scopes owned by the native host (name +
+   * instructions today, with agents/skills/playbooks stored under the same
+   * workspace root). The store keeps its Cloud Chat shape for consumers. */
+  async function loadWorkspaces() {
+    try {
+      const rows = await invoke('workspace_get');
+      if (rows) {
+        workspaces.value = [{
+          id: rows.id, name: rows.name, instructions: rows.instructions || '',
+          isDefault: true, isPrivate: true, myAction: 'manage',
+        }];
+        currentWorkspaceId.value = rows.id;
+      }
+    } catch {
+      // A failed read must not blank the shell; the switcher hides itself when
+      // the list is empty.
+    }
   }
 
   async function switchOrg(orgId) {
@@ -80,6 +97,7 @@ export const useSessionStore = defineStore('session', () => {
     status, user, init, retry, logout,
     orgs, currentOrgId, orgsLoaded, switching, loadOrgs, switchOrg,
     workspaces, currentWorkspaceId, activeWorkspace, canCreateWorkspace,
+    loadWorkspaces,
     switchWorkspace, switchingWs,
   };
 });

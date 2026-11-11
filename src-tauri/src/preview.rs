@@ -1,12 +1,12 @@
 //! Isolated native workspace-app previews.
 //!
 //! The preview window has no Tauri capabilities. Its custom protocol resolves
-//! every request through Workspace, so URL paths receive the same traversal
+//! every request through FileTree, so URL paths receive the same traversal
 //! and symlink confinement checks as the rest of the desktop host.
 
 use crate::error::{error, Result};
 use crate::state::AppState;
-use crate::workspace::Workspace;
+use crate::workspace::FileTree;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -105,7 +105,7 @@ fn request_path(uri: &Uri) -> Result<(String, String)> {
     Ok((project_id, relative))
 }
 
-pub fn serve(workspace: &Workspace, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+pub fn serve(workspace: &FileTree, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return failure(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -264,7 +264,7 @@ mod tests {
 
     struct Fixture {
         _temp: TempDir,
-        workspace: Workspace,
+        workspace: FileTree,
     }
 
     fn fixture() -> Fixture {
@@ -295,7 +295,7 @@ mod tests {
         fs::write(root.join("outside.txt"), "not part of the workspace").unwrap();
         Fixture {
             _temp: temp,
-            workspace: Workspace::new(storage),
+            workspace: FileTree::new(storage),
         }
     }
 

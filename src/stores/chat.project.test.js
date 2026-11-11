@@ -53,6 +53,6 @@ describe('project selection', () => {
     };
     store.switchProject(gpuProject);
     await new Promise(resolve => setTimeout(resolve, 20));
-    expect(calls).toContainEqual({ command: 'project_open', args: { path: '/gpu' } });
+    expect(calls).toContainEqual({ command: 'project_open_folder', args: { path: '/gpu' } });
   });
 });

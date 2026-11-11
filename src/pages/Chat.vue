@@ -29,7 +29,7 @@ import { persisted, keyedPersisted } from '../utils/persist.js';
 import { useChatStore } from '../stores/chat.js';
 import {
   showPanel as dockShow, togglePanel as dockToggle, closePanel as dockClose,
-  shouldRedockTasks, openTaskCount,
+  shouldRedockTasks, openTaskCount, PANEL_KEYS,
 } from './dockModel.js';
 import ChatComposer from '../components/ChatComposer.vue';
 import ChatConversation from '../components/ChatConversation.vue';
@@ -73,22 +73,16 @@ watch(() => chat.error, (msg) => {
 //    old multi-open layout); the shell gets ONE activePanel derived from
 //    them. The shell forwards rail/topnav/panel requests up here via
 //    panel-toggle; the host owns the exclusive outcome. ──
-const uiPrefs = persisted('aj.docks', { filesOpen: false, tasksOpen: false, skillsOpen: false, playbooksOpen: false, knowledgebasesOpen: false, mcpOpen: false, agentsOpen: false, leftOpen: true });
-const docks = ref({
-  files: uiPrefs.value.filesOpen === true,
-  tasks: uiPrefs.value.tasksOpen === true,
-  skills: uiPrefs.value.skillsOpen === true,
-  playbooks: uiPrefs.value.playbooksOpen === true,
-  knowledge: uiPrefs.value.knowledgebasesOpen === true,
-  mcp: uiPrefs.value.mcpOpen === true,
-  agents: uiPrefs.value.agentsOpen === true,
-});
+// Panel keys derive from the registry (dockModel.PANEL_KEYS). The persisted
+// shape keeps its legacy `<key>Open` names so existing installs keep their
+// layout; `knowledge` persists as `knowledgebasesOpen` (historical name).
+const prefKey = (key) => (key === 'knowledge' ? 'knowledgebasesOpen' : key + 'Open');
+const uiPrefs = persisted('aj.docks', { filesOpen: false, tasksOpen: false, skillsOpen: false, playbooksOpen: false, knowledgebasesOpen: false, mcpOpen: false, agentsOpen: false, changesOpen: false, leftOpen: true });
+const docks = ref(Object.fromEntries(PANEL_KEYS.map(key => [key, uiPrefs.value[prefKey(key)] === true])));
 watch(docks, (d) => {
   uiPrefs.value = {
     ...uiPrefs.value,
-    filesOpen: d.files, tasksOpen: d.tasks, skillsOpen: d.skills,
-    playbooksOpen: d.playbooks, knowledgebasesOpen: d.knowledge,
-    mcpOpen: d.mcp, agentsOpen: d.agents,
+    ...Object.fromEntries(PANEL_KEYS.map(key => [prefKey(key), d[key] === true])),
   };
 }, { deep: true });
 
@@ -96,7 +90,7 @@ watch(docks, (d) => {
 //    of 'what this workspace is for'. One shard per project under
 //    aj.docks.project.<id>; the GLOBAL aj.docks stays the fallback for
 //    no-project sessions. Project switches hydrate that shard. ──
-const projectDocks = keyedPersisted('aj.docks.project.', { files: null, tasks: null, skills: null, playbooks: null, knowledge: null, mcp: null, agents: null });
+const projectDocks = keyedPersisted('aj.docks.project.', Object.fromEntries(PANEL_KEYS.map(key => [key, null])));
 function restoreProjectDocks(pid) {
   projectDocks.use(pid);
   const d = projectDocks.state.value;
@@ -117,20 +111,12 @@ watch(docks, (d) => {
 
 // ── Responsive mode switches (semantics preserved): mobile closes
 //    everything; desktop restores the persisted prefs. ──
-const CLOSED_DOCKS = { files: false, tasks: false, skills: false, playbooks: false, knowledge: false, mcp: false, agents: false };
+const CLOSED_DOCKS = Object.fromEntries(PANEL_KEYS.map(key => [key, false]));
 watch(isMobile, (mobile) => {
   if (mobile) {
     docks.value = { ...CLOSED_DOCKS };
   } else {
-    docks.value = {
-      files: uiPrefs.value.filesOpen === true,
-      tasks: uiPrefs.value.tasksOpen === true,
-      skills: uiPrefs.value.skillsOpen === true,
-      playbooks: uiPrefs.value.playbooksOpen === true,
-      knowledge: uiPrefs.value.knowledgebasesOpen === true,
-      mcp: uiPrefs.value.mcpOpen === true,
-      agents: uiPrefs.value.agentsOpen === true,
-    };
+    docks.value = Object.fromEntries(PANEL_KEYS.map(key => [key, uiPrefs.value[prefKey(key)] === true]));
   }
 });
 // First-paint mobile: same closure without waiting for a transition.
@@ -139,8 +125,7 @@ if (isMobile.value) docks.value = { ...CLOSED_DOCKS };
 // ── Exclusive dock derivation: the shell needs ONE name. Registry order
 //    decides ties (only reachable when storage carries legacy multi-open
 //    state — the exclusive writes below then normalize it). ──
-const REGISTRY_ORDER = ['files', 'tasks', 'skills', 'playbooks', 'knowledge', 'mcp', 'agents'];
-const activePanel = computed(() => REGISTRY_ORDER.find(k => docks.value[k]) || null);
+const activePanel = computed(() => PANEL_KEYS.find(k => docks.value[k]) || null);
 // ── Exclusive dock writes: THREE intents, kept apart ──
 //
 // These used to be one function, and that conflation was a bug: `openPanel`
@@ -299,11 +284,13 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
             <div class="hero-ring hero-ring--inner"></div>
             <img src="../assets/ajelix-logo-icon.png" alt="logo-icon" class="hero-logo-img" />
           </div>
-          <h1 class="hero-title">Get work done with AjelixCode</h1>
-          <p class="hero-privacy">
-            All chats and data are private.
-            <a href="https://ajelix.com/legal/security/" target="_blank" rel="noopener" class="hero-link">See how Ajelix protects your data</a>.
-          </p>
+          <!-- Wordmark leads at display size; the question follows. No name:
+               the identity provider's claims are not worth a round trip for
+               a salutation. -->
+          <div class="hero-lockup">
+            <p class="hero-wordmark">Ajelix<span class="hero-wordmark-code">Code</span></p>
+            <h1 class="hero-title">What are we building today?</h1>
+          </div>
           <div class="hero-composer">
             <ChatComposer ref="landingComposer" />
           </div>
@@ -359,24 +346,42 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
 .hero-ring--outer { animation: heroRingIn .4s ease-out both; }
 .hero-ring--inner { animation: heroRingIn .5s ease-out .1s both; }
 .hero-logo-img { animation: heroRingIn .4s ease-out .15s both; }
+/* The wordmark leads at display size; "Code" keeps the Iosevka italic. */
+.hero-wordmark {
+  margin: 0 0 -4px;
+  font-size: 40px; line-height: 1.1; font-weight: 600;
+  letter-spacing: -.025em; color: var(--ws-ink);
+  text-align: center; white-space: nowrap;
+}
+.hero-wordmark-code {
+  font-family: 'Iosevka Code', var(--ws-font-mono);
+  font-style: italic; font-weight: 400;
+  letter-spacing: -.005em;
+  padding-left: .10em;
+  font-size: 1em;
+}
+/* Brand + question read as ONE typographic lockup: the question sits tight
+   under the wordmark (not centred between it and the composer, which left it
+   floating), and carries enough weight to be read rather than skimmed past. */
+.hero-lockup {
+  display: flex; flex-direction: column; align-items: center;
+  gap: 10px; margin-bottom: 8px;
+}
 .hero-title {
   margin: 0;
-  font-size: var(--ws-fs-28); line-height: 1.18; font-weight: 600;
-  color: var(--ws-ink); letter-spacing: -.01em;
+  font-size: 19px; line-height: 1.4; font-weight: 500;
+  /* Ink at 72%: present, but never competing with the wordmark above it. */
+  color: color-mix(in srgb, var(--ws-ink) 72%, transparent);
+  letter-spacing: -.01em;
   text-align: center;
-  text-wrap: balance;  /* natural wrap; balanced 2 rows only when narrow */
-  max-width: 30ch;     /* keeps desktop to one comfortable line */
+  text-wrap: balance;
+  max-width: 34ch;
 }
-.hero-privacy {
-  margin: -4px 0 4px;
-  font-size: var(--ws-fs-13); color: var(--ws-muted); text-align: center;
-}
-.hero-link { color: var(--ws-primary); font-weight: 500; text-decoration: none; }
-.hero-link:hover { color: var(--ws-primary-hover); text-decoration: underline; }
 .hero-composer { width: 100%; }
 
 @media (max-width: 640px) {
-  .hero-title { font-size: var(--ws-fs-22); }
+  .hero-title { font-size: var(--ws-fs-16); }
+  .hero-wordmark { font-size: 32px; }
   .hero-logo { width: 48px; height: 48px; }
 }
 @media (prefers-reduced-motion: reduce) {

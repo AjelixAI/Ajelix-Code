@@ -18,20 +18,25 @@
 // two panels can never be open at once (which also normalizes legacy storage
 // that carried multi-open state).
 
+// The panel names come from the REGISTRY, not a literal. They used to be
+// hardcoded here AND in Chat.vue AND in the persisted-prefs shape — so adding
+// a panel (Changes) left it unreachable: the rail rendered it, the toggle
+// rebuilt a map without that key, and the dock never opened. One source now.
+import { PANELS } from '../shell/registry.js';
+
+/** Every panel key the dock system knows about. */
+export const PANEL_KEYS = Object.freeze(PANELS.map(p => p.name));
+
 /** Every panel closed. The shape every write rebuilds from. */
 export function closed() {
-  return {
-    files: false, tasks: false, skills: false,
-    playbooks: false, knowledge: false, mcp: false, agents: false,
-  };
+  return Object.fromEntries(PANEL_KEYS.map(key => [key, false]));
 }
 
 /** The one docked panel's registry name, or null. */
 export function activePanel(docks) {
   // Registry order decides ties; only reachable from legacy multi-open state,
   // and every write below normalizes it away.
-  const order = ['files', 'tasks', 'skills', 'playbooks', 'knowledge', 'mcp', 'agents'];
-  return order.find(k => docks?.[k]) || null;
+  return PANEL_KEYS.find(k => docks?.[k]) || null;
 }
 
 /** Idempotent open. Passing no name is a NO-OP, never a close. */

@@ -5,7 +5,7 @@ import PromptLibraryPanel from './PromptLibraryPanel.vue';
 import { useRealtimeSpeech } from '../composables/useRealtimeSpeech.js';
 import MicEqualizer from './MicEqualizer.vue';
 import { useToast } from 'primevue/usetoast';
-import { WsIcon, WsIconButton } from '../ui';
+import { WsIcon, WsIconButton, WsMenu, WsMenuItem } from '../ui';
 import FileAttachmentChip from './FileAttachmentChip.vue';
 import { keyedPersisted } from '../utils/persist.js';
 
@@ -68,12 +68,22 @@ const composerStyle = computed(() => kbOffset.value ? { transform: `translateY(-
 // 'off' sends reasoning_effort=disable upstream (explicit reasoning kill
 // switch — each provider maps it to its own thinking-off); null = default.
 const effortAvailable = computed(() => (chat.modelCatalog || []).some((m) => m.id === chat.model && m.effortSwitchable));
-const EFFORT_CYCLE = [null, 'off', 'low', 'high', 'max'];
-function cycleEffort() {
-  const i = EFFORT_CYCLE.indexOf(chat.reasoningEffort ?? null);
-  chat.reasoningEffort = EFFORT_CYCLE[(i + 1) % EFFORT_CYCLE.length];
-}
-const effortLabel = computed(() => chat.reasoningEffort ? `Effort: ${chat.reasoningEffort}` : 'Effort: default');
+// A MENU, not a cycle button: cycling forced a click-through of every value to
+// reach one, and the label never showed what else was available.
+const EFFORT_OPTIONS = [
+  { value: null, label: 'Default', hint: 'Model decides' },
+  { value: 'off', label: 'Off', hint: 'No reasoning' },
+  { value: 'low', label: 'Low', hint: 'Fastest' },
+  { value: 'medium', label: 'Medium', hint: 'Balanced' },
+  { value: 'high', label: 'High', hint: 'More careful' },
+  { value: 'max', label: 'Max', hint: 'Slowest, deepest' },
+];
+function setEffort(value) { chat.reasoningEffort = value; }
+const effortLabel = computed(() => {
+  const found = EFFORT_OPTIONS.find((o) => o.value === (chat.reasoningEffort ?? null));
+  return found ? found.label : String(chat.reasoningEffort);
+});
+const effortIsDefault = computed(() => !chat.reasoningEffort);
 const sending = ref(false);
 // Dictation: MediaRecorder → /api/speech/transcribe → text lands in the
 // composer. Toasts report failures; the mic button itself flips state.
@@ -367,7 +377,7 @@ defineExpose({ focusComposer });
           :id="composerId"
           :value="text"
           rows="1"
-          placeholder="Ask anything"
+          placeholder="Let's start coding"
           aria-label="Message the agent"
           class="ws-prompt-area"
           :disabled="disabled"
@@ -393,17 +403,34 @@ defineExpose({ focusComposer });
                   @click="openPrompts($event)">
             <WsIcon name="comment" :size="14" aria-hidden="true" />
           </button>
-          <!-- Reasoning effort: only for effort-switchable models
-               (o-series/gpt-5). The sliders glyph + live label cycles
-               null → off → low → high → max. -->
-          <button v-if="effortAvailable" type="button" @click="cycleEffort"
-                  class="ws-tool-btn ws-effort"
-                  :class="chat.reasoningEffort ? 'ws-effort--on' : ''"
-                  :title="effortLabel" :aria-label="effortLabel"
-                  :aria-pressed="chat.reasoningEffort ? 'true' : 'false'">
-            <WsIcon name="sliders-h" :size="14" />
-            <span class="ws-effort-label">{{ chat.reasoningEffort || 'default' }}</span>
-          </button>
+          <!-- Reasoning effort: a WORD, not an icon button. The neighbouring
+               controls are 28px glyph targets; a labelled pill with a glyph and
+               a caret read as a third control type in a row that has one.
+               Only effort-switchable models (o-series/gpt-5) show it. -->
+          <WsMenu v-if="effortAvailable" align="left">
+            <template #trigger="{ toggle: tgl, open: mo }">
+              <button type="button" @click="tgl"
+                      class="ws-effort"
+                      :class="!effortIsDefault ? 'ws-effort--on' : ''"
+                      :aria-expanded="mo"
+                      :title="`Reasoning effort: ${effortLabel}`"
+                      aria-label="Reasoning effort">
+                {{ effortLabel }}
+              </button>
+            </template>
+            <template #default="{ close }">
+              <WsMenuItem v-for="opt in EFFORT_OPTIONS" :key="opt.label"
+                          @click="close(); setEffort(opt.value)">
+                <span class="ws-effort-opt">
+                  <span class="ws-effort-opt-label">{{ opt.label }}</span>
+                  <span class="ws-effort-opt-hint">{{ opt.hint }}</span>
+                </span>
+                <template #trailing>
+                  <WsIcon v-if="(chat.reasoningEffort ?? null) === opt.value" name="check" :size="12" />
+                </template>
+              </WsMenuItem>
+            </template>
+          </WsMenu>
         </div>
 
         <div class="ws-actions-group">
@@ -531,11 +558,25 @@ defineExpose({ focusComposer });
 .ws-iconbtn-label:active,
 .ws-tool-btn:active { transform: scale(.94); }
 
-/* Reasoning effort: glyph + live cycle label. On: primary tint. */
-.ws-effort { width: auto; padding: 0 6px 0 7px; gap: 4px; font-size: var(--ws-fs-11); font-weight: 500; }
-.ws-effort--on { background: var(--ws-primary-light); color: var(--ws-primary); }
-.ws-effort--on:hover { background: var(--ws-primary-light); color: var(--ws-primary-hover); }
-.ws-effort-label { text-transform: none; letter-spacing: 0; }
+/* Reasoning effort: a quiet text control that sits in the same row as the
+   28px glyph buttons without competing with them — no icon, no border, no
+   fill until it carries a non-default value. */
+.ws-effort {
+  height: 28px; padding: 0 8px; flex: none;
+  border: 0; border-radius: var(--ws-radius-md); background: none;
+  display: inline-flex; align-items: center;
+  font-family: inherit; font-size: var(--ws-fs-12); font-weight: 500;
+  color: var(--ws-muted); cursor: pointer; white-space: nowrap;
+  transition: background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease;
+}
+.ws-effort:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+/* Non-default is the only state that earns colour: it means "this run differs". */
+.ws-effort--on { color: var(--ws-primary); background: var(--ws-primary-light); }
+.ws-effort--on:hover { color: var(--ws-primary-hover); background: var(--ws-primary-light); }
+/* Menu rows: value on the left, what it costs on the right. */
+.ws-effort-opt { display: inline-flex; align-items: baseline; gap: 8px; }
+.ws-effort-opt-label { font-weight: 500; }
+.ws-effort-opt-hint { font-size: var(--ws-fs-11); color: var(--ws-muted); }
 @media (hover: none) {
   .ws-iconbtn-label, .ws-tool-btn { width: 36px; height: 36px; }
 }

@@ -16,11 +16,11 @@
 //! read-modify-write cycles are serialized process-wide.
 //!
 //! Constructors take [`HostedCapabilityConfig`] plus the local dependencies
-//! (`Arc<Workspace>`, `Arc<Storage>`) so the host owns wiring.
+//! (`Arc<FileTree>`, `Arc<Storage>`) so the host owns wiring.
 
 use crate::error::{error, Result as AppResult};
 use crate::storage::Storage;
-use crate::workspace::Workspace;
+use crate::workspace::FileTree;
 use ajelix_agent::tools::{AgentTool, ToolExecutionContext, ToolResult};
 use ajelix_agent::{AgentError, CancellationToken};
 use async_trait::async_trait;
@@ -464,7 +464,7 @@ fn image_extension(bytes: &[u8]) -> ToolOutcome<&'static str> {
 }
 
 fn unique_image_path(
-    workspace: &Workspace,
+    workspace: &FileTree,
     project_id: &str,
     slug: &str,
     extension: &str,
@@ -522,11 +522,11 @@ fn message_content_text(value: &Value) -> Option<String> {
 
 pub struct GenerateImageTool {
     client: HostedClient,
-    workspace: Arc<Workspace>,
+    workspace: Arc<FileTree>,
 }
 
 impl GenerateImageTool {
-    pub fn new(config: HostedCapabilityConfig, workspace: Arc<Workspace>) -> AppResult<Self> {
+    pub fn new(config: HostedCapabilityConfig, workspace: Arc<FileTree>) -> AppResult<Self> {
         Ok(Self {
             client: HostedClient::new(config)?,
             workspace,
@@ -754,11 +754,11 @@ fn document_kind(path: &str) -> ToolOutcome<DocumentKind> {
 
 pub struct OcrTool {
     client: HostedClient,
-    workspace: Arc<Workspace>,
+    workspace: Arc<FileTree>,
 }
 
 impl OcrTool {
-    pub fn new(config: HostedCapabilityConfig, workspace: Arc<Workspace>) -> AppResult<Self> {
+    pub fn new(config: HostedCapabilityConfig, workspace: Arc<FileTree>) -> AppResult<Self> {
         Ok(Self {
             client: HostedClient::new(config)?,
             workspace,
@@ -924,11 +924,11 @@ fn audio_media_type(path: &str) -> ToolOutcome<&'static str> {
 
 pub struct TranscribeTool {
     client: HostedClient,
-    workspace: Arc<Workspace>,
+    workspace: Arc<FileTree>,
 }
 
 impl TranscribeTool {
-    pub fn new(config: HostedCapabilityConfig, workspace: Arc<Workspace>) -> AppResult<Self> {
+    pub fn new(config: HostedCapabilityConfig, workspace: Arc<FileTree>) -> AppResult<Self> {
         Ok(Self {
             client: HostedClient::new(config)?,
             workspace,
@@ -2348,7 +2348,7 @@ mod tests {
     fn capability_tools_expose_the_required_names_and_descriptions() {
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(Storage::new(temp.path().join("app-data")).unwrap());
-        let workspace = Arc::new(Workspace::new(storage.clone()));
+        let workspace = Arc::new(FileTree::new(storage.clone()));
         let config = HostedCapabilityConfig::new("https://example.test/api/v1", "token", None);
 
         let image = GenerateImageTool::new(config.clone(), workspace.clone()).unwrap();
@@ -2365,7 +2365,7 @@ mod tests {
         assert!(ocr.description().starts_with("Extract ALL text from a PDF or image"));
         assert_eq!(ocr.timeout(), Some(OCR_TIMEOUT));
 
-        let transcribe = TranscribeTool::new(config.clone(), Arc::new(Workspace::new(storage.clone())))
+        let transcribe = TranscribeTool::new(config.clone(), Arc::new(FileTree::new(storage.clone())))
             .unwrap();
         assert_eq!(transcribe.name(), "transcribe");
         assert!(transcribe

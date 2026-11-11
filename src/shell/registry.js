@@ -9,6 +9,7 @@
 // cannot be docked). Flip the flag back to expose it; nothing else changes.
 export const PANELS = [
   { name: 'files', label: 'Workspace', icon: 'folder', load: () => import('../components/FilePanel.vue') },
+  { name: 'changes', label: 'Changes', icon: 'history', load: () => import('../components/ChangesPanel.vue') },
   { name: 'tasks', label: 'Tasks', icon: 'check-circle', load: () => import('../components/TasksPanel.vue') },
   { name: 'skills', label: 'Skills', icon: 'bolt', load: () => import('../components/SkillsPanel.vue') },
   { name: 'playbooks', label: 'Playbooks', icon: 'book', load: () => import('../components/PlaybooksPanel.vue') },

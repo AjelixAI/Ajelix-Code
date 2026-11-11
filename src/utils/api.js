@@ -180,15 +180,6 @@ const generalAgent = () => agentBody({
   instructions: '', model: null, skillIds: [], mcpIds: [], playbookIds: [],
 });
 
-const workspaceDefaults = [{ id: 'local', name: 'Personal', isDefault: true, isPrivate: true, myAction: 'manage' }];
-function localWorkspaces() {
-  try {
-    const value = JSON.parse(localStorage.getItem('aj.workspaces') || 'null');
-    return Array.isArray(value) && value.length ? value : workspaceDefaults;
-  } catch { return workspaceDefaults; }
-}
-function saveWorkspaces(items) { localStorage.setItem('aj.workspaces', JSON.stringify(items)); }
-
 function mcpBody(server) {
   return {
     id: server.id,
@@ -265,14 +256,27 @@ async function uploadFiles(form, projectId, onProgress, onServerProgress) {
   return { uploaded, failed: [], total: files.length, done: true };
 }
 
-async function projectForName(name) {
-  return command('project_create_named', { name: name || 'Default project' });
+/**
+ * A project IS a folder the user picked. Nothing here invents one: a caller
+ * that needs a project and has none must surface that, not silently create a
+ * folder under Documents.
+ */
+export async function chooseProjectFolder() {
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const picked = await open({
+    directory: true,
+    multiple: false,
+    title: 'Choose a project folder',
+  });
+  return typeof picked === 'string' && picked ? picked : null;
 }
+
+const NO_PROJECT = 'Choose a project folder first — AjelixCode works inside the folder you pick.';
 
 async function previewAgent(agentId, body) {
   const boot = await command('app_bootstrap');
-  let project = boot.activeProject;
-  if (!project) project = await projectForName('Default project');
+  const project = boot.activeProject;
+  if (!project) failure(NO_PROJECT, 400);
   const chat = await command('chat_create', { projectId: project.id, agentId: agentId || null });
   const accepted = await command('send_message', { request: {
     chatId: chat.id, content: body.message || body.prompt || body.input || 'Introduce this agent briefly.',
@@ -287,7 +291,11 @@ async function dispatch(path, init = {}) {
   const query = queryOf(path);
   const body = bodyOf(init) || {};
   const boot = () => command('app_bootstrap');
-  const activeProject = async () => (await boot()).activeProject || projectForName('Default project');
+  const activeProject = async () => {
+    const project = (await boot()).activeProject;
+    if (!project) failure(NO_PROJECT, 400);
+    return project;
+  };
 
   // Account and model access.
   if (pathname === '/api/me' && method === 'GET') {
@@ -320,14 +328,22 @@ async function dispatch(path, init = {}) {
     return response(models.map(model => ({ modelId: model.id, displayName: model.name || model.id, effortSwitchable: true })));
   }
 
-  // Projects and Slack-style workspace labels.
+  // Projects. A project is a folder the user picked — the request must carry
+  // that path; nothing here derives one from the project's name.
   if (pathname === '/api/projects' && method === 'GET') return response((await boot()).projects.map(projectBody));
   if (pathname === '/api/projects' && method === 'POST') {
-    const created = await projectForName(body.name);
+    const path = typeof body.path === 'string' ? body.path.trim() : '';
+    if (!path) failure(NO_PROJECT, 400);
+    // `project_create` creates the folder when missing and adopts it when it
+    // already exists, so "new folder" and "existing project" are one path.
+    const created = await command('project_create', { path, name: body.name || null });
     const updated = await command('project_update', { project: { ...created, ...body, id: created.id, path: created.path } });
     return response(projectBody(updated));
   }
-  if (pathname === '/api/projects/open' && method === 'POST') return response(await command('project_open', { path: body.path }));
+  if (pathname === '/api/projects/open' && method === 'POST') {
+    if (!body.path) failure(NO_PROJECT, 400);
+    return response(projectBody(await command('project_open_folder', { path: body.path })));
+  }
   const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)(?:\/(chats|icon))?$/);
   if (projectMatch) {
     const id = decodeURIComponent(projectMatch[1]);
@@ -360,21 +376,32 @@ async function dispatch(path, init = {}) {
     if (method === 'DELETE') { await command('project_delete', { id }); return response(null, 204); }
     return response(projectBody(existing));
   }
+  // Workspaces are INSTRUCTION scopes (agents, skills, playbooks, knowledge,
+  // workspace instructions) — not folders and not billing. One exists today;
+  // the route is backed by the native record rather than localStorage so the
+  // name and instructions survive a restart.
   if (pathname === '/api/workspaces') {
-    if (method === 'GET') return response(localWorkspaces());
+    if (method === 'GET') {
+      const workspace = await command('workspace_get');
+      return response([{
+        id: workspace.id, name: workspace.name, instructions: workspace.instructions || '',
+        isDefault: true, isPrivate: true, myAction: 'manage',
+      }]);
+    }
     if (method === 'POST') {
-      const workspace = { id: crypto.randomUUID(), name: body.name, isPrivate: true, isDefault: false, myAction: 'manage' };
-      const items = [...localWorkspaces(), workspace]; saveWorkspaces(items); return response(workspace);
+      failure('This build has a single workspace — rename it instead.', 400);
     }
   }
   const workspaceMatch = pathname.match(/^\/api\/workspaces\/([^/]+)$/);
   if (workspaceMatch) {
-    const id = decodeURIComponent(workspaceMatch[1]);
+    const current = await command('workspace_get');
     if (method === 'PUT') {
-      const items = localWorkspaces().map(item => item.id === id ? { ...item, name: body.name } : item);
-      saveWorkspaces(items); return response(items.find(item => item.id === id));
+      const saved = await command('workspace_save', {
+        workspace: { ...current, name: body.name ?? current.name, instructions: body.instructions ?? current.instructions },
+      });
+      return response({ id: saved.id, name: saved.name, instructions: saved.instructions || '', isDefault: true, isPrivate: true, myAction: 'manage' });
     }
-    if (method === 'DELETE') { saveWorkspaces(localWorkspaces().filter(item => item.id !== id)); return response(null, 204); }
+    if (method === 'DELETE') failure('The workspace cannot be deleted.', 400);
   }
 
   // Chats and run operations.
@@ -690,6 +717,20 @@ async function dispatch(path, init = {}) {
     const project = await activeProject();
     return textResponse(await command('fs_read', { projectId: project.id, path: `apps/${favicon[1]}/favicon.svg` }), 200, 'image/svg+xml');
   }
+  // Project-scoped git: status for the Changes panel, plus diff by path.
+  // Separate from the legacy /api/storage/project/{id}/git/* routes below,
+  // which serve the per-file history drawer.
+  const projGit = pathname.match(/^\/api\/projects\/([^/]+)\/git\/(status|diff|switch)$/);
+  if (projGit) {
+    const id = decodeURIComponent(projGit[1]);
+    const action = projGit[2];
+    if (action === 'status') return response(await command('git_status_summary', { projectId: id }));
+    if (action === 'switch') {
+      await command('git_switch_branch', { projectId: id, branch: body.branch || '' });
+      return response({ ok: true });
+    }
+    return textResponse(await command('git_diff', { projectId: id, path: query.get('path') || undefined }));
+  }
   const gitMatch = pathname.match(/^\/api\/storage\/project\/([^/]+)\/git\/(history|file-diff|restore-file)$/);
   if (gitMatch) {
     const id = decodeURIComponent(gitMatch[1]);
@@ -759,6 +800,48 @@ export async function api(path, options = {}, retried = false) {
     throw new ApiError(message, res.status, data);
   }
   return data;
+}
+
+/**
+ * Raw-text sibling of `api()`, for endpoints that answer with a plain body
+ * (git diffs, logs, file contents).
+ *
+ * `api()` JSON-parses every response and treats a parse failure as "no data",
+ * so a diff — which is never JSON — arrived as `null` and the panel reported
+ * "no textual changes" for files that had plenty. Same auth/401 handling, no
+ * parsing.
+ */
+export async function apiText(path, options = {}, retried = false) {
+  const init = options.body != null
+    ? { method: options.method || 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(options.body), signal: options.signal }
+    : { method: options.method || 'GET', signal: options.signal };
+  let res;
+  try {
+    res = hasBridge() ? await dispatch(path, init) : await fetch(path, init);
+  } catch (e) {
+    if (e?.status !== 401) throw e;
+    res = { status: 401 };
+  }
+  if (res.status === 401) {
+    if (!retried && hasBridge()) {
+      let retry = false;
+      try {
+        const auth = await command('auth_status');
+        retry = auth?.signedIn === true;
+      } catch { /* fall through to the sign-in path */ }
+      if (retry) return apiText(path, options, true);
+    }
+    redirectLogin();
+    throw new ApiUnauthorized();
+  }
+  if (res.status === 204) return '';
+  const text = await res.text();
+  if (!res.ok) {
+    let message = `Request failed (${res.status})`;
+    try { const parsed = JSON.parse(text); message = parsed?.error || parsed?.message || message; } catch { /* plain-text error body */ }
+    throw new ApiError(message, res.status, text);
+  }
+  return text;
 }
 
 export function openWorkspacePreview(projectId, path, rect) {

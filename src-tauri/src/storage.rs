@@ -27,15 +27,49 @@ pub struct Storage {
 impl Storage {
     pub fn new(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root)?;
-        for directory in ["skills", "agents", "playbooks", "knowledge", "chats"] {
+        for directory in ["chats"] {
             fs::create_dir_all(root.join(directory))?;
         }
         let storage = Self {
             root,
             io_lock: Mutex::new(()),
         };
+        storage.migrate_products_into_default_workspace()?;
         storage.reconcile_stale_runs()?;
         Ok(storage)
+    }
+
+    /// Products used to live directly under the app-data root (skills/,
+    /// agents/, playbooks/, knowledge/, mcp.json). They are now scoped to a
+    /// workspace, because a workspace — not a folder — is what owns an agent's
+    /// instructions. Move the old layout once so an existing install keeps its
+    /// agents and skills; a fresh install just gets the new empty layout.
+    fn migrate_products_into_default_workspace(&self) -> Result<()> {
+        let workspace = self
+            .root
+            .join("workspaces")
+            .join(crate::products::DEFAULT_WORKSPACE_ID);
+        fs::create_dir_all(&workspace)?;
+        for name in ["skills", "agents", "playbooks", "knowledge"] {
+            let legacy = self.root.join(name);
+            let target = workspace.join(name);
+            if !legacy.exists() {
+                fs::create_dir_all(&target)?;
+                continue;
+            }
+            if target.exists() {
+                // Already migrated (or a partially written layout): leave both
+                // alone rather than merging and risking duplicate products.
+                continue;
+            }
+            fs::rename(&legacy, &target)?;
+        }
+        let legacy_mcp = self.root.join("mcp.json");
+        let target_mcp = workspace.join("mcp.json");
+        if legacy_mcp.exists() && !target_mcp.exists() {
+            fs::rename(&legacy_mcp, &target_mcp)?;
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {

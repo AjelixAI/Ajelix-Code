@@ -28,6 +28,25 @@ pub struct Project {
     pub extra: JsonObject,
 }
 
+/// A workspace is an INSTRUCTION SCOPE, not a folder: it owns the agents,
+/// skills, playbooks and knowledge that sessions inherit, plus workspace-wide
+/// instructions. Projects (picked folders) live inside it; a session is one
+/// conversation inside a project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(flatten)]
+    pub extra: JsonObject,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunState {
     Running,
@@ -126,6 +145,9 @@ pub struct BootstrapState {
     pub projects: Vec<Project>,
     pub active_project: Option<Project>,
     pub active_chat: Option<ChatSummary>,
+    /// The instruction scope (agents, skills, playbooks, instructions) that
+    /// every project in this app-data root inherits.
+    pub workspace: Workspace,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

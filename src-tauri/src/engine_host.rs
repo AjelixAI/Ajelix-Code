@@ -10,7 +10,7 @@ use crate::models::{
 use crate::products::ProductStore;
 use crate::storage::Storage;
 use crate::tools::LocalTools;
-use crate::workspace::Workspace;
+use crate::workspace::FileTree;
 use ajelix_agent::agent::{Agent, AgentConfig, AgentRunner};
 use ajelix_agent::agent_loop::AgentLoop;
 use ajelix_agent::context::AgentRunContext;
@@ -204,7 +204,7 @@ async fn sync_steering(
 pub struct EngineHost {
     storage: Arc<Storage>,
     products: ProductStore,
-    workspace: Arc<Workspace>,
+    workspace: Arc<FileTree>,
     mcp: McpService,
     auth: Arc<AuthManager>,
     requests: ToolRequestRegistry,
@@ -215,7 +215,7 @@ impl EngineHost {
     pub fn new(
         storage: Arc<Storage>,
         products: ProductStore,
-        workspace: Arc<Workspace>,
+        workspace: Arc<FileTree>,
         mcp: McpService,
         auth: Arc<AuthManager>,
     ) -> Self {
@@ -632,7 +632,10 @@ impl EngineHost {
         let resilience = Arc::new(pipeline_with_circuit(ProviderCircuitBreakerRegistry::new(
             ResilienceOptions::default(),
         )));
-        let prompt = build_system_prompt(&root, &definition);
+        // The workspace is the INSTRUCTION scope: its guidance applies to every
+        // agent in it, before the agent's own instructions narrow it.
+        let workspace_instructions = self.products.workspace().instructions;
+        let prompt = build_system_prompt(&root, &definition, &workspace_instructions);
         let allowed_tools = agent_tool_policy(&definition);
         let agent = Agent::new(
             AgentConfig {
@@ -851,7 +854,11 @@ fn agent_tool_policy(definition: &AgentDefinition) -> Option<std::collections::B
     })
 }
 
-fn build_system_prompt(root: &std::path::Path, definition: &AgentDefinition) -> String {
+fn build_system_prompt(
+    root: &std::path::Path,
+    definition: &AgentDefinition,
+    workspace_instructions: &str,
+) -> String {
     let mut prompt = format!(
         "You are Ajelix, a local agentic software engineering assistant.\n\
 Workspace root: {}. All file and shell tools operate in this folder.\n\
@@ -861,6 +868,11 @@ Inspect before editing. Make targeted changes with the available tools. Run rele
     if let Some(tools) = definition.tools.as_ref().filter(|tools| !tools.is_empty()) {
         prompt.push_str("\nEnabled tool policy:\n");
         prompt.push_str(&tools.join(", "));
+        prompt.push('\n');
+    }
+    if !workspace_instructions.trim().is_empty() {
+        prompt.push_str("\nWorkspace instructions:\n");
+        prompt.push_str(workspace_instructions.trim());
         prompt.push('\n');
     }
     if !definition.instructions.trim().is_empty() {
@@ -891,7 +903,7 @@ fn sanitize_tool_name(name: &str) -> String {
 #[derive(Clone)]
 struct LocalMessageStore {
     storage: Arc<Storage>,
-    workspace: Arc<Workspace>,
+    workspace: Arc<FileTree>,
 }
 
 #[async_trait]
@@ -975,7 +987,7 @@ fn engine_error(error: crate::error::AppError) -> ajelix_agent::AgentError {
     ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Store, error.to_string())
 }
 
-fn agent_to_chat(workspace: &Workspace, project_id: &str, message: &AgentMessage) -> ChatMessage {
+fn agent_to_chat(workspace: &FileTree, project_id: &str, message: &AgentMessage) -> ChatMessage {
     let content = message
         .content
         .clone()
@@ -998,7 +1010,7 @@ fn agent_to_chat(workspace: &Workspace, project_id: &str, message: &AgentMessage
     }
 }
 
-fn chat_to_agent(workspace: &Workspace, project_id: &str, message: &ChatMessage) -> AgentMessage {
+fn chat_to_agent(workspace: &FileTree, project_id: &str, message: &ChatMessage) -> AgentMessage {
     if let Some(value) = &message.metadata {
         if let Ok(mut agent) = serde_json::from_value::<AgentMessage>(value.clone()) {
             agent.id = Uuid::parse_str(&message.id).unwrap_or(agent.id);
@@ -1541,7 +1553,7 @@ impl AgentTool for PlaybookTool {
 }
 
 struct TodoTool {
-    workspace: Arc<Workspace>,
+    workspace: Arc<FileTree>,
     project_id: String,
     chat_id: String,
 }
@@ -2024,6 +2036,36 @@ mod run_tests {
         );
         assert_eq!(terminal_state_for_update(UpdateType::LoopComplete), None);
     }
+    #[test]
+    fn workspace_instructions_precede_and_survive_agent_instructions() {
+        let root = std::path::Path::new("/w");
+        let definition = AgentDefinition {
+            id: "agent".into(),
+            name: "Agent".into(),
+            description: String::new(),
+            instructions: "Agent rule.".into(),
+            model: None,
+            tools: None,
+            enabled: true,
+            skill_ids: Vec::new(),
+            mcp_ids: Vec::new(),
+            playbook_ids: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            extra: Default::default(),
+        };
+        let prompt = build_system_prompt(root, &definition, "  Workspace rule.  ");
+        let workspace_at = prompt.find("Workspace instructions:").expect("workspace block");
+        let agent_at = prompt.find("Agent-specific instructions:").expect("agent block");
+        assert!(workspace_at < agent_at, "workspace scope is broader, so it comes first");
+        assert!(prompt.contains("Workspace rule."), "trimmed, not dropped");
+        assert!(prompt.contains("Agent rule."));
+
+        // No workspace instructions = no empty heading.
+        let bare = build_system_prompt(root, &definition, "   ");
+        assert!(!bare.contains("Workspace instructions:"));
+    }
+
     #[test]
     fn agent_tool_policy_excludes_mcp_tokens_and_keeps_local_tools() {
         let definition = AgentDefinition {
