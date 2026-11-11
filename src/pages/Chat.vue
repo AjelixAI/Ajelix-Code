@@ -37,6 +37,10 @@ import FilePreview from '../components/FilePreview.vue';
 import WsAppShell from '../shell/WsAppShell.vue';
 
 const chat = useChatStore();
+
+// The A mark as a 16×16 pixel grid, generated from src/assets/ajelix-logo-icon.png
+// and inlined so it takes currentColor (one request fewer, theme-aware).
+import pixelMark from '../assets/ajelix-mark-pixel.svg?raw';
 const { isStreaming } = storeToRefs(chat);
 
 const toast = useToast();
@@ -279,18 +283,15 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
           <!-- Reference anatomy: logo tile ABOVE the title, both centered.
                :key=emptyStateKey re-mounts the tile so the ring-pop entrance
                replays — the B2C easter egg. -->
-          <div :key="emptyStateKey" class="hero-logo empty-logo" @click="emptyStateKey++">
-            <div class="hero-ring hero-ring--outer"></div>
-            <div class="hero-ring hero-ring--inner"></div>
-            <img src="../assets/ajelix-logo-icon.png" alt="logo-icon" class="hero-logo-img" />
-          </div>
-          <!-- Wordmark leads at display size; the question follows. No name:
-               the identity provider's claims are not worth a round trip for
-               a salutation. -->
-          <div class="hero-lockup">
+          <!-- Brand row: the A mark pixelated into its own grid, then the
+               wordmark. The pixel version is generated from the real logo
+               (16×16 cells), so it is the same mark — it just speaks the
+               language of the tool instead of the marketing site. -->
+          <div :key="emptyStateKey" class="hero-brand" @click="emptyStateKey++">
+            <span class="hero-mark" aria-hidden="true" v-html="pixelMark"></span>
             <p class="hero-wordmark">Ajelix<span class="hero-wordmark-code">Code</span></p>
-            <h1 class="hero-title">What are we building today?</h1>
           </div>
+          <h1 class="hero-title">What are we building today?</h1>
           <div class="hero-composer">
             <ChatComposer ref="landingComposer" />
           </div>
@@ -329,29 +330,29 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
   display: flex; flex-direction: column;
   align-items: center; gap: 20px;
 }
-.hero-logo {
-  position: relative;
-  width: 56px; height: 56px;
-  display: inline-flex; align-items: center; justify-content: center;
+.hero-brand {
+  display: inline-flex; align-items: center; gap: 12px;
   cursor: pointer; flex-shrink: 0;
 }
-.hero-ring { position: absolute; inset: 0; border-radius: var(--ws-radius-lg); border: 1px solid var(--ws-border); }
-.hero-ring--inner { inset: 4px; border-color: color-mix(in srgb, var(--ws-primary) 22%, transparent); }
-.hero-logo-img { width: 28px; }
-@keyframes heroRingIn {
-  0% { opacity: 0; transform: scale(.6); }
-  60% { opacity: 1; transform: scale(1.08); }
-  100% { opacity: 1; transform: scale(1); }
+.hero-mark {
+  display: inline-flex; color: var(--ws-primary);
+  /* Matches the wordmark's cap height (30px font ≈ 21px caps); a 30px mark
+     made the pair read as two different sizes. */
+  width: 26px; height: 26px;
+  margin-top: -1px;
 }
-.hero-ring--outer { animation: heroRingIn .4s ease-out both; }
-.hero-ring--inner { animation: heroRingIn .5s ease-out .1s both; }
-.hero-logo-img { animation: heroRingIn .4s ease-out .15s both; }
-/* The wordmark leads at display size; "Code" keeps the Iosevka italic. */
+.hero-mark svg { width: 100%; height: 100%; display: block; }
+/* Entrance: the mark resolves out of its grid rather than scaling in. */
+@keyframes markIn {
+  0% { opacity: 0; transform: translateY(2px); }
+  100% { opacity: 1; transform: none; }
+}
+.hero-mark { animation: markIn .32s var(--ws-ease-out) both; }
 .hero-wordmark {
-  margin: 0 0 -4px;
-  font-size: 40px; line-height: 1.1; font-weight: 600;
+  margin: 0;
+  font-size: 30px; line-height: 1.1; font-weight: 600;
   letter-spacing: -.025em; color: var(--ws-ink);
-  text-align: center; white-space: nowrap;
+  white-space: nowrap;
 }
 .hero-wordmark-code {
   font-family: 'Iosevka Code', var(--ws-font-mono);
@@ -381,10 +382,10 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
 
 @media (max-width: 640px) {
   .hero-title { font-size: var(--ws-fs-16); }
-  .hero-wordmark { font-size: 32px; }
-  .hero-logo { width: 48px; height: 48px; }
+  .hero-wordmark { font-size: 25px; }
+  .hero-mark { width: 25px; height: 25px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .hero-ring--outer, .hero-ring--inner, .hero-logo-img { animation: none; }
+  .hero-mark { animation: none; }
 }
 </style>
