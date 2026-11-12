@@ -38,9 +38,8 @@ import WsAppShell from '../shell/WsAppShell.vue';
 
 const chat = useChatStore();
 
-// The A mark as a 16×16 pixel grid, generated from src/assets/ajelix-logo-icon.png
-// and inlined so it takes currentColor (one request fewer, theme-aware).
-import pixelMark from '../assets/ajelix-mark-pixel.svg?raw';
+import logoLight from '../assets/ajelixcode-logo-light-bg.png';
+import logoDark from '../assets/ajelixcode-logo-dark-bg.png';
 const { isStreaming } = storeToRefs(chat);
 
 const toast = useToast();
@@ -280,16 +279,14 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
       <ChatConversation v-if="chat.messages.length || isStreaming || chat.loadingHistory" ref="conversationRef" />
       <div v-else class="hero-center">
         <div class="hero-inner">
-          <!-- Reference anatomy: logo tile ABOVE the title, both centered.
-               :key=emptyStateKey re-mounts the tile so the ring-pop entrance
-               replays — the B2C easter egg. -->
-          <!-- Brand row: the A mark pixelated into its own grid, then the
-               wordmark. The pixel version is generated from the real logo
-               (16×16 cells), so it is the same mark — it just speaks the
-               language of the tool instead of the marketing site. -->
+          <!-- The supplied AjelixCode lockup, alone. Two colour renditions
+               rather than CSS filters: the artwork is dark ink on transparent,
+               which disappears on the dark theme. -->
           <div :key="emptyStateKey" class="hero-brand" @click="emptyStateKey++">
-            <span class="hero-mark" aria-hidden="true" v-html="pixelMark"></span>
-            <p class="hero-wordmark">Ajelix<span class="hero-wordmark-code">Code</span></p>
+            <img class="hero-logo hero-logo--light" :src="logoLight"
+                 alt="AjelixCode" draggable="false" />
+            <img class="hero-logo hero-logo--dark" :src="logoDark"
+                 alt="AjelixCode" draggable="false" />
           </div>
           <h1 class="hero-title">What are we building today?</h1>
           <div class="hero-composer">
@@ -314,10 +311,9 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
 </template>
 
 <style scoped>
-/* Landing hero: reference anatomy — centered column, logo tile above the
-   28px/600 title, privacy copy under it, composer capped at input width.
-   Colors/fonts ride the tokens; the ring-pop entrance is local (scoped)
-   so the easter egg replay doesn't depend on global animation CSS. */
+/* Landing hero: the AjelixCode lockup, the question, then the composer, in
+   one centered column. Colors/fonts ride the tokens; the entrance animation is
+   scoped so its replay does not depend on global animation CSS. */
 .hero-center {
   flex: 1; min-height: 0;
   display: flex; flex-direction: column;
@@ -331,42 +327,26 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
   align-items: center; gap: 20px;
 }
 .hero-brand {
-  display: inline-flex; align-items: center; gap: 12px;
+  display: flex; align-items: center; justify-content: center;
   cursor: pointer; flex-shrink: 0;
+  /* The artwork is a wide lockup; cap it so it never crowds the composer on
+     narrow windows. Aspect ratio keeps the height honest. */
+  width: 100%; max-width: 340px;
+  animation: markIn .32s var(--ws-ease-out) both;
 }
-.hero-mark {
-  display: inline-flex; color: var(--ws-primary);
-  /* Matches the wordmark's cap height (30px font ≈ 21px caps); a 30px mark
-     made the pair read as two different sizes. */
-  width: 26px; height: 26px;
-  margin-top: -1px;
-}
-.hero-mark svg { width: 100%; height: 100%; display: block; }
-/* Entrance: the mark resolves out of its grid rather than scaling in. */
+.hero-logo { display: block; width: 100%; height: auto; user-select: none; }
+/* Theme swap, same pattern as the sidebar wordmark: the artwork's ink is dark
+   navy, so it disappears on the dark surface. Both renditions are always in
+   the DOM (no JS theme watcher, no first-paint flash) and CSS shows one.
+   NOTE: plain `.app-dark` — `:global()` inside a scoped rule compiled to
+   `.hero-logo--dark, .app-dark { display: none }` and hid the whole
+   dark-theme subtree. */
+.hero-logo--dark { display: none; }
+.app-dark .hero-logo--light { display: none; }
+.app-dark .hero-logo--dark { display: block; }
 @keyframes markIn {
   0% { opacity: 0; transform: translateY(2px); }
   100% { opacity: 1; transform: none; }
-}
-.hero-mark { animation: markIn .32s var(--ws-ease-out) both; }
-.hero-wordmark {
-  margin: 0;
-  font-size: 30px; line-height: 1.1; font-weight: 600;
-  letter-spacing: -.025em; color: var(--ws-ink);
-  white-space: nowrap;
-}
-.hero-wordmark-code {
-  font-family: 'Iosevka Code', var(--ws-font-mono);
-  font-style: italic; font-weight: 400;
-  letter-spacing: -.005em;
-  padding-left: .10em;
-  font-size: 1em;
-}
-/* Brand + question read as ONE typographic lockup: the question sits tight
-   under the wordmark (not centred between it and the composer, which left it
-   floating), and carries enough weight to be read rather than skimmed past. */
-.hero-lockup {
-  display: flex; flex-direction: column; align-items: center;
-  gap: 10px; margin-bottom: 8px;
 }
 .hero-title {
   margin: 0;
@@ -382,10 +362,9 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
 
 @media (max-width: 640px) {
   .hero-title { font-size: var(--ws-fs-16); }
-  .hero-wordmark { font-size: 25px; }
-  .hero-mark { width: 25px; height: 25px; }
+  .hero-brand { max-width: 250px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .hero-mark { animation: none; }
+  .hero-brand { animation: none; }
 }
 </style>
