@@ -327,14 +327,23 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
   align-items: center; gap: 20px;
 }
 .hero-brand {
-  display: flex; align-items: center; justify-content: center;
+  display: inline-flex; align-items: center; justify-content: center;
   cursor: pointer; flex-shrink: 0;
-  /* The artwork is a wide lockup; cap it so it never crowds the composer on
-     narrow windows. Aspect ratio keeps the height honest. */
-  width: 100%; max-width: 340px;
+  /* Sized by HEIGHT, not width: the artwork is 4.47:1 and its height is
+     dominated by the A mark, so a width cap rendered as a 76px-tall banner.
+     36px -> 161px wide, which is:
+       • x-height 14.4px vs the 19px heading (cap ~13px) — a logo mark beside
+         the heading rather than a competing display element;
+       • 24% of the 672px content column (340px was 51%, banner scale);
+       • a 36px hit area for the click-to-replay easter egg, clearing
+         WCAG 2.5.8's 24x24 minimum.
+     Optically nudged down 1px: the A's apex overshoots its cap line. */
+  height: 36px;
+  padding: 0;                        /* hit area IS the lockup, no invisible growth */
+  margin-top: -1px;
   animation: markIn .32s var(--ws-ease-out) both;
 }
-.hero-logo { display: block; width: 100%; height: auto; user-select: none; }
+.hero-logo { display: block; height: 100%; width: auto; user-select: none; }
 /* Theme swap, same pattern as the sidebar wordmark: the artwork's ink is dark
    navy, so it disappears on the dark surface. Both renditions are always in
    the DOM (no JS theme watcher, no first-paint flash) and CSS shows one.
@@ -362,7 +371,7 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
 
 @media (max-width: 640px) {
   .hero-title { font-size: var(--ws-fs-16); }
-  .hero-brand { max-width: 250px; }
+  .hero-brand { height: 30px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .hero-brand { animation: none; }
