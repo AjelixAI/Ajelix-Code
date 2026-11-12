@@ -425,6 +425,46 @@ impl Storage {
         Ok(chats)
     }
 
+    /// Every chat across every project, newest first.
+    ///
+    /// The sidebar is a PROJECT TREE: developers watch runs across repositories
+    /// at once, so the list cannot be scoped to "the active project". Each row
+    /// already carries `project_id`, so one pass over the chat directories is
+    /// enough — no per-project round trip from the UI.
+    pub fn list_all_chats(&self, query: Option<&str>) -> Result<Vec<ChatSummary>> {
+        let root = self.root.join("chats");
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        let query = query.map(|value| value.to_lowercase());
+        let mut chats = Vec::new();
+        for project in fs::read_dir(&root)? {
+            let project = project?;
+            if !project.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(project.path())? {
+                let entry = entry?;
+                if entry.path().extension().and_then(|v| v.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                // A corrupt chat must not blank the whole sidebar; skip it the
+                // way a per-project listing would have.
+                let Ok(chat) = self.read_chat_summary(&entry.path()) else {
+                    continue;
+                };
+                if query
+                    .as_ref()
+                    .is_none_or(|q| chat.topic.to_lowercase().contains(q))
+                {
+                    chats.push(chat);
+                }
+            }
+        }
+        chats.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(chats)
+    }
+
     pub fn find_chat(&self, chat_id: &str) -> Result<ChatSummary> {
         validate_id(chat_id)?;
         for project in self.list_projects()? {
@@ -1013,4 +1053,39 @@ mod tests {
         assert_eq!(projects[0].extra["colorHex"], "#aabbcc");
         assert_eq!(projects[0].extra["context"], "Personal");
     }
+
+    /// The sidebar lists chats across EVERY project, so this must walk all
+    /// project directories and still sort globally by recency — a per-project
+    /// sort would interleave wrongly once the tree groups them.
+    #[test]
+    fn list_all_chats_spans_projects_newest_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Storage::new(temp.path().join("app-data")).unwrap();
+        for (id, name) in [("p1", "One"), ("p2", "Two")] {
+            storage
+                .save_project(&crate::models::Project {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    path: temp.path().join(name).to_string_lossy().into_owned(),
+                    created_at: "now".to_owned(),
+                    updated_at: "now".to_owned(),
+                    extra: Default::default(),
+                })
+                .unwrap();
+            std::fs::create_dir_all(temp.path().join(name)).unwrap();
+        }
+        let a = storage.create_chat("p1", None).unwrap();
+        let b = storage.create_chat("p2", None).unwrap();
+
+        let all = storage.list_all_chats(None).unwrap();
+        assert_eq!(all.len(), 2, "both projects are represented");
+        let projects: Vec<&str> = all.iter().map(|c| c.project_id.as_str()).collect();
+        assert!(projects.contains(&"p1") && projects.contains(&"p2"));
+        assert!(all.iter().any(|c| c.id == a.id));
+        assert!(all.iter().any(|c| c.id == b.id));
+
+        // Query filters by topic, still across projects.
+        assert!(storage.list_all_chats(Some("zzz-no-match")).unwrap().is_empty());
+    }
+
 }

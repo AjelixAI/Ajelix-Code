@@ -406,6 +406,10 @@ async function dispatch(path, init = {}) {
 
   // Chats and run operations.
   if (pathname === '/api/bootstrap') return response(await command('app_bootstrap'));
+  // Sidebar tree: every session across every project, one call.
+  if (pathname === '/api/chats/all') {
+    return response(await command('chats_list_all', { query: query.get('q') || undefined }));
+  }
   const chatMatch = pathname.match(/^\/api\/chats\/([^/]+)(?:\/(topic|star|todos))?$/);
   if (chatMatch) {
     const id = decodeURIComponent(chatMatch[1]);

@@ -42,10 +42,23 @@ chatMock.chatId = ref(null);
 chatMock.chatsLoading = ref(false);
 chatMock.chatsError = ref('');
 chatMock.activeProject = ref({ id: 'p1', name: 'Demo', colorHex: '#93C5FD' });
+chatMock.chats = [];
 chatMock.projects = ref([
   { id: 'p1', name: 'Demo', colorHex: '#93C5FD' },
   { id: 'p2', name: 'Sales Agent', colorHex: '#86EFAC' },
 ]);
+
+// The project menu is gone: a project is a folder, so adding one is a button
+// and the tree below lists every folder. Selectors live here once.
+const SELECTORS = {
+  // Panel-level action lives in the panel header (folded in so it stops
+  // competing with the per-folder + buttons).
+  addFolder: 'button[aria-label="Add project folder"]',
+  // Project settings live in the tree header, which only exists for a
+  // project that HAS sessions.
+  editProject: '[aria-label^="Project options"]',
+  chooseFolder: '[aria-label="Choose project folder"]',
+};
 
 function mountSidebar() {
   setActivePinia(createPinia());
@@ -54,6 +67,7 @@ function mountSidebar() {
     global: {
       stubs: {
         WsMenu: { template: '<div><slot name="trigger" :toggle="() => {}" :open="false" /><slot name="default" :close="() => {}" /></div>' },
+        UiSpinner: true,
         WsDialog: {
           props: ['open', 'title'],
           template: '<section v-if="open" class="dialog-stub"><h2>{{ title }}</h2><slot /><footer><slot name="footer" /></footer></section>',
@@ -74,18 +88,25 @@ function mountSidebar() {
 beforeEach(() => { apiMock.mockClear(); document.body.innerHTML = ''; });
 
 describe('project selector and full project dialog', () => {
-  it('renders a colored initial tile for every project menu row', () => {
+  it('renders one tree header per project, with its folder tile', async () => {
+    chatMock.chats = [
+      { id: 'c1', projectId: 'p1', topic: 'one' },
+      { id: 'c2', projectId: 'p2', topic: 'two' },
+    ];
     const w = mountSidebar();
-    const tiles = w.findAll('.sb-menu-project-tile');
+    await new Promise(r => setTimeout(r, 10));
+    const heads = w.findAll('.sb-tree-head');
+    expect(heads.length).toBe(2);
+    const tiles = w.findAll('.sb-project-tile--sm');
     expect(tiles.map(t => t.text())).toEqual(['D', 'S']);
-    expect(tiles[0].attributes('style')).toContain('background-color');
-    expect(tiles[1].attributes('style')).toContain('background-color');
+    // Sessions are nested under their project, not in date buckets.
+    expect(w.findAll('.sb-group--tree').length).toBe(2);
     w.unmount();
   });
 
   it('refuses to create a project until a folder is chosen', async () => {
     const w = mountSidebar();
-    await w.find('button[aria-label="New project"]').trigger('click');
+    await w.find(SELECTORS.addFolder).trigger('click');
     await w.find('[aria-label="Project name"]').setValue('Content');
 
     // The regression this locks: creating a project used to invent a folder
@@ -104,17 +125,25 @@ describe('project selector and full project dialog', () => {
 
   it('shows the project folder in settings and does not offer to change it', async () => {
     chatMock.activeProject = ref({ id: 'p1', name: 'Demo', colorHex: '#93C5FD', path: '/home/me/code/demo' });
+    // The tree header reads the PROJECTS list, so the path must live there.
+    chatMock.projects = ref([{ id: 'p1', name: 'Demo', colorHex: '#93C5FD', path: '/home/me/code/demo' }]);
+    chatMock.chats = [{ id: 'c1', projectId: 'p1', topic: 'one' }];
     const w = mountSidebar();
-    await w.find('button[aria-label="Edit project"]').trigger('click');
+    await w.find(SELECTORS.editProject).trigger('click');
     expect(w.text()).toContain('/home/me/code/demo');
-    expect(w.find('[aria-label="Choose project folder"]').exists()).toBe(false);
+    expect(w.find(SELECTORS.chooseFolder).exists()).toBe(false);
     w.unmount();
     chatMock.activeProject = ref({ id: 'p1', name: 'Demo', colorHex: '#93C5FD' });
+    chatMock.projects = ref([
+      { id: 'p1', name: 'Demo', colorHex: '#93C5FD' },
+      { id: 'p2', name: 'Sales Agent', colorHex: '#86EFAC' },
+    ]);
+    chatMock.chats = [];
   });
 
   it('opens the full settings form on plus and creates name, color and instructions together', async () => {
     const w = mountSidebar();
-    await w.find('button[aria-label="New project"]').trigger('click');
+    await w.find(SELECTORS.addFolder).trigger('click');
 
     expect(w.find('.dialog-stub h2').text()).toBe('New project');
     expect(w.find('[aria-label="Project instructions"]').exists()).toBe(true);
@@ -125,7 +154,7 @@ describe('project selector and full project dialog', () => {
     await w.find('[aria-label="Project instructions"]').setValue('Friendly tone');
     await w.find('[aria-label="Green"]').trigger('click');
     // A project IS a folder: pick one before the dialog will create anything.
-    await w.find('[aria-label="Choose project folder"]').trigger('click');
+    await w.find(SELECTORS.chooseFolder).trigger('click');
     await new Promise(r => setTimeout(r, 10));
     expect(folderMock).toHaveBeenCalled();
     const create = w.findAll('button').find(b => b.text() === 'Create project');

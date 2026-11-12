@@ -1352,7 +1352,7 @@ export const useChatStore = defineStore('chat', () => {
     streamContent.value = '';
     streamReasoning.value = '';
     isStreaming.value = false;
-    loadChats(p?.id);
+    loadChats();
   }
 
   function switchAgent(a) {
@@ -1429,46 +1429,56 @@ export const useChatStore = defineStore('chat', () => {
   // POSTs would orphan one (both assign chatId, the loser dangles in the
   // sidebar). ONE promise, shared.
   let pendingChatCreate = null;
+  /**
+   * Create a session in a SPECIFIC project.
+   *
+   * The sidebar is a project tree and every folder row owns its own "+", so
+   * the target is always the row the user clicked. `createChat()` (no
+   * argument) keeps working for the composer, which acts on the active
+   * project — but nothing here invents a "Default project" any more: a caller
+   * with no target is a bug to surface, not a folder to fabricate on disk.
+   */
+  async function createChatIn(targetProjectId) {
+    const target = targetProjectId || projectId.value;
+    if (!target) throw new Error('Choose a project folder first.');
+    const chat = await apiFetch(`/api/projects/${target}/chats`, {
+      method: 'POST',
+      body: { topic: 'New session' },
+    });
+    const id = chat.id || chat.Id;
+    chats.value = [
+      {
+        id,
+        topic: chat.topic || 'New session',
+        projectId: chat.projectId ?? target,
+        lastMessageAt: chat.lastMessageAt ?? new Date().toISOString(),
+      },
+      ...chats.value.filter(c => (c.id || c.Id) !== id),
+    ];
+    return id;
+  }
+
   async function createChat() {
     if (pendingChatCreate) return pendingChatCreate;
     pendingChatCreate = (async () => {
       try {
-        // Cloud API: POST /cloud/v1/projects/{projectId}/chats — chats must exist before enqueue.
         if (!projectId.value) await loadProjects();
         if (!projectId.value) {
-          // An EMPTY workspace is not an error. Projects are workspace-scoped,
-          // so a user whose session is pinned to a personal (or brand-new)
-          // workspace sees zero projects even though the org has plenty in its
-          // shared default workspace. This used to throw, and the send died
-          // with an empty reply and no explanation.
-          //
-          // Create the project the chat needs, in the CURRENT workspace: POST
-          // /projects homes it via X-Ajelix-Workspace-Id, so the new chat stays
-          // inside the workspace the user is actually looking at.
-          const created = await apiFetch('/api/projects', {
-            method: 'POST',
-            body: { name: 'Default project' },
-          });
-          if (!created?.id) throw new Error('Could not create the chat. Please try again.');
-          projectId.value = created.id;
-          activeProject.value = created;
-          projects.value = [created, ...projects.value];
-          // The workspace had no project, which also means it may have had no
-          // agent yet — the server instantiates the default one on this very
-          // send. Refresh the picker so the panel stops claiming "No agents yet"
-          // while the composer is happily using one.
-          loadAgents().catch(() => {});
+          throw new Error('No project folder is open — add one first.');
         }
         const chat = await apiFetch(`/api/projects/${projectId.value}/chats`, {
           method: 'POST',
-          body: { topic: 'New conversation' },
+          body: { topic: 'New session' },
         });
         const id = chat.id || chat.Id;
-        // surface in sidebar immediately
-        // projectId on the optimistic row: the sidebar groups by (projectId ===
-        // active) — without it the new chat lands in the 'Today' bucket (reads
-        // as 'stays last') instead of 'This project' until the next refetch.
-        chats.value = [{ id, topic: chat.topic || 'New conversation', projectId: chat.projectId ?? activeProject.value?.id, lastMessageAt: chat.lastMessageAt ?? new Date().toISOString() }, ...chats.value.filter(c => (c.id || c.Id) !== id)];
+        // Surface in the tree immediately: the optimistic row carries its
+        // projectId so it nests under the right folder before the refetch.
+        chats.value = [{
+          id,
+          topic: chat.topic || 'New session',
+          projectId: chat.projectId ?? activeProject.value?.id,
+          lastMessageAt: chat.lastMessageAt ?? new Date().toISOString(),
+        }, ...chats.value.filter(c => (c.id || c.Id) !== id)];
         return id;
       } finally {
         pendingChatCreate = null;
@@ -1648,25 +1658,23 @@ export const useChatStore = defineStore('chat', () => {
   // outer projectId REF inside this function (projectId.value === undefined),
   // which is exactly the bug class that made the stale-prefetch guard
   // always-discard and masked the missing chats.value assignment.
-  async function loadChats(pid) {
-    const target = pid ?? (activeProject.value && activeProject.value.id);
+  async function loadChats() {
     try {
       chatsLoading.value = true;
-      const rows = await apiFetch(`/api/projects/${target}/chats`) || [];
-      // Stale-response guard, ALL callers: compare the captured target to
-      // the CURRENT active project once the response lands. Rapid
-      // switchProject(A→B) fires two loadChats calls; a slower A response
-      // resolving after B's would replace B's sidebar list, running-id set
-      // and eviction basis with A's data. projectId still null (boot
-      // prefetch racing loadProjects) accepts the best-guess response; a
-      // real mismatch reloads after loadProjects.
-      //
-      // projectsLoaded matters: a null projectId is only a "best guess" BEFORE
-      // projects resolve. Once they have, a null projectId means the workspace
-      // has NO projects, so a response for the persisted (foreign-workspace)
-      // id must be dropped rather than rendered as this workspace's chats.
-      if (projectId.value != null ? projectId.value !== target : projectsLoaded.value) return;
-      chats.value = rows;
+      // ONE call for every project. The sidebar is a project tree and
+      // developers watch runs across repositories, so scoping the list to the
+      // active project was the bug, not the design.
+      const rows = await apiFetch(`/api/chats/all`) || [];
+      // Workspace-scope guard. The list is global across projects now, so
+      // there is no per-project target to compare — but a persisted project id
+      // from ANOTHER workspace must still not render its chats here. Once
+      // projects resolve, an empty list means this workspace has none, so
+      // drop whatever arrived.
+      if (!projectsLoaded.value || projects.value.length > 0) {
+        chats.value = rows;
+      } else {
+        return;
+      }
       chatsError.value = '';
       // Run snapshots are authoritative and reconcile immediately. A terminal
       // snapshot wins even while its EventSource is still open; isActive is
@@ -1796,7 +1804,7 @@ export const useChatStore = defineStore('chat', () => {
     todosSaving, addTodo, toggleTodo, removeTodo,
     skipQuestion: questions.skipQuestion,
     toggleQuestionOption: questions.toggleQuestionOption,
-    projectId, activeProject, projects, agents, activeAgent, activeAgentTools, attachTool, loadProjects, loadAgents, switchProject, switchAgent, createChat,
+    projectId, activeProject, projects, agents, activeAgent, activeAgentTools, attachTool, loadProjects, loadAgents, switchProject, switchAgent, createChat, createChatIn,
     acceptFiles: attachments.acceptFiles,
     removePendingFile: attachments.removePendingFile,
     runningChatIds, queuedMessages, queueFollowUp, removeQueued, drainQueue, MAX_QUEUED, steer, modelCatalog, meta,

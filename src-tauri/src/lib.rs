@@ -46,6 +46,7 @@ pub fn run() {
             commands::project_update,
             commands::project_delete,
             commands::chat_list,
+            commands::chats_list_all,
             commands::chat_create,
             commands::chat_get,
             commands::chat_rename,

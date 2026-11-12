@@ -140,34 +140,72 @@ const filteredChats = computed(() => {
   return base.filter(c => chatTitle(c).toLowerCase().includes(q) || serverResults.value !== null);
 });
 
-// Agent-workspace grouping: work belongs to WHAT IT IS, not when it
-// happened. The ACTIVE project's chats come first (its starred lead the
-// section — the star is a marker, not a global bucket), then 'Other
-// projects' collapsed-ish below. Date buckets remain within each scope.
-const groups = computed(() => {
-  const now = Date.now();
-  const day = 86_400_000;
-  const pid = chat.projectId;
-  const g = { 'This project': [], Starred: [], Today: [], Yesterday: [], 'Last 7 days': [], 'Last month': [], Other: [] };
-  // Starred-in-project lead the section WITHOUT unshift: per-row unshift is
-  // O(n²) when many chats are starred (each shifts the whole bucket) and
-  // reverses their server ordering. Two buckets, one concat.
-  const projStarred = [];
-  for (const c of filteredChats.value) {
-    const inProject = pid && pick(c, 'projectId') === pid;
-    if (inProject && isStarred(c)) { projStarred.push(c); continue; }
-    if (inProject) { g['This project'].push(c); continue; }
-    if (isStarred(c)) { g.Starred.push(c); continue; }
-    const ts = Date.parse(pick(c, 'lastMessageAt') || pick(c, 'createdAt') || 0);
-    const age = now - (ts || 0);
-    if (age < day) g.Today.push(c);
-    else if (age < 2 * day) g.Yesterday.push(c);
-    else if (age < 7 * day) g['Last 7 days'].push(c);
-    else if (age < 30 * day) g['Last month'].push(c);
-    else g.Other.push(c);
+// PROJECT TREE: a project is a folder on disk, so the sidebar groups by
+// FOLDER, not by date. Developers watch runs across repositories at once, so
+// every project with sessions is shown — the active one first, the rest in
+// the order the server returns them. Date buckets were the old model's
+// answer to "what did I do recently"; a folder-first tree answers "where does
+// this work live", which is the question a coding tool should answer.
+const collapsedProjects = ref(new Set());
+
+/** New session in THIS folder — the target is the row you clicked. */
+async function newSessionIn(project) {
+  if (project.missing) return;
+  try {
+    const id = await chat.createChatIn(project.id);
+    const row = chat.chats.find(c => (c.id || c.Id) === id) || { id, topic: 'New session', projectId: project.id };
+    await chat.openChat(row);
+    if (isMobile.value) open.value = false;
+  } catch (e) {
+    toast.add({ severity: 'error', summary: 'Could not start a session', detail: e?.message || 'Please try again.', life: 5000 });
   }
-  if (projStarred.length) g['This project'] = projStarred.concat(g['This project']);
-  return Object.entries(g).filter(([, list]) => list.length);
+}
+
+function toggleProject(pid) {
+  const next = new Set(collapsedProjects.value);
+  if (next.has(pid)) next.delete(pid); else next.add(pid);
+  collapsedProjects.value = next;
+}
+
+const projectTree = computed(() => {
+  const byProject = new Map();
+  for (const c of filteredChats.value) {
+    const pid = pick(c, 'projectId') || '';
+    if (!byProject.has(pid)) byProject.set(pid, []);
+    byProject.get(pid).push(c);
+  }
+  const activeId = projectId.value;
+  const rows = [];
+  // The active project first, then the rest in project order — a stable list
+  // that does not reshuffle as sessions come and go.
+  const ordered = [...projects.value].sort((a, b) => {
+    if (a.id === activeId) return -1;
+    if (b.id === activeId) return 1;
+    return 0;
+  });
+  for (const p of ordered) {
+    const chats = byProject.get(p.id) || [];
+    if (chats.length) rows.push({ project: p, chats, isActive: p.id === activeId });
+    byProject.delete(p.id);
+  }
+  // Sessions whose project is gone (folder deleted from disk): still listed,
+  // because the conversation is the user's work, not the folder's.
+  for (const [pid, chats] of byProject) {
+    if (!chats.length) continue;
+    rows.push({
+      project: { id: pid, name: 'Missing project', path: '', missing: true },
+      chats,
+      isActive: false,
+    });
+  }
+  return rows;
+});
+
+/** Sessions with a live run, anywhere — the cross-project signal. */
+const runningCount = computed(() => {
+  let n = 0;
+  for (const c of filteredChats.value) if (isRunning(c)) n += 1;
+  return n;
 });
 
 // Collapsed rail: mirrors the FULL list (the expanded sidebar's ordering,
@@ -349,7 +387,6 @@ async function exportMarkdown(c) {
 }
 
 // ── Project switcher (WsMenu) + full create/edit settings dialog ──
-const projectMenuOpen = ref(false);
 
 function projectInitial(p) {
   const name = p ? p.name : '';
@@ -599,9 +636,8 @@ onMounted(async () => {
   chat.loadModelCatalog();
   const savedProjectId = chat.meta?.projectId;
   const projLoad = chat.loadProjects();
-  if (savedProjectId) chat.loadChats(savedProjectId);
+  chat.loadChats();
   await projLoad;
-  if (projectId.value && projectId.value !== savedProjectId) chat.loadChats(projectId.value);
 });
 </script>
 
@@ -663,61 +699,21 @@ onMounted(async () => {
             <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="sb-lockup-img sb-lockup-light" />
             <img src="../assets/ajelix-lockup-dark.png" alt="Ajelix" class="sb-lockup-img sb-lockup-dark" aria-hidden="true" />
           </a>
+          <!-- Panel-level action, in the panel's own header: a folder is added
+               once, whereas sessions are added per folder (the tree's +). -->
+          <button type="button" class="sb-collapse ws-press" title="Add project folder"
+                  aria-label="Add project folder" @click="openCreateDialog">
+            <WsIcon name="folder-open" :size="14" />
+          </button>
           <button type="button" class="sb-collapse ws-press" title="Collapse (Ctrl+B)" aria-label="Collapse sidebar"
                   @click="open = false">
             <WsIcon name="sidebar" :size="14" />
           </button>
         </div>
 
-        <!-- project row: colored tile + name + switcher menu + settings -->
-        <div class="sb-project-band">
-          <div class="sb-project-row">
-            <WsMenu v-model:open="projectMenuOpen" align="left">
-              <template #trigger="{ toggle: tgl, open: mo }">
-                <button type="button" class="sb-project ws-press" :aria-expanded="mo" aria-label="Switch project"
-                        @click="tgl">
-                  <span class="sb-project-tile" :style="tileStyle(activeProject)">{{ projectInitial(activeProject) }}</span>
-                  <span class="sb-project-name">
-                    <span class="sb-project-title">{{ activeProject?.name || 'Select project' }}</span>
-                    <span class="sb-project-sub">Current project</span>
-                  </span>
-                  <WsIcon name="chevron-down" :size="14" class="sb-project-chev" />
-                </button>
-              </template>
-              <template #default="{ close }">
-                <WsMenuItem v-for="p in projects" :key="p.id" @click="chat.switchProject(p); close()">
-                  <template #icon><span class="sb-menu-project-tile" :style="tileStyle(p)">{{ projectInitial(p) }}</span></template>
-                  {{ p.name }}
-                  <template #trailing><WsIcon v-if="activeProject?.id === p.id" name="check" :size="12" class="sb-check" /></template>
-                </WsMenuItem>
-                <WsMenuDivider />
-                <WsMenuItem icon="plus" @click="close(); openCreateDialog()">New project</WsMenuItem>
-                <WsMenuItem icon="folder" @click="close(); openExistingFolder()">Open folder…</WsMenuItem>
-              </template>
-            </WsMenu>
-            <button v-if="activeProject" type="button" class="sb-project-settings ws-press" aria-label="Edit project"
-                    title="Edit project" @click="openEditDialog(activeProject)">
-              <WsIcon name="pen-to-square" :size="14" />
-            </button>
-            <button type="button" class="sb-project-settings ws-press" aria-label="New project"
-                    title="New project" @click="openCreateDialog">
-              <WsIcon name="plus" :size="14" />
-            </button>
-          </div>
-        </div>
-
-        <!-- Mockup .btn-new: bordered quiet button, centered, accent-free -->
-        <div class="sb-newchat-band">
-          <WsButton variant="secondary" size="lg" aria-label="New session" @click="onNewChat()">
-            <WsIcon name="plus" :size="14" />
-            New session
-          </WsButton>
-        </div>
-
         <div class="sb-hairline" aria-hidden="true"></div>
 
         <div class="sb-body">
-          <div class="sb-sec-label ws-microlabel">Recent sessions</div>
           <!-- Mockup .sidebar-search: borderless input row between hairlines -->
           <div class="sb-search">
             <WsIcon name="search" :size="14" class="sb-search-ico" />
@@ -745,15 +741,43 @@ onMounted(async () => {
             <!-- Load failure is distinguishable from 'no chats': error strip + retry -->
             <div v-else-if="chatsError" class="sb-error">
               <p class="sb-error-text">{{ chatsError }}</p>
-              <button type="button" @click="chat.loadChats(projectId)" class="sb-retry ws-press">Retry</button>
+              <button type="button" @click="chat.loadChats()" class="sb-retry ws-press">Retry</button>
             </div>
             <WsPanelEmpty v-else-if="filteredChats.length === 0" icon="comments"
                           label="No sessions yet" hint="Start a new session to begin" />
 
-            <template v-else v-for="[groupName, list] in groups" :key="groupName">
-              <div class="sb-group-label ws-microlabel">{{ groupName }}</div>
-              <div class="sb-group">
-                <div v-for="c in list" :key="chatIdOf(c)"
+            <template v-else v-for="node in projectTree" :key="node.project.id">
+              <!-- Project header: the FOLDER. Collapsible, with the live-run
+                   count so a run in a collapsed repo is still visible. -->
+              <div class="sb-tree-head" :class="{ 'is-active-project': node.isActive }">
+                <button type="button" class="sb-tree-toggle ws-press"
+                        :aria-expanded="!collapsedProjects.has(node.project.id)"
+                        :aria-label="node.project.name + ' sessions'"
+                        @click="toggleProject(node.project.id)">
+                  <WsIcon :name="collapsedProjects.has(node.project.id) ? 'chevron-right' : 'chevron-down'"
+                          :size="11" class="sb-tree-chev" />
+                  <span class="sb-project-tile sb-project-tile--sm" :style="tileStyle(node.project)">{{ projectInitial(node.project) }}</span>
+                  <span class="sb-tree-name ws-truncate" :class="{ 'is-missing': node.project.missing }">{{ node.project.name }}</span>
+                  <span v-if="node.chats.filter(isRunning).length" class="sb-tree-live"
+                        :title="node.chats.filter(isRunning).length + ' running'">
+                    <UiSpinner :size="11" />
+                  </span>
+                </button>
+                <button v-if="!node.project.missing" type="button" class="sb-row-menu ws-press sb-tree-add"
+                        :aria-label="'New session in ' + node.project.name"
+                        :title="'New session in ' + (node.project.path || node.project.name)"
+                        @click.stop="newSessionIn(node.project)">
+                  <WsIcon name="plus" :size="13" />
+                </button>
+                <button v-if="!node.project.missing" type="button" class="sb-row-menu ws-press"
+                        :aria-label="'Project options: ' + node.project.name"
+                        :title="node.project.path || node.project.name"
+                        @click="openEditDialog(node.project)">
+                  <WsIcon name="ellipsis-v" :size="13" />
+                </button>
+              </div>
+              <div v-show="!collapsedProjects.has(node.project.id)" class="sb-group sb-group--tree">
+                <div v-for="c in node.chats" :key="chatIdOf(c)"
                      class="chat-row"
                      :class="{ 'is-active': isActive(c) }"
                      role="button" tabindex="0"
@@ -832,59 +856,19 @@ onMounted(async () => {
           <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="sb-lockup-img sb-lockup-light" />
           <img src="../assets/ajelix-lockup-dark.png" alt="Ajelix" class="sb-lockup-img sb-lockup-dark" aria-hidden="true" />
         </a>
+        <button type="button" class="sb-collapse ws-press" title="Add project folder"
+                aria-label="Add project folder" @click="openCreateDialog">
+          <WsIcon name="folder-open" :size="14" />
+        </button>
         <button type="button" class="sb-collapse ws-press" title="Close" aria-label="Close sidebar"
                 @click="open = false">
           <WsIcon name="times" :size="14" />
         </button>
       </div>
 
-      <div class="sb-project-band">
-        <div class="sb-project-row">
-          <WsMenu v-model:open="projectMenuOpen" align="left">
-            <template #trigger="{ toggle: tgl, open: mo }">
-              <button type="button" class="sb-project ws-press" :aria-expanded="mo" aria-label="Switch project"
-                      @click="tgl">
-                <span class="sb-project-tile" :style="tileStyle(activeProject)">{{ projectInitial(activeProject) }}</span>
-                <span class="sb-project-name">
-                  <span class="sb-project-title">{{ activeProject?.name || 'Select project' }}</span>
-                  <span class="sb-project-sub">Current project</span>
-                </span>
-                <WsIcon name="chevron-down" :size="14" class="sb-project-chev" />
-              </button>
-            </template>
-            <template #default="{ close }">
-              <WsMenuItem v-for="p in projects" :key="p.id" @click="chat.switchProject(p); close()">
-                <template #icon><span class="sb-menu-project-tile" :style="tileStyle(p)">{{ projectInitial(p) }}</span></template>
-                {{ p.name }}
-                <template #trailing><WsIcon v-if="activeProject?.id === p.id" name="check" :size="12" class="sb-check" /></template>
-              </WsMenuItem>
-              <WsMenuDivider />
-              <WsMenuItem icon="plus" @click="close(); openCreateDialog()">New project</WsMenuItem>
-              <WsMenuItem icon="folder" @click="close(); openExistingFolder()">Open folder…</WsMenuItem>
-            </template>
-          </WsMenu>
-          <button v-if="activeProject" type="button" class="sb-project-settings ws-press" aria-label="Edit project"
-                  title="Edit project" @click="openEditDialog(activeProject)">
-            <WsIcon name="pen-to-square" :size="14" />
-          </button>
-          <button type="button" class="sb-project-settings ws-press" aria-label="New project"
-                  title="New project" @click="openCreateDialog">
-            <WsIcon name="plus" :size="14" />
-          </button>
-        </div>
-      </div>
-
-      <div class="sb-newchat-band">
-        <WsButton variant="secondary" size="lg" aria-label="New session" @click="onNewChat()">
-          <WsIcon name="plus" :size="14" />
-          New session
-        </WsButton>
-      </div>
-
       <div class="sb-hairline" aria-hidden="true"></div>
 
       <div class="sb-body">
-        <div class="sb-sec-label ws-microlabel">Recent sessions</div>
         <div class="sb-search">
           <WsIcon name="search" :size="14" class="sb-search-ico" />
           <input v-model="search" type="text" aria-label="Search chats" placeholder="Search chats" class="ws-search" />
@@ -904,15 +888,32 @@ onMounted(async () => {
           </div>
           <div v-else-if="chatsError" class="sb-error">
             <p class="sb-error-text">{{ chatsError }}</p>
-            <button type="button" @click="chat.loadChats(projectId)" class="sb-retry ws-press">Retry</button>
+            <button type="button" @click="chat.loadChats()" class="sb-retry ws-press">Retry</button>
           </div>
           <WsPanelEmpty v-else-if="filteredChats.length === 0" icon="comments"
                         label="No sessions yet" hint="Start a new session to begin" />
 
-          <template v-else v-for="[groupName, list] in groups" :key="groupName">
-            <div class="sb-group-label ws-microlabel">{{ groupName }}</div>
-            <div class="sb-group">
-              <div v-for="c in list" :key="chatIdOf(c)"
+          <template v-else v-for="node in projectTree" :key="node.project.id">
+            <div class="sb-tree-head">
+              <button type="button" class="sb-tree-toggle ws-press"
+                      :aria-expanded="!collapsedProjects.has(node.project.id)"
+                      @click="toggleProject(node.project.id)">
+                <WsIcon :name="collapsedProjects.has(node.project.id) ? 'chevron-right' : 'chevron-down'"
+                        :size="11" class="sb-tree-chev" />
+                <span class="sb-project-tile sb-project-tile--sm" :style="tileStyle(node.project)">{{ projectInitial(node.project) }}</span>
+                <span class="sb-tree-name ws-truncate" :class="{ 'is-missing': node.project.missing }">{{ node.project.name }}</span>
+                <span v-if="node.chats.filter(isRunning).length" class="sb-tree-live">
+                  <UiSpinner :size="11" />
+                </span>
+              </button>
+              <button v-if="!node.project.missing" type="button" class="sb-row-menu sb-tree-add ws-press"
+                      :aria-label="'New session in ' + node.project.name"
+                      @click.stop="newSessionIn(node.project)">
+                <WsIcon name="plus" :size="13" />
+              </button>
+            </div>
+            <div v-show="!collapsedProjects.has(node.project.id)" class="sb-group sb-group--tree">
+              <div v-for="c in node.chats" :key="chatIdOf(c)"
                    class="chat-row chat-row--touch"
                    :class="{ 'is-active': isActive(c) }"
                    role="button" tabindex="0"
@@ -1049,6 +1050,13 @@ onMounted(async () => {
 <style scoped>
 /* ── Desktop sidebar: clipping column with a width transition ── */
 .ws-sidebar {
+  /* ── Tree metrics ──────────────────────────────────────────────────────
+     Declared on the PANEL ROOT so every descendant inherits them. They used to
+     live on .sb-tree-head, where the child group — a SIBLING — could not
+     resolve them, so var() fell back to nothing and the indent computed to 0:
+     every session sat 54px to the LEFT of its folder name. */
+  --tree-pad: 6px;
+  --tree-child-x: 54px;    /* measured: where the folder NAME starts, from the list edge */
   position: relative;
   width: var(--ws-sidebar-w); min-width: var(--ws-sidebar-w);
   flex: none;
@@ -1150,7 +1158,53 @@ onMounted(async () => {
 .sb-collapse:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
 
 /* project row: colored tile + name + chevron, menu + settings gear */
-.sb-project-band { flex: none; padding: 8px 12px 4px; }
+/* ── Project tree ────────────────────────────────────────────────────────
+   A project is a folder: one collapsible header per folder, its sessions
+   nested beneath. Reads as a filesystem, which is what it is. */
+/* ONE indent unit governs header, rail and children, so the hover surface and
+   the text can never disagree (the old 12px/30px pair left the row background
+   starting at a third, unrelated edge). */
+.sb-tree-head {
+  display: flex; align-items: center; gap: 0;
+  margin-top: 4px; padding-right: 4px;
+  border-radius: var(--ws-radius-md);
+}
+/* Active folder = where a composer-started session lands. */
+.sb-tree-head.is-active-project { background: var(--ws-surface-50); }
+.sb-tree-toggle {
+  display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0;
+  padding: 4px var(--tree-pad); border: 0; background: none; cursor: pointer;
+  font-size: var(--ws-fs-12); font-weight: 600; color: var(--ws-ink);
+  text-align: left; border-radius: var(--ws-radius-md);
+}
+.sb-tree-toggle:hover { background: var(--ws-surface-50); }
+.sb-tree-chev { flex: none; color: var(--ws-muted); }
+.sb-project-tile--sm { width: 16px; height: 16px; font-size: 9px; }
+.sb-tree-name { flex: 1; min-width: 0; }
+.sb-tree-name.is-missing { color: var(--ws-muted); font-style: italic; }
+.sb-tree-live { flex: none; display: inline-flex; color: var(--ws-primary); }
+.sb-tree-add { opacity: 0; }
+.sb-tree-head:hover .sb-tree-add, .sb-tree-add:focus-visible { opacity: 1; }
+/* Sessions hang under their folder. A hairline rail states the parentage —
+   whitespace alone read as an unrelated list under a heading.
+
+   The indent is DERIVED, not guessed: a child's text must start at the same x
+   as the folder's NAME, which sits after pad + chevron + gap + tile + gap
+   (6+11+5+16+5 = 43px). The row itself adds 4px of its own padding, and the
+   group is offset by the header's pad, so the indent is 43 - 6 - 4 = 33px.
+   Getting this wrong shifted every child LEFT of its folder, which read as a
+   sibling list rather than children. */
+/* Child rows align with the folder NAME. The offset is stated once, as a
+   variable, and both the rail and the text derive from it — hardcoding the two
+   separately is what left every child 42px to the LEFT of its folder. */
+.sb-group--tree {
+  margin-left: var(--tree-pad);
+  padding-left: calc(var(--tree-child-x) - var(--tree-pad));
+  border-left: 1px solid var(--ws-border);
+}
+/* The row's own 8px left padding is part of the base .chat-row rule; zero it
+   here and let the GROUP own the offset, so the two can never disagree. */
+.sb-group--tree > .chat-row { padding-left: 0; }
 /* The WsMenu anchor must FILL the row so the project button's flex:1
    reaches the settings gear — a shrink-to-fit anchor left ~31px dead
    space after the gear (the trigger button's flex only applied inside
@@ -1196,15 +1250,12 @@ onMounted(async () => {
 
 /* New chat: surface-50 fill, hairline border, darker border on hover
    (accent lives in the composer, not here) */
-.sb-newchat-band { flex: none; padding: 4px 12px 8px; }
 /* WsButton secondary/lg supplies all chrome; only band-fit lives here.
    Scoped data-v attr won't reach the child button root — use :deep. */
-.sb-newchat-band :deep(.ws-btn) { width: 100%; gap: 6px; }
 .sb-newchat-ico { color: var(--ws-muted); flex-shrink: 0; }
 .sb-hairline { flex: none; height: 1px; margin: 0 12px; background: var(--ws-border); }
 
 .sb-body { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
-.sb-sec-label { flex: none; padding: 8px 12px 4px; }
 /* Mockup .sidebar-search: borderless input row between hairlines */
 .sb-search {
   flex: none; display: flex; align-items: center; gap: 8px;
@@ -1318,6 +1369,8 @@ onMounted(async () => {
 
 /* ── Mobile drawer ── */
 .ws-drawer {
+  --tree-pad: 6px;
+  --tree-child-x: 54px;
   position: fixed; inset-block: 0; left: 0;
   width: min(85vw, var(--ws-sidebar-w));
   z-index: var(--ws-z-sidebar);

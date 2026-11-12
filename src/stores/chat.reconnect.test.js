@@ -159,12 +159,12 @@ describe('run-scoped stream state', () => {
 
   it.each(['Completed', 'Failed', 'Cancelled'])('applies a %s snapshot immediately with a fresh source', async (state) => {
     routeHistory(() => ({ runId: 'run-1', state: 'Running' }));
-    route('/api/projects/p1/chats', () => [{ id: 'chat-1', run: { runId: 'run-1', state } }]);
+    route('/api/chats/all', () => [{ id: 'chat-1', projectId: 'p1', run: { runId: 'run-1', state } }]);
     await store.loadHistory('chat-1', 'T');
     const source = eventSourceInstances[0];
     expect(store.runningChatIds.has('chat-1')).toBe(true);
 
-    await store.loadChats('p1');
+    await store.loadChats();
 
     expect(store.runningChatIds.has('chat-1')).toBe(false);
     expect(source.closed).toBe(false);

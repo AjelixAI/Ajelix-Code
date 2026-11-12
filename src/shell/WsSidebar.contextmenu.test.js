@@ -36,6 +36,7 @@ vi.mock('../stores/chat.js', () => ({ useChatStore: () => chatMock }));
 // Real refs, created after hoisting so storeToRefs can unwrap them.
 const { ref } = await import('vue');
 chatMock.projectId = ref('p1');
+chatMock.projects = ref([{ id: 'p1', name: 'Demo' }]);
 chatMock.chatId = ref('c1');
 chatMock.chatsLoading = ref(false);
 chatMock.chatsError = ref('');

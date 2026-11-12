@@ -178,6 +178,15 @@ pub async fn chat_list(
 }
 
 #[tauri::command]
+pub async fn chats_list_all(
+    query: Option<String>,
+    state: State<'_, HostedState>,
+) -> CommandResult<Vec<ChatSummary>> {
+    let state = state.inner().clone();
+    blocking(move || state.storage.list_all_chats(query.as_deref())).await
+}
+
+#[tauri::command]
 pub async fn chat_create(
     project_id: String,
     agent_id: Option<String>,

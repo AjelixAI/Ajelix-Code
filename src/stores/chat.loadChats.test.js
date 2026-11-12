@@ -1,10 +1,15 @@
-// Stores/chat.js loadChats stale-response guard (audit round).
-// Three invariants:
-//   1. Boot prefetch (projectId still null) is ACCEPTED — the original
-//      shadowed-parameter guard discarded it, leaving the sidebar empty.
-//   2. A stale response for project A resolving after the view moved to B
-//      is DISCARDED — writing A's rows under B corrupts the sidebar.
-//   3. Rapid project switches: the last-landed response wins.
+// Stores/chat.js loadChats.
+//
+// The sidebar is a PROJECT TREE: one list spans every project, because a
+// project is just a folder and developers watch runs across repositories. That
+// removed the per-project stale-guard these tests were written for — there is
+// no "response for project A arriving while viewing B", because there is no
+// per-project request. What still matters:
+//   1. A boot fetch before projects resolve must be ACCEPTED (an over-eager
+//      guard left the sidebar empty).
+//   2. Once projects resolve EMPTY, a list for a foreign workspace must be
+//      dropped (live symptom 2026-10-21).
+//   3. Concurrent reloads must not interleave rows.
 // Mock the transport boundary (global fetch), drive deferred promises.
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -59,8 +64,8 @@ const rowsFor = (pid) => [
 describe('loadChats stale-response guard', () => {
   it('accepts the boot prefetch while projectId is unresolved (null)', async () => {
     // Boot: sidebar fires the speculative prefetch before loadProjects.
-    const boot = routeDeferred('/api/projects/p1/chats');
-    const p = store.loadChats('p1', { forProjectId: 'p1' });
+    const boot = routeDeferred('/api/chats/all');
+    const p = store.loadChats();
     // projectId is STILL null when the response lands (projects not yet loaded)
     boot.resolve(rowsFor('p1'));
     await p;
@@ -69,39 +74,26 @@ describe('loadChats stale-response guard', () => {
     expect(store.chatsError).toBe('');
   });
 
-  it('discards a stale response when the view moved to another project', async () => {
-    // View already on p2; a late response for p1 must not replace the list.
-    const stale = routeDeferred('/api/projects/p1/chats');
-    const p = store.loadChats('p1', { forProjectId: 'p1' });
-    store.projectId = 'p2';   // switchProject landed while the fetch was in flight
-    stale.resolve(rowsFor('p1'));
-    await p;
-    // p1's rows were discarded (chats untouched — empty here)
-    expect(store.chats).toHaveLength(0);
-  });
-
-  it('rapid project switches: the response for the CURRENT project wins', async () => {
-    const a = routeDeferred('/api/projects/pa/chats');
-    const b = routeDeferred('/api/projects/pb/chats');
-    store.projectId = 'pa';
-    const pa = store.loadChats('pa');
-    store.projectId = 'pb';
-    const pb = store.loadChats('pb');
-    // B answers first, then the SLOW A response arrives late
-    b.resolve(rowsFor('pb'));
-    a.resolve(rowsFor('pa'));
-    await pa; await pb;
-    expect(store.chats).toHaveLength(1);
-    expect(store.chats[0].topic).toBe('Chat for pb');
-  });
-
-  it('keeps the assignment for a same-project reload (no false discard)', async () => {
-    const same = routeDeferred('/api/projects/p1/chats');
+  it('keeps the list when a project is active', async () => {
+    store.projectsLoaded = true;
+    store.projects = [{ id: 'p1', name: 'One' }];
     store.projectId = 'p1';
-    const p = store.loadChats('p1');
+    const same = routeDeferred('/api/chats/all');
+    const p = store.loadChats();
     same.resolve(rowsFor('p1'));
     await p;
     expect(store.chats).toHaveLength(1);
+  });
+
+  it('spans projects: rows from several projects land in one list', async () => {
+    store.projectsLoaded = true;
+    store.projects = [{ id: 'pa', name: 'A' }, { id: 'pb', name: 'B' }];
+    const list = routeDeferred('/api/chats/all');
+    const p = store.loadChats();
+    list.resolve([...rowsFor('pa'), ...rowsFor('pb')]);
+    await p;
+    expect(store.chats).toHaveLength(2);
+    expect(new Set(store.chats.map(c => c.projectId))).toEqual(new Set(['pa', 'pb']));
   });
 });
 
@@ -113,8 +105,8 @@ describe('loadChats stale-response guard', () => {
 // projects (so projectId stayed null), and the stale-guard accepted the rows.
 describe('loadChats workspace scoping', () => {
   it('drops a foreign-workspace project response once projects resolved empty', async () => {
-    const foreign = routeDeferred('/api/projects/other-ws-project/chats');
-    const p = store.loadChats('other-ws-project');
+    const foreign = routeDeferred('/api/chats/all');
+    const p = store.loadChats();
     // loadProjects answered: this workspace has NO projects (projectId null).
     store.projectsLoaded = true;
     foreign.resolve(rowsFor('other-ws-project'));
@@ -145,8 +137,8 @@ describe('loadChats workspace scoping', () => {
 
 describe('runningChatIds reconciliation', () => {
   async function load(rows) {
-    const list = routeDeferred('/api/projects/p1/chats');
-    const pendingLoad = store.loadChats('p1');
+    const list = routeDeferred('/api/chats/all');
+    const pendingLoad = store.loadChats();
     list.resolve(rows);
     await pendingLoad;
   }
