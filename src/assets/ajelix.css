@@ -207,9 +207,6 @@
 .message-content { max-width: 100%; overflow-x: auto; overflow-y: hidden; }
 .message-content table { display: block; max-width: 100%; overflow-x: auto; }
 
-
-
-
 /* Collapsed-sidebar affordance button: B2C reveal timing (.28s, --ease),
    width-driven so the header "slides" left as the panel disappears.
    Branding lives in the sidebar rail; this is the open-glyph button only. */
@@ -368,10 +365,16 @@
 }
 
 /* ════════ ConfirmDialog (delete chat etc.) — native spec ════════
-   PrimeVue injected styles can be absent/overridden at runtime (styled-mode
-   injection order with Tailwind layers); restyle explicitly with our tokens
-   — selectors are scoped + weighted so these rules always win. */
-.p-confirmdialog[data-pc-name="confirmdialog"] {
+   Anchor on `.aj-confirm` (the class WE pass to <ConfirmDialog>) plus the
+   generic `.p-confirmdialog`.
+
+   The previous selectors keyed on `[data-pc-name="confirmdialog"]`. PrimeVue 5
+   no longer emits that attribute (it moved to `data-p`), so EVERY rule in this
+   block silently stopped matching: the footer buttons fell back to unstyled
+   <button> elements and the card lost its radius/shadow. A class we own cannot
+   be removed by a library upgrade. */
+.aj-confirm,
+.p-confirmdialog {
   border-radius: var(--ws-radius-2xl);
   border: 1px solid var(--ws-border);
   box-shadow: var(--ws-shadow);
@@ -379,38 +382,61 @@
   max-width: 26rem;
   overflow: hidden;
 }
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-header { padding: 1.05rem 1.15rem .25rem; font-size: var(--ws-fs-15); font-weight: 600; color: var(--ws-ink); }
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-header-icons { position: absolute; top: .65rem; inset-inline-end: .65rem; }
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-header-close {
+.aj-confirm .p-dialog-header,
+.p-confirmdialog .p-dialog-header {
+  padding: 1.05rem 1.15rem .25rem;
+  font-size: var(--ws-fs-15); font-weight: 600; color: var(--ws-ink);
+}
+.aj-confirm .p-dialog-header-icons,
+.p-confirmdialog .p-dialog-header-icons { position: absolute; top: .65rem; inset-inline-end: .65rem; }
+.aj-confirm .p-dialog-header-close,
+.p-confirmdialog .p-dialog-header-close {
   width: 28px; height: 28px; border-radius: var(--ws-radius-lg);
   background: transparent; border: 0; cursor: pointer; color: var(--ws-muted);
 }
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-header-close:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-content { padding: .35rem 1.15rem 1rem; font-size: var(--ws-fs-15); line-height: 1.55; color: var(--ws-muted); }
-/* The theme's primevue layer sets --p-confirmdialog-message-font-size
-   (0.875rem) on the span itself — beat it so the body text is one voice. */
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-confirmdialog-message { font-size: var(--ws-fs-15); }
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-footer {
-  display: flex; justify-content: flex-end; align-items: center; gap: .5rem;
-  padding: .7rem 1.15rem 1rem; border-top: 1px solid var(--ws-border); background: var(--ws-surface);
+.aj-confirm .p-dialog-header-close:hover,
+.p-confirmdialog .p-dialog-header-close:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+.aj-confirm .p-dialog-content,
+.p-confirmdialog .p-dialog-content {
+  padding: .35rem 1.15rem 1rem;
+  font-size: var(--ws-fs-15); line-height: 1.55; color: var(--ws-muted);
 }
-/* buttons: PrimeVue may not inject .p-button styles → style BOTH the button
-   element and its inner label/dropdown spans for every state */
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-footer button,
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-footer .p-button {
+/* The theme's primevue layer sets --p-confirmdialog-message-font-size on the
+   span itself — beat it so the body text is one voice. */
+.aj-confirm .p-confirmdialog-message,
+.p-confirmdialog .p-confirmdialog-message { font-size: var(--ws-fs-15); }
+.aj-confirm .p-dialog-footer,
+.p-confirmdialog .p-dialog-footer {
+  display: flex; justify-content: flex-end; align-items: center; gap: .5rem;
+  padding: .7rem 1.15rem 1rem;
+  border-top: 1px solid var(--ws-border); background: var(--ws-surface);
+}
+
+/* Footer actions. PrimeVue may inject no .p-button styling at all, so the
+   BUTTON ELEMENT is the reliable target — it is present in every version. */
+.aj-confirm .p-dialog-footer button,
+.p-confirmdialog .p-dialog-footer button {
   min-width: 4.75rem; height: 2.25rem; padding-inline: .9rem;
   border-radius: var(--ws-radius-lg); border: 0; cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center;
-  font-size: var(--ws-fs-14); font-weight: 600; font-family: inherit; /* dialog actions: 14px tier */
+  font-size: var(--ws-fs-14); font-weight: 600; font-family: inherit;
   background: transparent; color: var(--ws-muted);
   transition: background-color .15s ease, color .15s ease;
 }
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-footer .p-button:hover,
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-footer button:hover { background: #f3f4f6; color: var(--ws-ink); }
-/* the SECOND button in the footer = the confirm action → destructive red */
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-footer .p-button:nth-child(2),
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-footer button:nth-child(2) { background: #dc2626; color: #fff; }
-.p-confirmdialog[data-pc-name="confirmdialog"] .p-dialog-footer .p-button:nth-child(2):hover { background: #b91c1c; }
+.aj-confirm .p-dialog-footer button:hover,
+.p-confirmdialog .p-dialog-footer button:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+/* The SECOND button is the confirm action. Destructive red is correct for the
+   delete confirmations this host serves; a non-destructive confirm overrides
+   it by passing its own class. */
+.aj-confirm .p-dialog-footer button:nth-child(2),
+.p-confirmdialog .p-dialog-footer button:nth-child(2) { background: #dc2626; color: #fff; }
+.aj-confirm .p-dialog-footer button:nth-child(2):hover,
+.p-confirmdialog .p-dialog-footer button:nth-child(2):hover { background: #b91c1c; color: #fff; }
+/* Keyboard focus must stay visible on a destructive action. */
+.aj-confirm .p-dialog-footer button:focus-visible,
+.p-confirmdialog .p-dialog-footer button:focus-visible {
+  outline: 2px solid var(--ws-primary); outline-offset: 2px;
+}
 
 /* ════════ ConfirmDialog (delete chat etc.) — popup menus ════════
    PrimeVue Menu overlay. Mobile: ≥44dp rows, sheet-like chrome, 16px radius;

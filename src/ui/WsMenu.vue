@@ -55,11 +55,18 @@ function measure() {
   const menuH = menuEl.value?.offsetHeight || 0;
   const below = window.innerHeight - r.bottom;
   up.value = menuH && below < menuH + 12 && r.top > menuH + 12;
-  const left = r.left;
-  const right = window.innerWidth - r.right;
+  // CLAMP to the viewport. Anchoring the card's right edge to a trigger that
+  // sits near the LEFT edge pushed a 220px menu ~90px off-screen (only its last
+  // characters were visible). An aligned menu still prefers its anchor, but it
+  // must never leave the window — that is what every real menu does.
+  const w = menuEl.value?.offsetWidth || 220;
+  const gutter = 8;
+  let left = props.align === 'right' ? r.right - w : r.left;
+  left = Math.min(left, window.innerWidth - w - gutter);
+  left = Math.max(gutter, left);
   style.value = up.value
-    ? { top: `${Math.max(8, r.top - 6)}px`, transform: 'translateY(-100%)', ...(props.align === 'right' ? { right: `${right}px` } : { left: `${left}px` }) }
-    : { top: `${r.bottom + 6}px`, ...(props.align === 'right' ? { right: `${right}px` } : { left: `${left}px` }) };
+    ? { top: `${Math.max(8, r.top - 6)}px`, transform: 'translateY(-100%)', left: `${left}px` }
+    : { top: `${r.bottom + 6}px`, left: `${left}px` };
 }
 
 async function show() {

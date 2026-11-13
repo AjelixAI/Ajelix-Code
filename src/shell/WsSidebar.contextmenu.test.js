@@ -78,7 +78,7 @@ beforeEach(() => { chatMock.toggleStar.mockClear(); chatMock.deleteChat.mockClea
 describe('chat row context menu', () => {
   it('opens on right-click and lists the row actions', async () => {
     const w = mountSidebar();
-    const row = w.find('.chat-row');
+    const row = w.find('.aj-tree-row[aria-level="2"]');
     expect(row.exists()).toBe(true);
     await row.trigger('contextmenu', { clientX: 40, clientY: 60 });
     await new Promise(r => setTimeout(r, 10));
@@ -94,7 +94,7 @@ describe('chat row context menu', () => {
   it('does not open a chat or navigate on right-click', async () => {
     const w = mountSidebar();
     chatMock.openChat.mockClear();
-    await w.find('.chat-row').trigger('contextmenu', { clientX: 10, clientY: 10 });
+    await w.find('.aj-tree-row[aria-level="2"]').trigger('contextmenu', { clientX: 10, clientY: 10 });
     await new Promise(r => setTimeout(r, 10));
     expect(chatMock.openChat).not.toHaveBeenCalled();
     w.unmount();
@@ -102,7 +102,7 @@ describe('chat row context menu', () => {
 
   it('runs the action from the context menu', async () => {
     const w = mountSidebar();
-    await w.find('.chat-row').trigger('contextmenu', { clientX: 10, clientY: 10 });
+    await w.find('.aj-tree-row[aria-level="2"]').trigger('contextmenu', { clientX: 10, clientY: 10 });
     await new Promise(r => setTimeout(r, 10));
     const star = w.findAll('.ctx-item').find(b => b.text().includes('Star'));
     await star.trigger('click');

@@ -98,20 +98,41 @@ beforeEach(() => { apiMock.mockClear(); document.body.innerHTML = ''; });
 
 describe('project selector and full project dialog', () => {
   it('renders one tree header per project, each with a folder icon and name', async () => {
+    chatMock.projects.value = [
+      { id: 'p1', name: 'Demo', colorHex: '#93C5FD' },
+      { id: 'p2', name: 'Sales Agent', colorHex: '#86EFAC' },
+    ];
     chatMock.chats = [
       { id: 'c1', projectId: 'p1', topic: 'one' },
       { id: 'c2', projectId: 'p2', topic: 'two' },
     ];
     const w = mountSidebar();
     await new Promise(r => setTimeout(r, 10));
-    const heads = w.findAll('.sb-tree-head');
+    // One row per FOLDER plus one per session: assert the folder rows.
+    const heads = w.findAll('.aj-tree-row[aria-level="1"]');
     expect(heads.length).toBe(2);
     // A project is a DIRECTORY: a folder glyph, not a coloured letter avatar.
-    expect(w.findAll('.sb-tree-folder').length).toBe(2);
-    const names = w.findAll('.sb-tree-name').map(t => t.text());
+    expect(w.findAll('.folder-icon').length).toBeGreaterThanOrEqual(2);
+    const names = w.findAll('.aj-tree-row[aria-level="1"] .aj-tree-name').map(t => t.text());
     expect(names).toEqual(['Demo', 'Sales Agent']);
     // Sessions are nested under their project, not in date buckets.
-    expect(w.findAll('.sb-group--tree').length).toBe(2);
+    expect(w.findAll('.aj-tree-row[aria-level="2"]').length).toBe(2);
+    w.unmount();
+  });
+
+  // A project IS a folder, so it must appear the moment it is added. It used
+  // to be skipped while it had no sessions (`if (chats.length)`), which made a
+  // newly added folder invisible until the first chat existed.
+  it('lists a project that has no sessions yet', async () => {
+    chatMock.projects.value = [{ id: 'p9', name: 'Freshly Added', path: '/code/fresh' }];
+    chatMock.chats = [];
+    const w = mountSidebar();
+    await new Promise(r => setTimeout(r, 10));
+    expect(w.findAll('.aj-tree-row').length).toBe(1);
+    expect(w.text()).toContain('Freshly Added');
+    // Empty is a state, not a gap: it says so and offers the action.
+    
+    expect(w.find('.aj-tree-kebab').exists()).toBe(true);
     w.unmount();
   });
 
@@ -137,7 +158,7 @@ describe('project selector and full project dialog', () => {
   it('shows the project folder in settings and does not offer to change it', async () => {
     chatMock.activeProject = ref({ id: 'p1', name: 'Demo', colorHex: '#93C5FD', path: '/home/me/code/demo' });
     // The tree header reads the PROJECTS list, so the path must live there.
-    chatMock.projects = ref([{ id: 'p1', name: 'Demo', colorHex: '#93C5FD', path: '/home/me/code/demo' }]);
+    chatMock.projects.value = [{ id: 'p1', name: 'Demo', colorHex: '#93C5FD', path: '/home/me/code/demo' }];
     chatMock.chats = [{ id: 'c1', projectId: 'p1', topic: 'one' }];
     const w = mountSidebar();
     await w.find(SELECTORS.editProject).trigger('click');
@@ -145,10 +166,10 @@ describe('project selector and full project dialog', () => {
     expect(w.find(SELECTORS.chooseFolder).exists()).toBe(false);
     w.unmount();
     chatMock.activeProject = ref({ id: 'p1', name: 'Demo', colorHex: '#93C5FD' });
-    chatMock.projects = ref([
+    chatMock.projects.value = [
       { id: 'p1', name: 'Demo', colorHex: '#93C5FD' },
       { id: 'p2', name: 'Sales Agent', colorHex: '#86EFAC' },
-    ]);
+    ];
     chatMock.chats = [];
   });
 

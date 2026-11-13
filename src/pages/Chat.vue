@@ -39,7 +39,9 @@ import WsAppShell from '../shell/WsAppShell.vue';
 const chat = useChatStore();
 
 import logoLight from '../assets/ajelixcode-logo-light-bg.png';
+import logoLight2x from '../assets/ajelixcode-logo-light-bg@2x.png';
 import logoDark from '../assets/ajelixcode-logo-dark-bg.png';
+import logoDark2x from '../assets/ajelixcode-logo-dark-bg@2x.png';
 const { isStreaming } = storeToRefs(chat);
 
 const toast = useToast();
@@ -283,10 +285,18 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
                rather than CSS filters: the artwork is dark ink on transparent,
                which disappears on the dark theme. -->
           <div :key="emptyStateKey" class="hero-brand" @click="emptyStateKey++">
+            <!-- srcset, not a single bitmap: a 161px-wide <img> fed a 1328px
+                 file makes the browser do an 8x resample at 1x DPR but wastes
+                 it at 2x. The 2x rendition is exactly 322x72, so both DPRs get
+                 a clean integer downscale. width/height are pinned to integers
+                 because 36px * (1328/297) = 160.97 — a fractional box forces
+                 sub-pixel resampling, which is what made the lockup soft. -->
             <img class="hero-logo hero-logo--light" :src="logoLight"
-                 alt="AjelixCode" draggable="false" />
+                 :srcset="`${logoLight} 1x, ${logoLight2x} 2x`"
+                 width="161" height="36" alt="AjelixCode" draggable="false" />
             <img class="hero-logo hero-logo--dark" :src="logoDark"
-                 alt="AjelixCode" draggable="false" />
+                 :srcset="`${logoDark} 1x, ${logoDark2x} 2x`"
+                 width="161" height="36" alt="AjelixCode" draggable="false" />
           </div>
           <h1 class="hero-title">What are we building today?</h1>
           <div class="hero-composer">
@@ -359,13 +369,18 @@ const pendingTodos = computed(() => chat.todos.some(x => x.status === 'pending' 
 }
 .hero-title {
   margin: 0;
-  font-size: 19px; line-height: 1.4; font-weight: 500;
-  /* Ink at 72%: present, but never competing with the wordmark above it. */
-  color: color-mix(in srgb, var(--ws-ink) 72%, transparent);
-  letter-spacing: -.01em;
+  font-size: 19px; line-height: 1.45; font-weight: 500;
+  /* FULL ink. The previous value was ink at 72% alpha, which on a #fafafa
+     ground composites to a washed grey — alpha-blended small text is the
+     classic "soft heading" cause, and it also failed contrast. Hierarchy comes
+     from size and spacing, not from fading the type. */
+  color: var(--ws-ink);
+  letter-spacing: -.011em;
   text-align: center;
   text-wrap: balance;
   max-width: 34ch;
+  /* Crisp rendering for a single display line. */
+  text-rendering: optimizeLegibility;
 }
 .hero-composer { width: 100%; }
 

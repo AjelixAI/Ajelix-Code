@@ -89,3 +89,51 @@ b, strong { font-weight: 600; }
 
 /* ── Truncation helper ── */
 .ws-truncate { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ════════ Tree rows (shared) ════════════════════════════════════════════
+   ONE tree anatomy for every tree in the app: the Workspace file tree and the
+   project/session tree in the sidebar. They were written separately and drifted
+   (34px rows here, 22px-there-but-40px-when-narrow); a single definition means
+   a new tree cannot invent its own rhythm.
+
+   Depth is expressed by the caller via paddingLeft (8 + depth*16), matching
+   what FilePanel has always done. */
+.aj-tree-row {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 34px; padding: 4px 8px; border-radius: var(--ws-radius-md);
+  cursor: pointer; user-select: none;
+  font-size: var(--ws-fs-13); color: var(--ws-muted);
+  transition: background var(--ws-dur-fast) ease;
+}
+.aj-tree-row:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+.aj-tree-row.aj-tree-row--active { background: var(--ws-surface-100); color: var(--ws-ink); font-weight: 500; }
+/* Adjacent active rows (a folder AND its open session) would fuse into one
+   block; a 2px gap keeps them legible as two. */
+.aj-tree-row + .aj-tree-row.aj-tree-row--active { margin-top: 2px; }
+.aj-tree-row:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: -2px; }
+
+/* Chevron: rotates in place, no icon swap, so the row never reflows. */
+.aj-tree-chev {
+  flex: none; color: var(--ws-muted);
+  transition: transform var(--ws-dur-fast) ease;
+  transform-origin: 50% 50%;
+}
+/* Closed by default (points right); open rotates to point down. */
+.aj-tree-chev { transform: rotate(0deg); }
+.aj-tree-chev[data-open="true"] { transform: rotate(90deg); }
+.aj-tree-slot { width: 10px; flex: none; }
+.aj-tree-name {
+  flex: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.aj-tree-row .aj-tree-kebab {
+  flex: none; width: 22px; height: 22px; min-height: 0;
+  display: grid; place-items: center;
+  border: 0; border-radius: var(--ws-radius-sm); background: none;
+  color: var(--ws-muted); cursor: pointer;
+  opacity: 0; transition: opacity .12s ease, background var(--ws-dur-fast) ease;
+}
+.aj-tree-row:hover .aj-tree-kebab,
+.aj-tree-row:focus-within .aj-tree-kebab,
+.aj-tree-row.aj-tree-row--active .aj-tree-kebab { opacity: 1; }
+.aj-tree-row .aj-tree-kebab:hover { background: var(--ws-surface-150); color: var(--ws-ink); }
