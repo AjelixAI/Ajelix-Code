@@ -183,9 +183,11 @@ const projectTree = computed(() => {
     if (b.id === activeId) return 1;
     return 0;
   });
+  // "Active" only carries information when a choice exists.
+  const multi = ordered.length > 1;
   for (const p of ordered) {
     const chats = byProject.get(p.id) || [];
-    if (chats.length) rows.push({ project: p, chats, isActive: p.id === activeId });
+    if (chats.length) rows.push({ project: p, chats, isActive: multi && p.id === activeId });
     byProject.delete(p.id);
   }
   // Sessions whose project is gone (folder deleted from disk): still listed,
@@ -222,6 +224,24 @@ function railWord(c) {
   const words = t.split(/\s+/).filter(w => w && !stop.has(w.toLowerCase()));
   const w = (words[0] || t).replace(/[^\w\u00C0-\u024F-]/g, '');
   return (w || t).slice(0, 7);
+}
+
+/**
+ * The project's PARENT directory, as a human reads it. The leaf is omitted on
+ * purpose: the folder's own name is already the line above, so repeating it
+ * ("Ajelix_Desktop" over "…/Ajelix_Desktop") wasted the width and truncated the
+ * only part that adds information — where the folder lives.
+ */
+function displayPath(path) {
+  if (!path) return '';
+  let clean = String(path).replace(/^\\\\\?\\/, '').replace(/[\\/]+$/, '');
+  const home = String(chat.homeDir || '').replace(/[\\/]+$/, '');
+  if (home && clean.toLowerCase().startsWith(home.toLowerCase())) {
+    clean = '~' + clean.slice(home.length);
+  }
+  clean = clean.replace(/\\/g, '/').replace(/\/+$/, '');
+  const cut = clean.lastIndexOf('/');
+  return cut > 0 ? clean.slice(0, cut) : clean;
 }
 
 function chatTitle(c) {
@@ -471,7 +491,7 @@ async function openExistingFolder() {
     await chat.loadProjects();
     const fresh = chat.projects.find(x => (x.id || x.Id) === (project.id || project.Id)) || project;
     if (chat.isStreaming) {
-      toast.add({ severity: 'info', summary: 'Folder opened', detail: 'Switching mid-run is blocked; it is now in the project menu.', life: 5000 });
+      toast.add({ severity: 'info', summary: 'Folder opened', detail: 'Switching mid-run is blocked; it is now in the project tree.', life: 5000 });
       return;
     }
     chat.switchProject(fresh);
@@ -699,12 +719,22 @@ onMounted(async () => {
             <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="sb-lockup-img sb-lockup-light" />
             <img src="../assets/ajelix-lockup-dark.png" alt="Ajelix" class="sb-lockup-img sb-lockup-dark" aria-hidden="true" />
           </a>
-          <!-- Panel-level action, in the panel's own header: a folder is added
-               once, whereas sessions are added per folder (the tree's +). -->
-          <button type="button" class="sb-collapse ws-press" title="Add project folder"
-                  aria-label="Add project folder" @click="openCreateDialog">
-            <WsIcon name="folder-open" :size="14" />
-          </button>
+          <!-- Adding a FOLDER is a panel-level action with two intents:
+               open an existing repository (the common case for a coding tool)
+               or create a new one. A single dialog-only button hid the first,
+               and asked for name/colour before you could just open a repo. -->
+          <WsMenu align="right">
+            <template #trigger="{ toggle: tgl, open: mo }">
+              <button type="button" class="sb-collapse ws-press" title="Add project"
+                      aria-label="Add project" :aria-expanded="mo" @click="tgl">
+                <WsIcon name="folder-open" :size="14" />
+              </button>
+            </template>
+            <template #default="{ close }">
+              <WsMenuItem icon="folder" @click="close(); openExistingFolder()">Open folder…</WsMenuItem>
+              <WsMenuItem icon="plus" @click="close(); openCreateDialog()">New project…</WsMenuItem>
+            </template>
+          </WsMenu>
           <button type="button" class="sb-collapse ws-press" title="Collapse (Ctrl+B)" aria-label="Collapse sidebar"
                   @click="open = false">
             <WsIcon name="sidebar" :size="14" />
@@ -756,8 +786,13 @@ onMounted(async () => {
                         @click="toggleProject(node.project.id)">
                   <WsIcon :name="collapsedProjects.has(node.project.id) ? 'chevron-right' : 'chevron-down'"
                           :size="11" class="sb-tree-chev" />
-                  <span class="sb-project-tile sb-project-tile--sm" :style="tileStyle(node.project)">{{ projectInitial(node.project) }}</span>
-                  <span class="sb-tree-name ws-truncate" :class="{ 'is-missing': node.project.missing }">{{ node.project.name }}</span>
+                  <WsIcon :name="collapsedProjects.has(node.project.id) ? 'folder' : 'folder-open'"
+                          :size="13" class="sb-tree-folder" />
+                  <span class="sb-tree-labels">
+                    <span class="sb-tree-name ws-truncate" :class="{ 'is-missing': node.project.missing }">{{ node.project.name }}</span>
+                    <span v-if="node.project.path" class="sb-tree-path ws-truncate"
+                          :title="node.project.path">{{ displayPath(node.project.path) }}</span>
+                  </span>
                   <span v-if="node.chats.filter(isRunning).length" class="sb-tree-live"
                         :title="node.chats.filter(isRunning).length + ' running'">
                     <UiSpinner :size="11" />
@@ -856,10 +891,18 @@ onMounted(async () => {
           <img src="../assets/ajelix-lockup.png" alt="Ajelix" class="sb-lockup-img sb-lockup-light" />
           <img src="../assets/ajelix-lockup-dark.png" alt="Ajelix" class="sb-lockup-img sb-lockup-dark" aria-hidden="true" />
         </a>
-        <button type="button" class="sb-collapse ws-press" title="Add project folder"
-                aria-label="Add project folder" @click="openCreateDialog">
-          <WsIcon name="folder-open" :size="14" />
-        </button>
+        <WsMenu align="right">
+          <template #trigger="{ toggle: tgl, open: mo }">
+            <button type="button" class="sb-collapse ws-press" title="Add project"
+                    aria-label="Add project" :aria-expanded="mo" @click="tgl">
+              <WsIcon name="folder-open" :size="14" />
+            </button>
+          </template>
+          <template #default="{ close }">
+            <WsMenuItem icon="folder" @click="close(); openExistingFolder()">Open folder…</WsMenuItem>
+            <WsMenuItem icon="plus" @click="close(); openCreateDialog()">New project…</WsMenuItem>
+          </template>
+        </WsMenu>
         <button type="button" class="sb-collapse ws-press" title="Close" aria-label="Close sidebar"
                 @click="open = false">
           <WsIcon name="times" :size="14" />
@@ -900,8 +943,12 @@ onMounted(async () => {
                       @click="toggleProject(node.project.id)">
                 <WsIcon :name="collapsedProjects.has(node.project.id) ? 'chevron-right' : 'chevron-down'"
                         :size="11" class="sb-tree-chev" />
-                <span class="sb-project-tile sb-project-tile--sm" :style="tileStyle(node.project)">{{ projectInitial(node.project) }}</span>
-                <span class="sb-tree-name ws-truncate" :class="{ 'is-missing': node.project.missing }">{{ node.project.name }}</span>
+                <WsIcon :name="collapsedProjects.has(node.project.id) ? 'folder' : 'folder-open'"
+                        :size="13" class="sb-tree-folder" />
+                <span class="sb-tree-labels">
+                  <span class="sb-tree-name ws-truncate" :class="{ 'is-missing': node.project.missing }">{{ node.project.name }}</span>
+                  <span v-if="node.project.path" class="sb-tree-path ws-truncate">{{ displayPath(node.project.path) }}</span>
+                </span>
                 <span v-if="node.chats.filter(isRunning).length" class="sb-tree-live">
                   <UiSpinner :size="11" />
                 </span>
@@ -1170,15 +1217,30 @@ onMounted(async () => {
   border-radius: var(--ws-radius-md);
 }
 /* Active folder = where a composer-started session lands. */
-.sb-tree-head.is-active-project { background: var(--ws-surface-50); }
+/* The active FOLDER is marked by weight + a left accent, never by a grey fill:
+   a fill is the selected-SESSION language, and using it for both made every row
+   look selected at once (reported from a screenshot with one project). */
+.sb-tree-head.is-active-project .sb-tree-name { color: var(--ws-ink); }
+.sb-tree-folder { flex: none; color: var(--ws-muted); align-self: flex-start; margin-top: 2px; }
+/* Name over path: the folder NAME identifies, the path locates. One line forced
+   them to fight for width and both truncated. */
+.sb-tree-labels { display: flex; flex-direction: column; min-width: 0; flex: 1; line-height: 1.25; }
+.sb-tree-head.is-active-project .sb-tree-folder { color: var(--ws-primary); }
+/* The path leaf disambiguates two checkouts with the same folder name; it is
+   secondary, so it truncates before the name ever does. */
+.sb-tree-path {
+  min-width: 0;
+  font-size: var(--ws-fs-10); color: var(--ws-muted);
+  font-family: var(--ws-font-mono);
+}
 .sb-tree-toggle {
-  display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0;
-  padding: 4px var(--tree-pad); border: 0; background: none; cursor: pointer;
+  display: flex; align-items: flex-start; gap: 5px; flex: 1; min-width: 0;
+  padding: 5px var(--tree-pad); border: 0; background: none; cursor: pointer;
   font-size: var(--ws-fs-12); font-weight: 600; color: var(--ws-ink);
   text-align: left; border-radius: var(--ws-radius-md);
 }
 .sb-tree-toggle:hover { background: var(--ws-surface-50); }
-.sb-tree-chev { flex: none; color: var(--ws-muted); }
+.sb-tree-chev { flex: none; color: var(--ws-muted); margin-top: 2px; }
 .sb-project-tile--sm { width: 16px; height: 16px; font-size: 9px; }
 .sb-tree-name { flex: 1; min-width: 0; }
 .sb-tree-name.is-missing { color: var(--ws-muted); font-style: italic; }
@@ -1288,6 +1350,7 @@ onMounted(async () => {
 @media (hover: none) { .chat-row { min-height: 44px; } }
 .chat-row:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
 .chat-row:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: -2px; }
+/* Selected SESSION: the only filled row in the tree. */
 .chat-row.is-active { background: var(--ws-surface-100); color: var(--ws-ink); font-weight: 500; }
 .sb-row-star { flex-shrink: 0; color: var(--ws-primary); }
 /* Chat titles are the sidebar's PRIMARY scanning content — 14px

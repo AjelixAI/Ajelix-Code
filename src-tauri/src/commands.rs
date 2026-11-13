@@ -45,6 +45,10 @@ pub async fn app_bootstrap(state: State<'_, HostedState>) -> CommandResult<Boots
             active_project,
             active_chat,
             workspace: state.products.workspace(),
+            home_dir: std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|value| std::path::PathBuf::from(value).to_string_lossy().into_owned())
+                .unwrap_or_default(),
         })
     })
     .await

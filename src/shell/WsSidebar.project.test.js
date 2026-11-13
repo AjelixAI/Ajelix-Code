@@ -51,14 +51,23 @@ chatMock.projects = ref([
 // The project menu is gone: a project is a folder, so adding one is a button
 // and the tree below lists every folder. Selectors live here once.
 const SELECTORS = {
-  // Panel-level action lives in the panel header (folded in so it stops
-  // competing with the per-folder + buttons).
-  addFolder: 'button[aria-label="Add project folder"]',
+  // Panel-level action is a menu with two intents: open an existing folder
+  // (the common case) or create a new project.
+  addFolder: 'button[aria-label="Add project"]',
+  newProjectItem: '.ws-menu-item',
   // Project settings live in the tree header, which only exists for a
   // project that HAS sessions.
   editProject: '[aria-label^="Project options"]',
   chooseFolder: '[aria-label="Choose project folder"]',
 };
+
+/** Open the "Add project" menu and pick "New project…". */
+async function openNewProject(w) {
+  const item = w.findAll(SELECTORS.newProjectItem).find(i => i.text().startsWith('New project'));
+  expect(item).toBeTruthy();
+  await item.trigger('click');
+  await new Promise(r => setTimeout(r, 10));
+}
 
 function mountSidebar() {
   setActivePinia(createPinia());
@@ -88,7 +97,7 @@ function mountSidebar() {
 beforeEach(() => { apiMock.mockClear(); document.body.innerHTML = ''; });
 
 describe('project selector and full project dialog', () => {
-  it('renders one tree header per project, with its folder tile', async () => {
+  it('renders one tree header per project, each with a folder icon and name', async () => {
     chatMock.chats = [
       { id: 'c1', projectId: 'p1', topic: 'one' },
       { id: 'c2', projectId: 'p2', topic: 'two' },
@@ -97,8 +106,10 @@ describe('project selector and full project dialog', () => {
     await new Promise(r => setTimeout(r, 10));
     const heads = w.findAll('.sb-tree-head');
     expect(heads.length).toBe(2);
-    const tiles = w.findAll('.sb-project-tile--sm');
-    expect(tiles.map(t => t.text())).toEqual(['D', 'S']);
+    // A project is a DIRECTORY: a folder glyph, not a coloured letter avatar.
+    expect(w.findAll('.sb-tree-folder').length).toBe(2);
+    const names = w.findAll('.sb-tree-name').map(t => t.text());
+    expect(names).toEqual(['Demo', 'Sales Agent']);
     // Sessions are nested under their project, not in date buckets.
     expect(w.findAll('.sb-group--tree').length).toBe(2);
     w.unmount();
@@ -106,7 +117,7 @@ describe('project selector and full project dialog', () => {
 
   it('refuses to create a project until a folder is chosen', async () => {
     const w = mountSidebar();
-    await w.find(SELECTORS.addFolder).trigger('click');
+    await openNewProject(w);
     await w.find('[aria-label="Project name"]').setValue('Content');
 
     // The regression this locks: creating a project used to invent a folder
@@ -143,7 +154,7 @@ describe('project selector and full project dialog', () => {
 
   it('opens the full settings form on plus and creates name, color and instructions together', async () => {
     const w = mountSidebar();
-    await w.find(SELECTORS.addFolder).trigger('click');
+    await openNewProject(w);
 
     expect(w.find('.dialog-stub h2').text()).toBe('New project');
     expect(w.find('[aria-label="Project instructions"]').exists()).toBe(true);

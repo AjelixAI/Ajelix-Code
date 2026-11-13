@@ -148,6 +148,11 @@ pub struct BootstrapState {
     /// The instruction scope (agents, skills, playbooks, instructions) that
     /// every project in this app-data root inherits.
     pub workspace: Workspace,
+    /// The user's home directory, so the UI can render `~/code/repo` instead of
+    /// an absolute path that overflows the sidebar. Resolved natively (Windows
+    /// and POSIX differ); empty when it cannot be determined.
+    #[serde(default)]
+    pub home_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

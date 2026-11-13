@@ -1275,6 +1275,8 @@ export const useChatStore = defineStore('chat', () => {
   // loadChats tell "no project chosen yet" apart from "this workspace has no
   // projects" — the two states are indistinguishable from projectId alone.
   const projectsLoaded = ref(false);
+  // Home directory, for shortening project paths in the sidebar (~/code/repo).
+  const homeDir = ref('');
 
   async function loadProjects() {
     try {
@@ -1284,6 +1286,7 @@ export const useChatStore = defineStore('chat', () => {
         apiFetch('/api/bootstrap').catch(() => null),
       ]);
       projects.value = projectRows;
+      if (bootstrap?.homeDir) homeDir.value = bootstrap.homeDir;
       if (!projects.value) throw 0;
       const saved = meta.value.projectId;
       const backendActiveId = bootstrap?.activeProject?.id;
@@ -1804,7 +1807,7 @@ export const useChatStore = defineStore('chat', () => {
     todosSaving, addTodo, toggleTodo, removeTodo,
     skipQuestion: questions.skipQuestion,
     toggleQuestionOption: questions.toggleQuestionOption,
-    projectId, activeProject, projects, agents, activeAgent, activeAgentTools, attachTool, loadProjects, loadAgents, switchProject, switchAgent, createChat, createChatIn,
+    projectId, activeProject, projects, homeDir, agents, activeAgent, activeAgentTools, attachTool, loadProjects, loadAgents, switchProject, switchAgent, createChat, createChatIn,
     acceptFiles: attachments.acceptFiles,
     removePendingFile: attachments.removePendingFile,
     runningChatIds, queuedMessages, queueFollowUp, removeQueued, drainQueue, MAX_QUEUED, steer, modelCatalog, meta,
