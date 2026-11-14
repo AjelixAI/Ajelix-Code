@@ -80,6 +80,19 @@ impl LocalTools {
         run_blocking(move || workspace.search(&project_id, &query, limit)).await
     }
 
+    /// Find files by glob pattern, scoped to the project root.
+    pub async fn glob(
+        &self,
+        project_id: &str,
+        pattern: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<crate::workspace::SearchMatch>> {
+        let workspace = self.workspace.clone();
+        let project_id = project_id.to_owned();
+        let pattern = pattern.to_owned();
+        run_blocking(move || workspace.glob(&project_id, &pattern, limit)).await
+    }
+
     pub async fn bash(
         &self,
         _chat_id: &str,

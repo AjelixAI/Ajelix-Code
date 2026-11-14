@@ -1067,8 +1067,8 @@ impl AgentTool for FsTool {
             FsKind::Read => "Read a UTF-8 text file from the local workspace.",
             FsKind::Write => "Create or replace a UTF-8 text file in the workspace.",
             FsKind::Edit => "Replace one exact text occurrence in a workspace file.",
-            FsKind::Glob => "Find workspace files by name substring.",
-            FsKind::Grep => "Search workspace text files for a case-insensitive substring.",
+            FsKind::Glob => "Find files in the project by glob pattern, e.g. *.rs or src/**/*.ts.",
+            FsKind::Grep => "Search the CONTENTS of project files for a literal substring.",
             FsKind::Bash => "Run a shell command in the workspace and return real stdout/stderr.",
         }
     }
@@ -1083,7 +1083,12 @@ impl AgentTool for FsTool {
             FsKind::Edit => {
                 json!({"type":"object","properties":{"path":{"type":"string"},"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["path","oldText","newText"]})
             }
-            FsKind::Glob | FsKind::Grep => {
+            FsKind::Glob => {
+                json!({"type":"object","properties":{
+                    "pattern":{"type":"string","description":"Glob pattern, e.g. *.rs, src/*.ts, **/*.json"},
+                    "limit":{"type":"integer","minimum":1}},"required":["pattern"]})
+            }
+            FsKind::Grep => {
                 json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["query"]})
             }
             FsKind::Bash => {
@@ -1165,7 +1170,32 @@ impl AgentTool for FsTool {
                         )
                     })
             }
-            FsKind::Glob | FsKind::Grep => {
+            FsKind::Glob => {
+                // `glob` matches FILE NAMES. It used to share the grep branch
+                // below, so `glob("*.rs")` searched every file for the literal
+                // text "*.rs" and reported "No matches found" on a full project.
+                let pattern = required_string(&arguments, "pattern")?;
+                let limit = arguments
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as usize);
+                self.tools
+                    .glob(&self.project_id, pattern, limit)
+                    .await
+                    .map(|matches| {
+                        let output = if matches.is_empty() {
+                            "No files matched.".to_string()
+                        } else {
+                            matches
+                                .into_iter()
+                                .map(|m| m.path)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        ToolResult::success(output)
+                    })
+            }
+            FsKind::Grep => {
                 let query = required_string(&arguments, "query")?;
                 let limit = arguments
                     .get("limit")

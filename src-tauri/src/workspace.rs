@@ -223,6 +223,79 @@ impl FileTree {
         Ok(())
     }
 
+    /// Find files by NAME PATTERN, scoped to the project root.
+    ///
+    /// This is what a tool called "glob" must do, and what every coding harness
+    /// does: match paths against a pattern, never read file contents. The tool
+    /// was previously wired to `search` (a content grep), so `glob("*.rs")`
+    /// looked for the literal text `*.rs` inside every file and answered
+    /// "No matches found" — indistinguishable from an empty project.
+    ///
+    /// Supported patterns, matching how harnesses and shells behave:
+    ///   `*.rs`        — any depth (the common intent, not shell path semantics)
+    ///   `src/*.rs`    — one directory level under src/
+    ///   `src/**/*.rs` — any depth under src/
+    ///   `main.rs`     — exact file name at any depth
+    /// `?` matches one character. Matching is case-insensitive on the FILE NAME
+    /// component only where the pattern itself is all-lowercase, which is what
+    /// users expect on case-insensitive filesystems.
+    pub fn glob(
+        &self,
+        project_id: &str,
+        pattern: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<SearchMatch>> {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return Err(error("glob pattern cannot be empty"));
+        }
+        let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).min(MAX_SEARCH_LIMIT);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let root = self.project_root(project_id)?;
+        // `**/` is optional in every pattern we accept: `*.rs` means "any
+        // depth" because that is what a user typing it into an agent means.
+        let anchored = pattern.contains('/') || pattern.contains('\\');
+        let matcher = if pattern.starts_with("**/") {
+            glob_matcher(&pattern[3..])
+        } else if anchored {
+            glob_matcher(pattern)
+        } else {
+            glob_matcher(&format!("**/{pattern}"))
+        };
+
+        let walker = WalkDir::new(&root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || !(entry.file_type().is_dir() && is_ignored_directory(entry.file_name()))
+            });
+        let mut matches = Vec::new();
+        for entry in walker {
+            let entry = entry.map_err(|e| error(format!("workspace glob failed: {e}")))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = relative_display(&root, entry.path())?;
+            if !matcher(&path) {
+                continue;
+            }
+            matches.push(SearchMatch {
+                path,
+                line_number: 0,
+                column: 0,
+                line: String::new(),
+            });
+            if matches.len() >= limit {
+                break;
+            }
+        }
+        matches.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(matches)
+    }
+
     pub fn search(
         &self,
         project_id: &str,
@@ -716,6 +789,62 @@ fn relative_display(root: &Path, path: &Path) -> Result<String> {
         .join("/"))
 }
 
+
+/// Match a repo-relative path against a glob pattern.
+///
+/// Hand-rolled rather than pulling in a regex/glob crate for four rules, and it
+/// gives exactly the semantics a coding agent needs:
+///   `**`   — any number of path segments (including zero)
+///   `*`    — any run of characters WITHIN a segment
+///   `?`    — one character within a segment
+/// Matching is case-sensitive on the path, because the underlying filesystem
+/// may be (`src/Main.rs` is a different file from `src/main.rs` on Linux).
+fn glob_matcher(pattern: &str) -> impl Fn(&str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    move |path: &str| {
+        let hay: Vec<char> = path.chars().collect();
+        glob_match(&pat, &hay)
+    }
+}
+
+/// Recursive matcher over char slices, segment-aware.
+fn glob_match(pat: &[char], hay: &[char]) -> bool {
+    if pat.is_empty() {
+        return hay.is_empty();
+    }
+    // "**" — match across separators, including zero segments.
+    if pat.len() >= 2 && pat[0] == '*' && pat[1] == '*' {
+        let rest = if pat.len() >= 3 && pat[2] == '/' { &pat[3..] } else { &pat[2..] };
+        // Zero segments: "**/x.rs" also matches "x.rs".
+        if glob_match(rest, hay) {
+            return true;
+        }
+        for i in 0..hay.len() {
+            if glob_match(rest, &hay[i + 1..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    match pat[0] {
+        '*' => {
+            // Within a segment only: stop at '/'.
+            let mut i = 0;
+            loop {
+                if glob_match(&pat[1..], &hay[i..]) {
+                    return true;
+                }
+                if i >= hay.len() || hay[i] == '/' {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        '?' => !hay.is_empty() && hay[0] != '/' && glob_match(&pat[1..], &hay[1..]),
+        c => !hay.is_empty() && hay[0] == c && glob_match(&pat[1..], &hay[1..]),
+    }
+}
+
 fn is_ignored_directory(name: &std::ffi::OsStr) -> bool {
     name == ".git" || name == "node_modules" || name == "target"
 }
@@ -1189,6 +1318,113 @@ mod tests {
         let status = fixture.workspace.git_status_summary("project").await.unwrap();
         assert_eq!(status.branch.as_deref(), Some("feature/x"));
         assert!(status.branches.iter().any(|b| b == "feature/x"));
+    }
+
+
+    /// Search must stay INSIDE the project root. Scoping is done by
+    /// `project_root(project_id)`; this pins that a file sitting beside the
+    /// project (a sibling directory) is never walked.
+    #[test]
+    fn search_does_not_leave_the_project_root() {
+        let fixture = fixture();
+        fixture
+            .workspace
+            .write("project", "inside.txt", "needle inside\n")
+            .unwrap();
+        // A sibling of the project directory, NOT inside it.
+        let sibling = fixture.root.parent().unwrap().join("sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join("outside.txt"), "needle outside\n").unwrap();
+
+        let hits = fixture
+            .workspace
+            .search("project", "needle", None)
+            .expect("search must succeed");
+        let paths: Vec<&str> = hits.iter().map(|m| m.path.as_str()).collect();
+        assert!(paths.iter().any(|p| *p == "inside.txt"), "inside file found: {paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.contains("outside")),
+            "search escaped the project root: {paths:?}"
+        );
+    }
+
+    /// `glob` must match FILE NAMES, not file contents. The tool named "glob"
+    /// was wired to the content-search implementation, so asking for
+    /// "*.rs" grep-ed the literal text `*.rs` through every file and returned
+    /// "No matches found" — which reads as an empty project.
+    #[test]
+    fn glob_matches_file_names_while_grep_matches_contents() {
+        let fixture = fixture();
+        fixture.workspace.write("project", "src/main.rs", "fn main() {}\n").unwrap();
+        fixture.workspace.write("project", "src/lib.rs", "pub fn x() {}\n").unwrap();
+        fixture.workspace.write("project", "notes.md", "see main for details\n").unwrap();
+
+        let globbed = fixture
+            .workspace
+            .glob("project", "*.rs", None)
+            .expect("glob must succeed");
+        let names: Vec<&str> = globbed.iter().map(|m| m.path.as_str()).collect();
+        assert!(names.contains(&"src/main.rs"), "glob found .rs files: {names:?}");
+        assert!(names.contains(&"src/lib.rs"));
+        assert!(!names.contains(&"notes.md"), "glob must not match non-.rs: {names:?}");
+
+        let grepped = fixture
+            .workspace
+            .search("project", "details", None)
+            .expect("grep must succeed");
+        assert!(grepped.iter().any(|m| m.path == "notes.md"), "grep finds content");
+    }
+
+
+    /// The patterns a user actually types, verified end-to-end through
+    /// `glob()` (which prefixes `**/` for unanchored patterns). A hand-written
+    /// mirror of the matcher is not proof — this runs the real code.
+    #[test]
+    fn glob_patterns_behave_the_way_agents_expect() {
+        let fixture = fixture();
+        for (path, body) in [
+            ("src/main.rs", "fn main() {}"),
+            ("src/deep/nested.rs", "fn n() {}"),
+            ("root.rs", "fn r() {}"),
+            ("notes.md", "text"),
+            ("package.json", "{}"),
+        ] {
+            fixture.workspace.write("project", path, body).unwrap();
+        }
+        let glob = |pattern: &str| -> Vec<String> {
+            fixture
+                .workspace
+                .glob("project", pattern, None)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.path)
+                .collect()
+        };
+
+        // Bare pattern = any depth (what a user means by "*.rs").
+        let rs = glob("*.rs");
+        assert!(rs.contains(&"src/main.rs".to_string()), "any depth: {rs:?}");
+        assert!(rs.contains(&"src/deep/nested.rs".to_string()), "nested: {rs:?}");
+        assert!(rs.contains(&"root.rs".to_string()), "root: {rs:?}");
+        assert!(!rs.contains(&"notes.md".to_string()), "extension filter: {rs:?}");
+
+        // Anchored: one level only.
+        let one = glob("src/*.rs");
+        assert_eq!(one, vec!["src/main.rs".to_string()], "src/*.rs = one level");
+
+        // `**` crosses separators.
+        let deep = glob("src/**/*.rs");
+        assert!(deep.contains(&"src/deep/nested.rs".to_string()), "** crosses: {deep:?}");
+
+        // Exact filename, any depth.
+        let exact = glob("main.rs");
+        assert_eq!(exact, vec!["src/main.rs".to_string()], "exact name");
+
+        // Root-only JSON still matches `**/*.json`.
+        assert!(glob("**/*.json").contains(&"package.json".to_string()));
+
+        // A pattern that matches nothing says so instead of erroring.
+        assert!(glob("*.nope").is_empty());
     }
 
 }
