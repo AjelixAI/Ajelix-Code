@@ -30,6 +30,7 @@ const chat = useChatStore();
 const projectName = computed(() => chat.activeProject?.name || '');
 const grants = ref([]);
 const shellApprovals = ref([]);
+const shellMode = ref('auto');
 const logPath = ref('');
 const updateState = ref('idle');   // idle | checking | available | uptodate | error
 const updateVersion = ref('');
@@ -48,6 +49,10 @@ async function load() {
     ]);
     grants.value = dirs;
     shellApprovals.value = shells;
+    const pid = chat.activeProject?.id;
+    shellMode.value = pid
+      ? await invoke('shell_approval_mode', { projectId: pid }).catch(() => 'auto')
+      : 'auto';
     logPath.value = await invoke('diagnostics_path').catch(() => '');
   } catch (e) {
     if (!(e instanceof ApiUnauthorized)) error.value = e?.message || 'Could not load permissions.';
@@ -81,6 +86,35 @@ async function addGrant(access = 'read') {
     }
   } finally {
     busy.value = false;
+  }
+}
+
+/**
+ * Switch between running shell commands freely and being asked each time.
+ *
+ * Default is `auto`. The gate cannot contain a shell — a command runs with the
+ * user's own authority either way — so it is a comfort setting, and asking on
+ * every `ls` only teaches people to dismiss prompts unread.
+ */
+async function setShellMode(mode) {
+  if (mode === shellMode.value) return;
+  const previous = shellMode.value;
+  shellMode.value = mode;
+  try {
+    const pid = chat.activeProject?.id;
+    if (!pid) throw new Error('No project is open.');
+    await invoke('shell_approval_mode_set', { projectId: pid, mode });
+    toast.add({
+      severity: 'success',
+      summary: mode === 'auto' ? 'Commands run automatically' : 'Commands ask first',
+      detail: mode === 'auto'
+        ? 'No more approval prompts in this project.'
+        : 'You will confirm each shell command.',
+      life: 4000,
+    });
+  } catch (e) {
+    shellMode.value = previous;   // reflect what is actually stored
+    toast.add({ severity: 'error', summary: 'Could not save', detail: e?.message || 'Try again.', life: 5000 });
   }
 }
 
@@ -215,6 +249,19 @@ onMounted(load);
         </button>
       </li>
     </ul>
+
+    <p class="perm-note perm-note--tight">Shell commands</p>
+    <div class="perm-actions">
+      <WsButton :variant="shellMode === 'auto' ? 'secondary' : 'ghost'" size="sm"
+                @click="setShellMode('auto')">Run automatically</WsButton>
+      <WsButton :variant="shellMode === 'ask' ? 'secondary' : 'ghost'" size="sm"
+                @click="setShellMode('ask')">Ask first</WsButton>
+    </div>
+    <p class="perm-explain">
+      A shell command runs with your own permissions. The prompt is a speed bump, not a
+      sandbox, so "Run automatically" is the default — asking on every <code>ls</code> only
+      teaches you to dismiss prompts without reading.
+    </p>
 
     <template v-if="shellApprovals.length">
       <p class="perm-note perm-note--tight">Allowed shell commands</p>

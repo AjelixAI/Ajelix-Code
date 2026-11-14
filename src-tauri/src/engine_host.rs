@@ -861,7 +861,12 @@ fn build_system_prompt(
 ) -> String {
     let mut prompt = format!(
         "You are Ajelix, a local agentic software engineering assistant.\n\
-Workspace root: {}. All file and shell tools operate in this folder.\n\
+Workspace root: {}. Every tool ALREADY runs inside this folder:\n\
+  - file tools resolve paths relative to it\n\
+  - the shell starts with its working directory set to it\n\
+Never prepend `cd` (the shell is already there) and never pass an absolute\n\
+path for a file inside the project. Doing either wastes steps, and an absolute\n\
+path is outside the project by definition.\n\
 Inspect before editing. Make targeted changes with the available tools. Run relevant checks and report real evidence; never claim success without it. Keep answers concise. Use the user's language. Do not require a plan, deployment, or project manifest for ordinary conversation.\n",
         root.display()
     );
@@ -1334,7 +1339,14 @@ impl AgentTool for FsTool {
                 // needs.
                 // A saved approval skips the prompt entirely: the whole point of
                 // "allow always" is not asking again for the same action.
-                let pre_approved = self.tools.shell_is_approved(&self.project_id, command).await;
+                //
+                // The project's approval MODE decides whether a prompt happens
+                // at all. `Auto` is the default: gating every `ls` makes the
+                // tool unusable and trains people to click through without
+                // reading, which is worse than no gate.
+                let mode = self.tools.shell_approval_mode(&self.project_id);
+                let pre_approved = mode == crate::workspace::ShellApprovalMode::Auto
+                    || self.tools.shell_is_approved(&self.project_id, command).await;
                 if !pre_approved {
                     match request_shell_approval(command, &context, &cancellation).await {
                         Approval::Denied(result) => return Ok(result),

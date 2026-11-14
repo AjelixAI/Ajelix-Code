@@ -4,6 +4,7 @@ use crate::models::{
     Playbook, Project, Settings, Skill, TodoItem,
 };
 use crate::state::AppState;
+use crate::workspace::ShellApprovalMode;
 use crate::storage::Storage;
 use chrono::Utc;
 use std::path::PathBuf;
@@ -794,6 +795,39 @@ pub async fn shell_approvals_list(
 ) -> CommandResult<Vec<String>> {
     let state = state.inner().clone();
     blocking(move || state.workspace.shell_approvals(&project_id)).await
+}
+
+/// Read the project's shell consent level ("auto" | "ask").
+#[tauri::command]
+pub async fn shell_approval_mode(
+    project_id: String,
+    state: State<'_, HostedState>,
+) -> CommandResult<String> {
+    let state = state.inner().clone();
+    blocking(move || {
+        Ok(state
+            .workspace
+            .shell_approval_mode(&project_id)
+            .label()
+            .to_owned())
+    })
+    .await
+}
+
+/// Set the project's shell consent level. Accepts "auto" or "ask".
+#[tauri::command]
+pub async fn shell_approval_mode_set(
+    project_id: String,
+    mode: String,
+    state: State<'_, HostedState>,
+) -> CommandResult<()> {
+    let state = state.inner().clone();
+    blocking(move || {
+        state
+            .workspace
+            .set_shell_approval_mode(&project_id, ShellApprovalMode::parse(&mode))
+    })
+    .await
 }
 
 #[tauri::command]

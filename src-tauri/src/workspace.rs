@@ -45,6 +45,38 @@ impl Access {
     }
 }
 
+/// Per-project shell consent level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellApprovalMode {
+    /// Run shell commands without asking. The default: prompting on every `ls`
+    /// makes the tool unusable and teaches people to click through blindly.
+    #[default]
+    Auto,
+    /// Ask before every command, with "allow always" to save a prefix.
+    Ask,
+}
+
+impl ShellApprovalMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ShellApprovalMode::Auto => "auto",
+            ShellApprovalMode::Ask => "ask",
+        }
+    }
+
+    /// Anything unrecognised is AUTO, matching the default. A corrupt setting
+    /// must not silently switch a user into a mode they did not choose... but
+    /// for SHELL the failure that matters is being unable to work, and the
+    /// gate is a convenience here, not a security boundary the user relies on
+    /// (the shell already runs with their full authority either way).
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "ask" => ShellApprovalMode::Ask,
+            _ => ShellApprovalMode::Auto,
+        }
+    }
+}
+
 /// One stored external-directory grant.
 ///
 /// The schema is enforced by serde rather than hand-parsed: a malformed entry
@@ -360,6 +392,53 @@ impl FileTree {
             }
         }
         Storage::atomic_write(&target, content.as_bytes())
+    }
+
+    /// How much shell consent this project requires.
+    ///
+    /// `Auto` runs commands without asking — the default, because prompting on
+    /// every `ls` makes the tool unusable and trains people to click through
+    /// without reading. `Ask` restores the per-command gate for anyone who
+    /// wants it.
+    ///
+    /// There is no third "smart" mode on purpose: a setting that silently
+    /// decides which commands are safe is a claim we cannot verify, and the
+    /// failure mode (it guessed wrong) is indistinguishable from working.
+    pub fn shell_approval_mode(&self, project_id: &str) -> ShellApprovalMode {
+        let Ok(settings) = self.storage.load_settings() else {
+            return ShellApprovalMode::Auto;
+        };
+        settings
+            .extra
+            .get("shellApprovalMode")
+            .and_then(|v| v.as_object())
+            .and_then(|by_project| by_project.get(project_id))
+            .and_then(|v| v.as_str())
+            .map(ShellApprovalMode::parse)
+            .unwrap_or_default()
+    }
+
+    pub fn set_shell_approval_mode(
+        &self,
+        project_id: &str,
+        mode: ShellApprovalMode,
+    ) -> Result<()> {
+        let mut settings = self.storage.load_settings()?;
+        let mut by_project = settings
+            .extra
+            .get("shellApprovalMode")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        by_project.insert(
+            project_id.to_owned(),
+            serde_json::Value::String(mode.label().to_owned()),
+        );
+        settings.extra.insert(
+            "shellApprovalMode".into(),
+            serde_json::Value::Object(by_project),
+        );
+        self.storage.save_settings(&settings)
     }
 
     /// Durable shell approvals for this project.
@@ -1459,6 +1538,56 @@ mod tests {
             _temp: temp,
             workspace: FileTree::new(storage),
             root,
+        }
+    }
+
+    #[test]
+    fn shell_commands_run_without_asking_by_default() {
+        let fixture = fixture();
+        // The default matters: a fresh project must not greet the user with a
+        // prompt for every `ls`, which is what made the tool unusable.
+        assert_eq!(
+            fixture.workspace.shell_approval_mode("project"),
+            ShellApprovalMode::Auto
+        );
+    }
+
+    #[test]
+    fn shell_approval_mode_round_trips_per_project() {
+        let fixture = fixture();
+        fixture
+            .workspace
+            .set_shell_approval_mode("project", ShellApprovalMode::Ask)
+            .unwrap();
+        assert_eq!(
+            fixture.workspace.shell_approval_mode("project"),
+            ShellApprovalMode::Ask
+        );
+
+        // A different project is unaffected: the setting is per project.
+        assert_eq!(
+            fixture.workspace.shell_approval_mode("other"),
+            ShellApprovalMode::Auto
+        );
+
+        fixture
+            .workspace
+            .set_shell_approval_mode("project", ShellApprovalMode::Auto)
+            .unwrap();
+        assert_eq!(
+            fixture.workspace.shell_approval_mode("project"),
+            ShellApprovalMode::Auto
+        );
+    }
+
+    #[test]
+    fn unknown_approval_mode_falls_back_to_auto() {
+        // A hand-edited or corrupt value must land on the working default, not
+        // leave the user stuck behind a gate they never chose.
+        assert_eq!(ShellApprovalMode::parse("ASK"), ShellApprovalMode::Ask);
+        assert_eq!(ShellApprovalMode::parse("  ask  "), ShellApprovalMode::Ask);
+        for value in ["", "yes", "auto", "garbage"] {
+            assert_eq!(ShellApprovalMode::parse(value), ShellApprovalMode::Auto);
         }
     }
 

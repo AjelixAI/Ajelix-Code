@@ -117,6 +117,13 @@ impl LocalTools {
         run_blocking(move || workspace.write_external(&project_id, &path, &content)).await
     }
 
+    /// The project's shell consent level. A failed settings read falls back to
+    /// the same default the workspace uses, so a corrupt file cannot trap a
+    /// user behind prompts they cannot dismiss.
+    pub fn shell_approval_mode(&self, project_id: &str) -> crate::workspace::ShellApprovalMode {
+        self.workspace.shell_approval_mode(project_id)
+    }
+
     /// Does a saved approval already cover this command for this project?
     pub async fn shell_is_approved(&self, project_id: &str, command: &str) -> bool {
         let workspace = self.workspace.clone();

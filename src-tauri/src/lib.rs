@@ -124,6 +124,8 @@ pub fn run() {
             commands::external_directory_revoke,
             commands::shell_approvals_list,
             commands::shell_approval_revoke,
+            commands::shell_approval_mode,
+            commands::shell_approval_mode_set,
             commands::knowledge_list,
             commands::knowledge_save,
             commands::knowledge_delete,

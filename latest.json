@@ -1,11 +1,11 @@
 {
-  "version": "0.1.6",
-  "notes": "Diagnostics support log, update checks, and safer external access.",
+  "version": "0.1.7",
+  "notes": "Shell commands run without prompting by default; the agent no longer prepends cd.",
   "pub_date": "2026-11-14T00:00:00Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTWW12a2xPd1ljeU5JTXpYYzQ4NEdqTE52cTdaWjdiL2QrdXdacy90bSsxZ2RVblVzMUNUVG95ZzdlanF5VjlEY3JXUVhKYTV6T2kyRS9oZGFSL0xsRnY2SE9qUHB3VmdRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0Njg2MDU5CWZpbGU6QWplbGl4Q29kZV8wLjEuNl94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4xLjYKeHd0ZW5KYTJTbmN5KzI3NGk2NDNubXVvaXpVTmpDYnc5U010ZStPZGNuRFhwQXl0OE9zaHcyM0ZCRGxIb3NDZWF6bXZzdjVWUVVhemhBa0NKQm1RQmc9PQo=",
-      "url": "https://github.com/AjelixAI/AjelixCode/releases/download/v0.1.6/AjelixCode_0.1.6_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTWW12a2xPd1ljeVB3U2JBMjk3QTJ4ckFienRmbDIxQjlYNjFVSWJuNjZtN1RzQjZwUHpVL1grREROL09DVjd2MExiSjVaeHhpTS9vMjJNd2NVdjZBS3FmVXNEUkhpVkFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0NjkzMDMzCWZpbGU6QWplbGl4Q29kZV8wLjEuN194NjQtc2V0dXAuZXhlCXZlcnNpb246MC4xLjcKN2ZaclYwZXBQa094SG9saTg1dkhnWGFaWnp6NnBlRVU5ajNGeW93NUprcmRjN0hHaGRuTWxWK2hBbnJ6YVVqeVNxVkthbE51MFY2WVB4bnp2Z3BTQ0E9PQo=",
+      "url": "https://github.com/AjelixAI/AjelixCode/releases/download/v0.1.7/AjelixCode_0.1.7_x64-setup.exe"
     }
   }
 }

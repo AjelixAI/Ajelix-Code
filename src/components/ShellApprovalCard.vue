@@ -12,6 +12,7 @@
 -->
 <script setup>
 import { computed, ref, onMounted, onBeforeUnmount } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 import { useChatStore } from '../stores/chat.js';
 import { WsIcon, WsButton } from '../ui';
 
@@ -76,6 +77,27 @@ function submit(answer) {
     answer ? undefined : 'User declined this command',
   );
 }
+
+/**
+ * Stop being asked altogether, from the place the asking happens.
+ *
+ * A user annoyed enough to hunt through settings is a user who will click
+ * "Run once" without reading, so the exit belongs on the card. This answers the
+ * pending request AND switches the project to `auto`; without the second part
+ * the very next command would be blocked behind the same prompt.
+ */
+async function stopAsking() {
+  if (busy.value || expired.value) return;
+  const projectId = chat.activeProject?.id;
+  if (projectId) {
+    try {
+      await invoke('shell_approval_mode_set', { projectId, mode: 'auto' });
+    } catch {
+      /* the answer below still unblocks this run */
+    }
+  }
+  submit('approve');
+}
 </script>
 
 <template>
@@ -113,6 +135,10 @@ function submit(answer) {
         Run once
       </WsButton>
     </div>
+
+    <button class="shell-stop-asking" type="button" :disabled="busy || expired" @click="stopAsking">
+      Stop asking, and run everything automatically
+    </button>
 
     <p v-if="expired" class="shell-expired">
       This request expired — the agent will continue without running it.
@@ -165,5 +191,15 @@ function submit(answer) {
   padding: 1px 4px; border-radius: var(--ws-radius-sm);
   background: var(--ws-surface-100); color: var(--ws-ink);
 }
+/* The escape hatch. Muted until hovered: the right choice for most users, but
+   not the recommendation for a command they have not read. */
+.shell-stop-asking {
+  display: block; width: 100%; margin-top: 4px; padding: 4px 0;
+  background: none; border: 0; cursor: pointer;
+  font: inherit; font-size: var(--ws-fs-11); color: var(--ws-muted);
+  text-align: left; text-decoration: underline; text-underline-offset: 2px;
+}
+.shell-stop-asking:hover:not(:disabled) { color: var(--ws-text); }
+.shell-stop-asking:disabled { cursor: default; opacity: 0.5; text-decoration: none; }
 .shell-expired { margin: 0; font-size: var(--ws-fs-11); color: var(--ws-muted); font-style: italic; }
 </style>
