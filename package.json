@@ -1,6 +1,6 @@
 {
   "name": "ajelix-code",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "type": "module",
   "scripts": {
@@ -26,6 +26,7 @@
     "@tato30/vue-pdf": "^2.3.1",
     "@tauri-apps/api": "^2.8.0",
     "@tauri-apps/plugin-dialog": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "dompurify": "^3.4.17",
     "katex": "^0.16.47",
     "mermaid": "^11.17.2",

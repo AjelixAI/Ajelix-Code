@@ -7,3 +7,9 @@ src-tauri/target/
 !.env.example
 *.log
 .DS_Store
+
+# Updater signing keys must NEVER be committed: a leaked private key lets
+# anyone sign an update this app will install. The public key lives in
+# tauri.conf.json (that is what verifies); the private key stays in ~/.tauri.
+*.key
+*.key.pub

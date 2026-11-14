@@ -13,6 +13,8 @@
 <script setup>
 import { ref, onMounted, computed, watch } from 'vue';
 import { api, ApiUnauthorized } from '../utils/api.js';
+import { invoke } from '@tauri-apps/api/core';
+import { check } from '@tauri-apps/plugin-updater';
 import { chooseProjectFolder } from '../utils/api.js';
 import WsPanel from '../panels/WsPanel.vue';
 import WsPanelEmpty from '../panels/WsPanelEmpty.vue';
@@ -28,6 +30,10 @@ const chat = useChatStore();
 const projectName = computed(() => chat.activeProject?.name || '');
 const grants = ref([]);
 const shellApprovals = ref([]);
+const logPath = ref('');
+const updateState = ref('idle');   // idle | checking | available | uptodate | error
+const updateVersion = ref('');
+const updateError = ref('');
 const busy = ref(false);
 const loading = ref(false);
 const error = ref('');
@@ -42,6 +48,7 @@ async function load() {
     ]);
     grants.value = dirs;
     shellApprovals.value = shells;
+    logPath.value = await invoke('diagnostics_path').catch(() => '');
   } catch (e) {
     if (!(e instanceof ApiUnauthorized)) error.value = e?.message || 'Could not load permissions.';
   } finally {
@@ -74,6 +81,66 @@ async function addGrant(access = 'read') {
     }
   } finally {
     busy.value = false;
+  }
+}
+
+/**
+ * Check the signed release feed for a newer build.
+ *
+ * Manual only from here: an unattended background install would replace the
+ * running binary while a run is in flight. The check is one HTTP GET; the
+ * INSTALL is the user's decision, taken from this button.
+ */
+async function checkForUpdates() {
+  if (updateState.value === 'checking') return;
+  updateState.value = 'checking';
+  updateError.value = '';
+  try {
+    const update = await check();
+    if (!update) {
+      updateState.value = 'uptodate';
+      return;
+    }
+    updateVersion.value = update.version;
+    updateState.value = 'available';
+    await update.downloadAndInstall((event) => {
+      if (event.event === 'Finished') {
+        // The new binary replaces the running one on reload.
+        toast.add({
+          severity: 'success',
+          summary: 'Update installed',
+          detail: `AjelixCode ${update.version} is ready. Restart to use it.`,
+          life: 8000,
+        });
+      }
+    });
+    updateState.value = 'installed';
+  } catch (e) {
+    updateState.value = 'error';
+    updateError.value = e?.message || 'Update check failed.';
+  }
+}
+
+/** Copy the log tail — the thing a support ticket actually needs. */
+async function copyDiagnostics() {
+  try {
+    const tail = await invoke('diagnostics_tail', { lines: 300 });
+    if (!tail) {
+      toast.add({ severity: 'info', summary: 'Log is empty', detail: 'Nothing has been recorded yet.', life: 4000 });
+      return;
+    }
+    await navigator.clipboard.writeText(tail);
+    toast.add({ severity: 'success', summary: 'Diagnostics copied', detail: 'Paste it into your report.', life: 4000 });
+  } catch (e) {
+    toast.add({ severity: 'error', summary: 'Could not copy', detail: e?.message || 'Try opening the log folder instead.', life: 5000 });
+  }
+}
+
+async function showLogFolder() {
+  try {
+    await invoke('diagnostics_reveal');
+  } catch {
+    /* the path is already on screen — nothing more to do */
   }
 }
 
@@ -165,6 +232,28 @@ onMounted(load);
 
     <WsPanelEmpty v-if="!grants.length && !shellApprovals.length" icon="lock" label="Nothing granted"
                   hint="Everything the agent can reach lives inside the project folder." />
+
+    <!-- Diagnostics: the log is the only artefact support can act on, so it
+         must be reachable by the USER. Webview console output is not. -->
+    <p class="perm-note perm-note--tight">Updates</p>
+    <div class="perm-actions">
+      <WsButton variant="secondary" size="sm" :disabled="updateState === 'checking'"
+                @click="checkForUpdates">
+        {{ updateState === 'checking' ? 'Checking…' : 'Check for updates' }}
+      </WsButton>
+      <span v-if="updateState === 'uptodate'" class="perm-update">Up to date</span>
+      <span v-else-if="updateState === 'installed'" class="perm-update">Installed {{ updateVersion }} — restart</span>
+      <span v-else-if="updateState === 'error'" class="perm-update perm-update--error" :title="updateError">
+        {{ updateError }}
+      </span>
+    </div>
+
+    <p class="perm-note perm-note--tight">Diagnostics</p>
+    <p class="perm-logpath" :title="logPath">{{ logPath || 'unavailable' }}</p>
+    <div class="perm-actions">
+      <WsButton variant="secondary" size="sm" @click="copyDiagnostics">Copy log</WsButton>
+      <WsButton variant="ghost" size="sm" @click="showLogFolder">Show folder</WsButton>
+    </div>
   </WsPanel>
 </template>
 

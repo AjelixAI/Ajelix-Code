@@ -25,6 +25,96 @@ where
         .map_err(|e| e.to_string())
 }
 
+/// Record a frontend failure in the support log.
+///
+/// Webview `console.error` is unreachable for both the user and support, so
+/// every error funnel in main.js calls this instead. Best-effort by design: a
+/// logging failure must never surface as a second error to the user.
+#[tauri::command]
+pub async fn report_error(
+    level: Option<String>,
+    message: String,
+    detail: Option<String>,
+    state: State<'_, std::sync::Arc<crate::diagnostics::Diagnostics>>,
+) -> CommandResult<()> {
+    let level = level
+        .as_deref()
+        .filter(|l| matches!(*l, "error" | "warn" | "info"))
+        .unwrap_or("error");
+    let line = match detail.as_deref().filter(|d| !d.trim().is_empty()) {
+        Some(detail) => format!("{message} — {detail}"),
+        None => message,
+    };
+    state.log(level, &line);
+    Ok(())
+}
+
+/// Where the log lives, so the UI can show it and offer "copy" / "open folder".
+#[tauri::command]
+pub async fn diagnostics_path(
+    state: State<'_, std::sync::Arc<crate::diagnostics::Diagnostics>>,
+) -> CommandResult<String> {
+    Ok(state.log_path().to_string_lossy().into_owned())
+}
+
+/// Reveal the log folder in the OS file manager.
+///
+/// Uses the platform opener directly rather than adding a plugin: one call,
+/// no new dependency, and it cannot fail in a way that matters (a user who
+/// cannot open the folder can still read the path we already returned).
+#[tauri::command]
+pub async fn diagnostics_reveal(
+    state: State<'_, std::sync::Arc<crate::diagnostics::Diagnostics>>,
+) -> CommandResult<()> {
+    let directory = state.directory().to_path_buf();
+    blocking(move || {
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            let mut c = std::process::Command::new("explorer");
+            c.arg(&directory);
+            c
+        };
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut c = std::process::Command::new("open");
+            c.arg(&directory);
+            c
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut command = {
+            let mut c = std::process::Command::new("xdg-open");
+            c.arg(&directory);
+            c
+        };
+        command
+            .spawn()
+            .map_err(|e| crate::error::error(format!("cannot open {}: {e}", directory.display())))?;
+        Ok(())
+    })
+    .await
+}
+
+/// The tail of the log, for a "copy diagnostics" action. Bounded so a 2 MiB
+/// log cannot be shipped through IPC in one blob.
+#[tauri::command]
+pub async fn diagnostics_tail(
+    lines: Option<usize>,
+    state: State<'_, std::sync::Arc<crate::diagnostics::Diagnostics>>,
+) -> CommandResult<String> {
+    let limit = lines.unwrap_or(200).clamp(1, 2000);
+    let path = state.log_path();
+    let Ok(bytes) = crate::storage::Storage::bounded_read(
+        &path,
+        crate::diagnostics::MAX_BYTES,
+    ) else {
+        return Ok(String::new());
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(limit);
+    Ok(all[start..].join("\n"))
+}
+
 #[tauri::command]
 pub async fn app_bootstrap(state: State<'_, HostedState>) -> CommandResult<BootstrapState> {
     let state = state.inner().clone();

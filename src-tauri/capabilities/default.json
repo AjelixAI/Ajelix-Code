@@ -2,6 +2,12 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default permissions for the Ajelix main webview only",
-  "webviews": ["main"],
-  "permissions": ["core:default", "dialog:default"]
+  "webviews": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    "updater:default"
+  ]
 }

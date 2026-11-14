@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod diagnostics;
 pub mod capabilities;
 pub mod commands;
 pub mod engine_host;
@@ -21,6 +22,28 @@ use std::sync::Arc;
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Route Rust panics into the support log.
+///
+/// The default hook prints to stderr, which a packaged app does not have — a
+/// panic in the field was therefore completely silent. This records the payload
+/// and location, then defers to the default hook so terminal runs still see it.
+fn install_panic_hook(diagnostics: Arc<diagnostics::Diagnostics>) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic with a non-string payload".to_owned());
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}", loc.file(), loc.line()));
+        diagnostics.record_panic(&payload, location.as_deref());
+        previous(info);
+    }));
+}
+
 pub fn run() {
     if !single_instance::acquire() {
         single_instance::activate_existing();
@@ -28,18 +51,29 @@ pub fn run() {
     }
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_uri_scheme_protocol(preview::SCHEME, |context, request| {
             let state = context.app_handle().state::<Arc<AppState>>();
             preview::serve(&state.workspace, &request)
         })
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
+            // Diagnostics BEFORE state construction: an AppState failure is
+            // exactly the kind of startup fault a support log must capture.
+            let diagnostics = Arc::new(diagnostics::Diagnostics::new(data_dir.join("logs"))?);
+            install_panic_hook(diagnostics.clone());
+            app.manage(diagnostics.clone());
             app.manage(Arc::new(AppState::new(data_dir)?));
+            diagnostics.log("info", &format!("AjelixCode {} started", env!("CARGO_PKG_VERSION")));
             Ok(())
         });
     let command_handler: Box<tauri::ipc::InvokeHandler<tauri::Wry>> =
         Box::new(tauri::generate_handler![
             commands::app_bootstrap,
+            commands::report_error,
+            commands::diagnostics_path,
+            commands::diagnostics_tail,
+            commands::diagnostics_reveal,
             commands::project_open,
             commands::project_create,
             commands::project_open_folder,

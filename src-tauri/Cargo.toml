@@ -1,6 +1,6 @@
 [package]
 name = "ajelix-code"
-version = "0.1.5"
+version = "0.1.6"
 description = "AjelixCode local-first agent desktop host"
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["unstable"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-updater = "2"
 ajelix-agent = { path = "../crates/ajelix-agent" }
 async-trait = "0.1"
 base64 = "0.22"

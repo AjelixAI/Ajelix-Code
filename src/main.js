@@ -1,4 +1,5 @@
 import { createApp } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 import { createPinia } from 'pinia';
 import ConfirmationService from 'primevue/confirmationservice';
 import ToastService from 'primevue/toastservice';
@@ -84,15 +85,27 @@ app.use(PrimeVue, {
 // already uses, instead of a silent white component. Console keeps the stack.
 // The notify channel lives in utils/globalToast.js (avoids main↔App circular import);
 // App.vue registers its useToast() into it on mount.
-router.onError((err) => { console.error('[router]', err); });
+// Every funnel records to the SUPPORT LOG as well as the console. Webview
+// console output is unreachable for the user and for support, so a packaged
+// app used to fail completely silently (found while auditing production
+// readiness). `report` is best-effort: logging must never throw a second error.
+function report(scope, err) {
+  const message = err instanceof Error ? err.message : String(err);
+  const detail = err instanceof Error && err.stack ? err.stack : '';
+  const line = `${scope}: ${message}`;
+  console.error(line, err);
+  invoke('report_error', { level: 'error', message: line, detail }).catch(() => {});
+}
+
+router.onError((err) => { report('[router]', err); });
 app.config.errorHandler = (err, _instance, info) => {
-  console.error(`[vue ${info}]`, err);
+  report(`[vue ${info}]`, err);
   // Product rule: raw messages never reach users (they carry internals);
-  // console keeps the full detail.
+  // console and the log keep the full detail.
   try { emitGlobalToast({ severity: 'error', summary: 'Something went wrong', detail: 'An unexpected error occurred. Please try again.', life: 6000 }); } catch { /* toast best-effort */ }
 };
 addEventListener('unhandledrejection', (e) => {
-  console.error('[unhandledrejection]', e.reason);
+  report('[unhandledrejection]', e.reason);
   try { emitGlobalToast({ severity: 'error', summary: 'Something went wrong', detail: 'An unexpected error occurred. Please try again.', life: 6000 }); } catch { /* toast best-effort */ }
 });
 
