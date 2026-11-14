@@ -658,6 +658,44 @@ pub async fn workspace_save(
 }
 
 #[tauri::command]
+pub async fn external_directories_list(
+    state: State<'_, HostedState>,
+) -> CommandResult<Vec<String>> {
+    let state = state.inner().clone();
+    blocking(move || {
+        Ok(state
+            .workspace
+            .external_grants()?
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn external_directory_grant(
+    directory: String,
+    state: State<'_, HostedState>,
+) -> CommandResult<String> {
+    let state = state.inner().clone();
+    blocking(move || {
+        let canonical = state.workspace.grant_external_directory(&directory)?;
+        Ok(canonical.to_string_lossy().into_owned())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn external_directory_revoke(
+    directory: String,
+    state: State<'_, HostedState>,
+) -> CommandResult<()> {
+    let state = state.inner().clone();
+    blocking(move || state.workspace.revoke_external_directory(&directory)).await
+}
+
+#[tauri::command]
 pub async fn knowledge_list(state: State<'_, HostedState>) -> CommandResult<Vec<KnowledgeBase>> {
     let state = state.inner().clone();
     blocking(move || state.products.knowledge()).await

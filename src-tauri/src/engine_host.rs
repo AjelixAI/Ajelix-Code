@@ -1064,7 +1064,7 @@ impl AgentTool for FsTool {
     }
     fn description(&self) -> &str {
         match self.kind {
-            FsKind::Read => "Read a UTF-8 text file from the local workspace.",
+            FsKind::Read => "Read a UTF-8 text file. Project-relative paths stay inside the project; an absolute path outside it needs a granted directory (ask the user).",
             FsKind::Write => "Create or replace a UTF-8 text file in the workspace.",
             FsKind::Edit => "Replace one exact text occurrence in a workspace file.",
             FsKind::Glob => "Find files in the project by glob pattern, e.g. *.rs or src/**/*.ts.",
@@ -1119,10 +1119,18 @@ impl AgentTool for FsTool {
         let result = match self.kind {
             FsKind::Read => {
                 let path = required_string(&arguments, "path")?;
-                self.tools
-                    .read(&self.project_id, path)
-                    .await
-                    .map(ToolResult::success)
+                // An ABSOLUTE path is external: reads outside the project are
+                // allowed only when the user granted that directory (opencode's
+                // `external_directory`). Relative paths stay fully scoped.
+                let is_absolute = std::path::Path::new(path).is_absolute()
+                    || path.starts_with("~/")
+                    || path.starts_with("$HOME/");
+                let read = if is_absolute {
+                    self.tools.read_external(path).await
+                } else {
+                    self.tools.read(&self.project_id, path).await
+                };
+                read.map(ToolResult::success)
             }
             FsKind::Write => {
                 let path = required_string(&arguments, "path")?;

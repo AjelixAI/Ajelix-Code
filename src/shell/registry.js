@@ -20,6 +20,7 @@ export const PANELS = [
   { name: 'knowledge', label: 'Knowledge', icon: 'database', hidden: true, load: () => import('../components/KnowledgeBasePanel.vue') },
   { name: 'mcp', label: 'MCP', icon: 'server', load: () => import('../components/McpPanel.vue') },
   { name: 'agents', label: 'Agents', icon: 'users', load: () => import('../components/AgentsPanel.vue') },
+  { name: 'permissions', label: 'Permissions', icon: 'lock', load: () => import('../components/PermissionsPanel.vue') },
 ];
 
 /// Panels the UI may show — the registry minus anything flagged `hidden`.

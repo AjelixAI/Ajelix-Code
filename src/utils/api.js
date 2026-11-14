@@ -721,6 +721,22 @@ async function dispatch(path, init = {}) {
     const project = await activeProject();
     return textResponse(await command('fs_read', { projectId: project.id, path: `apps/${favicon[1]}/favicon.svg` }), 200, 'image/svg+xml');
   }
+  // External directory grants: read-only access outside the project root.
+  // Denied by default; the agent's denial names the directory to grant.
+  if (pathname === '/api/permissions/external-directories') {
+    if (method === 'GET') return response(await command('external_directories_list'));
+    if (method === 'POST') {
+      const dir = typeof body.directory === 'string' ? body.directory.trim() : '';
+      if (!dir) failure('A directory is required.', 400);
+      return response({ directory: await command('external_directory_grant', { directory: dir }) });
+    }
+  }
+  const extRevoke = pathname.match(/^\/api\/permissions\/external-directories\/(.+)$/);
+  if (extRevoke && method === 'DELETE') {
+    await command('external_directory_revoke', { directory: decodeURIComponent(extRevoke[1]) });
+    return response(null, 204);
+  }
+
   // Project-scoped git: status for the Changes panel, plus diff by path.
   // Separate from the legacy /api/storage/project/{id}/git/* routes below,
   // which serve the per-file history drawer.

@@ -1,0 +1,157 @@
+<!--
+  PermissionsPanel — external directory grants.
+
+  Everything inside a project is scoped to that folder. An agent that needs to
+  read reference material elsewhere (a spec repo, ~/reference) is DENIED until
+  the user grants that directory, and reads are read-only: a grant lets the
+  agent consult a folder, never modify it.
+
+  This is opencode's `external_directory` permission, minus the prompt: grants
+  are explicit and durable, so the agent cannot widen its own reach by asking
+  repeatedly mid-run.
+-->
+<script setup>
+import { ref, onMounted } from 'vue';
+import { api, ApiUnauthorized } from '../utils/api.js';
+import { chooseProjectFolder } from '../utils/api.js';
+import WsPanel from '../panels/WsPanel.vue';
+import WsPanelEmpty from '../panels/WsPanelEmpty.vue';
+import { WsIcon, WsButton } from '../ui/index.js';
+import { useToast } from 'primevue/usetoast';
+
+const open = defineModel('open', { type: Boolean, default: true });
+const emit = defineEmits(['preview', 'editai']);
+
+const toast = useToast();
+const grants = ref([]);
+const busy = ref(false);
+const loading = ref(false);
+const error = ref('');
+
+async function load() {
+  loading.value = true;
+  error.value = '';
+  try {
+    grants.value = await api('/api/permissions/external-directories');
+  } catch (e) {
+    if (!(e instanceof ApiUnauthorized)) error.value = e?.message || 'Could not load permissions.';
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function addGrant() {
+  if (busy.value) return;
+  try {
+    const dir = await chooseProjectFolder();
+    if (!dir) return;
+    busy.value = true;
+    const saved = await api('/api/permissions/external-directories', {
+      method: 'POST',
+      body: { directory: dir },
+    });
+    await load();
+    toast.add({
+      severity: 'success',
+      summary: 'Directory allowed',
+      detail: `${saved.directory} is now readable by the agent (read-only).`,
+      life: 4000,
+    });
+  } catch (e) {
+    if (!(e instanceof ApiUnauthorized)) {
+      toast.add({ severity: 'error', summary: 'Could not allow that directory', detail: e?.message || 'Please try again.', life: 5000 });
+    }
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function revoke(dir) {
+  busy.value = true;
+  try {
+    await api(`/api/permissions/external-directories/${encodeURIComponent(dir)}`, { method: 'DELETE' });
+    await load();
+  } catch (e) {
+    if (!(e instanceof ApiUnauthorized)) {
+      toast.add({ severity: 'error', summary: 'Could not revoke access', detail: e?.message || 'Please try again.', life: 5000 });
+    }
+  } finally {
+    busy.value = false;
+  }
+}
+
+onMounted(load);
+</script>
+
+<template>
+  <WsPanel v-model:open="open" panel-id="permissions" title="Permissions"
+           :count="grants.length ? String(grants.length) : ''"
+           :busy="loading" :error="error" :no-search="true"
+           tab-label="Permissions panel" @retry="load">
+    <template #actions>
+      <button type="button" class="perm-add" title="Allow a directory" aria-label="Allow a directory"
+              :disabled="busy" @click="addGrant">
+        <WsIcon name="plus" :size="14" />
+      </button>
+    </template>
+
+    <p class="perm-note">
+      The agent can read files anywhere inside the project folder. Anything
+      outside it is denied until you allow the directory here — and access is
+      read-only, so the agent can consult it but never change it.
+    </p>
+
+    <ul v-if="grants.length" class="perm-list">
+      <li v-for="dir in grants" :key="dir" class="perm-row">
+        <WsIcon name="folder-open" :size="14" class="perm-ico" />
+        <span class="perm-path" :title="dir">{{ dir }}</span>
+        <button type="button" class="perm-revoke" :aria-label="'Revoke access to ' + dir"
+                :title="'Revoke access to ' + dir" :disabled="busy" @click="revoke(dir)">
+          <WsIcon name="times" :size="12" />
+        </button>
+      </li>
+    </ul>
+
+    <WsPanelEmpty v-else icon="lock" label="No external directories"
+                  hint="Everything the agent can read lives inside the project folder." />
+  </WsPanel>
+</template>
+
+<style scoped>
+.perm-add {
+  width: 24px; height: 24px; min-height: 0;
+  border: 0; border-radius: var(--ws-radius-md);
+  background: none; color: var(--ws-muted);
+  display: inline-grid; place-items: center; cursor: pointer;
+}
+.perm-add:hover:not(:disabled) { background: var(--ws-surface-50); color: var(--ws-ink); }
+.perm-add:disabled { opacity: .4; cursor: not-allowed; }
+
+.perm-note {
+  margin: 0; padding: 8px 12px 10px;
+  font-size: var(--ws-fs-12); line-height: 1.5; color: var(--ws-muted);
+  border-bottom: 1px solid var(--ws-border);
+}
+.perm-list { list-style: none; margin: 0; padding: 4px 0; }
+.perm-row {
+  display: flex; align-items: center; gap: 7px;
+  padding: 5px 12px;
+  font-family: var(--ws-font-mono); font-size: var(--ws-fs-12);
+  color: var(--ws-ink);
+}
+.perm-ico { flex: none; color: var(--ws-muted); }
+.perm-path {
+  flex: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  direction: ltr;
+}
+.perm-revoke {
+  flex: none; width: 20px; height: 20px; min-height: 0;
+  display: grid; place-items: center;
+  border: 0; border-radius: var(--ws-radius-sm); background: none;
+  color: var(--ws-muted); cursor: pointer;
+  opacity: 0; transition: opacity .12s ease, background var(--ws-dur-fast) ease;
+}
+.perm-row:hover .perm-revoke, .perm-revoke:focus-visible { opacity: 1; }
+.perm-revoke:hover { background: var(--ws-surface-150); color: var(--ws-error); }
+</style>

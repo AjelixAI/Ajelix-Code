@@ -223,7 +223,145 @@ impl FileTree {
         Ok(())
     }
 
+    /// Read a file OUTSIDE the project root, from a directory the user has
+    /// explicitly granted.
+    ///
+    /// This is opencode's `external_directory` permission. Everything inside a
+    /// project is scoped by `resolve_at_root`; anything outside is DENIED unless
+    /// the user granted that directory. Read-only: a grant lets the agent read
+    /// reference material (`~/reference`, a spec repo), never write to it.
+    ///
+    /// The denial is a distinct, nameable error so the agent can SAY what it
+    /// needs ("grant access to ~/reference") instead of reporting a generic
+    /// failure — opencode's model, where the client can answer an `ask`.
+    pub fn read_external(&self, absolute: &str) -> Result<String> {
+        let granted = self.external_grants()?;
+        let path = self.resolve_external(absolute, &granted)?;
+        let bytes = Storage::bounded_read(&path, MAX_WORKSPACE_FILE_BYTES)?;
+        String::from_utf8(bytes).map_err(|_| error("external file is not valid UTF-8"))
+    }
+
+    /// The directories the user has granted for external reads.
+    pub fn external_grants(&self) -> Result<Vec<PathBuf>> {
+        let settings = self.storage.load_settings()?;
+        let raw = settings
+            .extra
+            .get("externalDirectories")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for entry in raw {
+            // A grant must be an ABSOLUTE, existing directory. A relative or
+            // missing path would make the grant mean nothing at run time.
+            let path = expand_home(&entry);
+            let Ok(canonical) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if canonical.is_dir() {
+                out.push(canonical);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Add a directory to the grant list. Returns the canonical path stored.
+    pub fn grant_external_directory(&self, directory: &str) -> Result<PathBuf> {
+        let expanded = expand_home(directory.trim());
+        let canonical = fs::canonicalize(&expanded).map_err(|e| {
+            error(format!(
+                "cannot grant {}: {e}",
+                expanded.display()
+            ))
+        })?;
+        if !canonical.is_dir() {
+            return Err(error(format!(
+                "cannot grant {}: not a directory",
+                canonical.display()
+            )));
+        }
+        let mut settings = self.storage.load_settings()?;
+        let mut list = settings
+            .extra
+            .get("externalDirectories")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let value = serde_json::Value::String(canonical.to_string_lossy().into_owned());
+        if !list.contains(&value) {
+            list.push(value);
+        }
+        settings
+            .extra
+            .insert("externalDirectories".into(), serde_json::Value::Array(list));
+        self.storage.save_settings(&settings)?;
+        Ok(canonical)
+    }
+
+    /// Revoke a grant (by path, matched canonically when possible).
+    pub fn revoke_external_directory(&self, directory: &str) -> Result<()> {
+        let target = fs::canonicalize(expand_home(directory.trim())).ok();
+        let mut settings = self.storage.load_settings()?;
+        let mut list = settings
+            .extra
+            .get("externalDirectories")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        list.retain(|v| {
+            let Some(raw) = v.as_str() else { return false };
+            let same = match (&target, fs::canonicalize(expand_home(raw)).ok()) {
+                (Some(a), Some(b)) => a == &b,
+                _ => raw.eq_ignore_ascii_case(directory.trim()),
+            };
+            !same
+        });
+        settings
+            .extra
+            .insert("externalDirectories".into(), serde_json::Value::Array(list));
+        self.storage.save_settings(&settings)?;
+        Ok(())
+    }
+
+    /// Resolve an external path against the grants: it must sit INSIDE one of
+    /// them (canonical, so `..` and symlinks cannot climb out of a grant).
+    fn resolve_external(&self, absolute: &str, granted: &[PathBuf]) -> Result<PathBuf> {
+        let expanded = expand_home(absolute.trim());
+        if !expanded.is_absolute() {
+            return Err(error(
+                "EXTERNAL_DENIED: an external path must be absolute; use a project-relative path for files inside the project",
+            ));
+        }
+        let canonical = fs::canonicalize(&expanded).map_err(|e| {
+            error(format!("external path {}: {e}", expanded.display()))
+        })?;
+        if !canonical.is_file() {
+            return Err(error(format!(
+                "external path is not a file: {}",
+                canonical.display()
+            )));
+        }
+        if granted.iter().any(|dir| canonical.starts_with(dir)) {
+            return Ok(canonical);
+        }
+        // Name the directory the agent would need, so the denial is actionable.
+        let dir = canonical.parent().unwrap_or(&canonical);
+        Err(error(format!(
+            "EXTERNAL_DENIED: {} is outside the project and no grant covers {}. Ask the user to allow that directory.",
+            canonical.display(),
+            dir.display()
+        )))
+    }
+
     /// Find files by NAME PATTERN, scoped to the project root.
+
     ///
     /// This is what a tool called "glob" must do, and what every coding harness
     /// does: match paths against a pattern, never read file contents. The tool
@@ -845,6 +983,27 @@ fn glob_match(pat: &[char], hay: &[char]) -> bool {
     }
 }
 
+
+/// Expand a leading `~` (or `$HOME`) to the user's home directory. Grants are
+/// stored canonically, but users type `~/reference`, and opencode accepts the
+/// same shorthands.
+fn expand_home(value: &str) -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let trimmed = value.trim();
+    let rest = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        .or_else(|| trimmed.strip_prefix("$HOME/"))
+        .or_else(|| trimmed.strip_prefix("$HOME\\"));
+    match (home, rest) {
+        (Some(home), Some(rest)) => home.join(rest),
+        (Some(home), None) if trimmed == "~" || trimmed == "$HOME" => home,
+        (_, _) => PathBuf::from(trimmed),
+    }
+}
+
 fn is_ignored_directory(name: &std::ffi::OsStr) -> bool {
     name == ".git" || name == "node_modules" || name == "target"
 }
@@ -1425,6 +1584,90 @@ mod tests {
 
         // A pattern that matches nothing says so instead of erroring.
         assert!(glob("*.nope").is_empty());
+    }
+
+
+    /// External reads are DENIED by default, allowed only inside a grant, and
+    /// read-only. The three cases are the whole contract, so each is pinned.
+    #[test]
+    fn external_reads_require_a_grant() {
+        let fixture = fixture();
+        let outside = fixture.root.parent().unwrap().join("reference");
+        fs::create_dir_all(&outside).unwrap();
+        let doc = outside.join("spec.md");
+        fs::write(&doc, "the spec").unwrap();
+
+        // 1. No grant → named denial, not a generic failure.
+        let denied = fixture
+            .workspace
+            .read_external(&doc.to_string_lossy())
+            .expect_err("an ungranted external read must fail");
+        let text = format!("{denied}");
+        assert!(
+            text.contains("EXTERNAL_DENIED"),
+            "the denial must be actionable: {text}"
+        );
+        assert!(text.contains("reference"), "it names the directory: {text}");
+
+        // 2. Grant the directory → the read works.
+        fixture
+            .workspace
+            .grant_external_directory(&outside.to_string_lossy())
+            .expect("granting an existing directory must succeed");
+        assert_eq!(
+            fixture.workspace.read_external(&doc.to_string_lossy()).unwrap(),
+            "the spec"
+        );
+
+        // 3. A grant is a BOUNDARY: a sibling of the granted dir is still denied.
+        let other = fixture.root.parent().unwrap().join("elsewhere");
+        fs::create_dir_all(&other).unwrap();
+        let secret = other.join("secret.txt");
+        fs::write(&secret, "nope").unwrap();
+        assert!(
+            fixture.workspace.read_external(&secret.to_string_lossy()).is_err(),
+            "a grant must not widen to siblings"
+        );
+
+        // 4. Revoking closes the door again.
+        fixture
+            .workspace
+            .revoke_external_directory(&outside.to_string_lossy())
+            .unwrap();
+        assert!(fixture.workspace.read_external(&doc.to_string_lossy()).is_err());
+    }
+
+    /// A `..` inside a granted tree cannot climb back out of the grant.
+    #[test]
+    fn external_grant_cannot_be_escaped_with_parent_segments() {
+        let fixture = fixture();
+        let granted = fixture.root.parent().unwrap().join("docs");
+        let sibling = fixture.root.parent().unwrap().join("private");
+        fs::create_dir_all(&granted).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join("key.txt"), "secret").unwrap();
+        fixture
+            .workspace
+            .grant_external_directory(&granted.to_string_lossy())
+            .unwrap();
+
+        let escape = granted.join("..").join("private").join("key.txt");
+        assert!(
+            fixture.workspace.read_external(&escape.to_string_lossy()).is_err(),
+            "canonicalisation must defeat ../ traversal out of a grant"
+        );
+    }
+
+    /// Only absolute paths are external; a relative one is a project path and
+    /// must never be silently reinterpreted.
+    #[test]
+    fn external_read_requires_an_absolute_path() {
+        let fixture = fixture();
+        let err = fixture
+            .workspace
+            .read_external("reference/spec.md")
+            .expect_err("a relative external path is ambiguous");
+        assert!(format!("{err}").contains("EXTERNAL_DENIED"), "{err}");
     }
 
 }
