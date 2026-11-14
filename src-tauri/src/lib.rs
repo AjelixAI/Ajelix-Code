@@ -88,6 +88,8 @@ pub fn run() {
             commands::external_directories_list,
             commands::external_directory_grant,
             commands::external_directory_revoke,
+            commands::shell_approvals_list,
+            commands::shell_approval_revoke,
             commands::knowledge_list,
             commands::knowledge_save,
             commands::knowledge_delete,

@@ -27,6 +27,7 @@ const toast = useToast();
 const chat = useChatStore();
 const projectName = computed(() => chat.activeProject?.name || '');
 const grants = ref([]);
+const shellApprovals = ref([]);
 const busy = ref(false);
 const loading = ref(false);
 const error = ref('');
@@ -35,7 +36,12 @@ async function load() {
   loading.value = true;
   error.value = '';
   try {
-    grants.value = await api('/api/permissions/external-directories');
+    const [dirs, shells] = await Promise.all([
+      api('/api/permissions/external-directories'),
+      api('/api/permissions/shell-approvals').catch(() => []),
+    ]);
+    grants.value = dirs;
+    shellApprovals.value = shells;
   } catch (e) {
     if (!(e instanceof ApiUnauthorized)) error.value = e?.message || 'Could not load permissions.';
   } finally {
@@ -65,6 +71,20 @@ async function addGrant(access = 'read') {
   } catch (e) {
     if (!(e instanceof ApiUnauthorized)) {
       toast.add({ severity: 'error', summary: 'Could not allow that directory', detail: e?.message || 'Please try again.', life: 5000 });
+    }
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function revokeShell(pattern) {
+  busy.value = true;
+  try {
+    await api(`/api/permissions/shell-approvals/${encodeURIComponent(pattern)}`, { method: 'DELETE' });
+    await load();
+  } catch (e) {
+    if (!(e instanceof ApiUnauthorized)) {
+      toast.add({ severity: 'error', summary: 'Could not revoke that command', detail: e?.message || 'Please try again.', life: 5000 });
     }
   } finally {
     busy.value = false;
@@ -129,8 +149,22 @@ onMounted(load);
       </li>
     </ul>
 
-    <WsPanelEmpty v-else icon="lock" label="No external directories"
-                  hint="Everything the agent can read lives inside the project folder." />
+    <template v-if="shellApprovals.length">
+      <p class="perm-note perm-note--tight">Allowed shell commands</p>
+      <ul class="perm-list">
+        <li v-for="pattern in shellApprovals" :key="pattern" class="perm-row">
+          <WsIcon name="code" :size="13" class="perm-ico" />
+          <span class="perm-path">{{ pattern }}</span>
+          <button type="button" class="perm-revoke" :aria-label="'Revoke ' + pattern"
+                  :title="'Revoke ' + pattern" :disabled="busy" @click="revokeShell(pattern)">
+            <WsIcon name="times" :size="12" />
+          </button>
+        </li>
+      </ul>
+    </template>
+
+    <WsPanelEmpty v-if="!grants.length && !shellApprovals.length" icon="lock" label="Nothing granted"
+                  hint="Everything the agent can reach lives inside the project folder." />
   </WsPanel>
 </template>
 
@@ -145,6 +179,7 @@ onMounted(load);
 .perm-add--write:hover:not(:disabled) { color: var(--ws-error); }
 .perm-add:disabled { opacity: .4; cursor: not-allowed; }
 
+.perm-note--tight { padding-top: 10px; border-bottom: 0; }
 .perm-note {
   margin: 0; padding: 8px 12px 10px;
   font-size: var(--ws-fs-12); line-height: 1.5; color: var(--ws-muted);

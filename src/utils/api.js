@@ -743,6 +743,23 @@ async function dispatch(path, init = {}) {
       );
     }
   }
+  // Saved shell approvals (the "allow always" patterns), per project.
+  if (pathname === '/api/permissions/shell-approvals' && method === 'GET') {
+    const project = (await boot()).activeProject;
+    if (!project?.id) failure('Choose a project folder first.', 400);
+    return response(await command('shell_approvals_list', { projectId: project.id }));
+  }
+  const shellRevoke = pathname.match(/^\/api\/permissions\/shell-approvals\/(.+)$/);
+  if (shellRevoke && method === 'DELETE') {
+    const project = (await boot()).activeProject;
+    if (!project?.id) failure('Choose a project folder first.', 400);
+    await command('shell_approval_revoke', {
+      projectId: project.id,
+      pattern: decodeURIComponent(shellRevoke[1]),
+    });
+    return response(null, 204);
+  }
+
   const extRevoke = pathname.match(/^\/api\/permissions\/external-directories\/(.+)$/);
   if (extRevoke && method === 'DELETE') {
     const project = (await boot()).activeProject;

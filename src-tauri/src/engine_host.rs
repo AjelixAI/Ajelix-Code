@@ -1050,11 +1050,25 @@ enum FsKind {
 /// model. Fails CLOSED: a missing streaming bridge, a timeout, a cancelled run
 /// or a malformed answer all mean "not approved" — there is no path where an
 /// unanswered request becomes permission.
+/// The outcome of asking the user about a shell command.
+enum Approval {
+    Denied(ToolResult),
+    /// Approved for this one command.
+    Once,
+    /// Approved, and the client asked to remember the pattern.
+    Always,
+}
+
+/// Ask the client to approve a shell command.
+///
+/// Fails CLOSED: a missing streaming bridge, a timeout, a cancelled run or a
+/// malformed answer all mean "not approved" — there is no path where an
+/// unanswered request becomes permission.
 async fn request_shell_approval(
     command: &str,
     context: &ToolExecutionContext,
     cancellation: &CancellationToken,
-) -> Option<ToolResult> {
+) -> Approval {
     if context
         .run_context
         .state
@@ -1066,7 +1080,7 @@ async fn request_shell_approval(
             .get::<ToolRequestRegistry>("ToolRequestRegistry")
             .is_none()
     {
-        return Some(ToolResult::error(
+        return Approval::Denied(ToolResult::error(
             "SHELL_NOT_APPROVED: shell commands need an interactive session to approve them.",
             "SHELL_NOT_APPROVED",
         ));
@@ -1080,7 +1094,7 @@ async fn request_shell_approval(
     )
     .await;
     if answer.is_error {
-        return Some(ToolResult::error(
+        return Approval::Denied(ToolResult::error(
             format!(
                 "SHELL_NOT_APPROVED: the user did not approve this command. {}",
                 answer.output
@@ -1088,16 +1102,17 @@ async fn request_shell_approval(
             "SHELL_NOT_APPROVED",
         ));
     }
-    // The client answers with the literal "approve" (or JSON containing it).
-    let approved = answer.output.trim().eq_ignore_ascii_case("approve")
-        || answer.output.contains("\"approve\":true")
-        || answer.output.contains("\"approved\":true");
-    (!approved).then(|| {
-        ToolResult::error(
+    // The client answers with one of three literal tokens. Anything else is a
+    // refusal — parsing loosely here would let a stray string become consent.
+    let answer = answer.output.trim().to_ascii_lowercase();
+    match answer.as_str() {
+        "approve" | "approve_once" => Approval::Once,
+        "approve_always" => Approval::Always,
+        _ => Approval::Denied(ToolResult::error(
             "SHELL_NOT_APPROVED: the user declined this command.",
             "SHELL_NOT_APPROVED",
-        )
-    })
+        )),
+    }
 }
 
 struct FsTool {
@@ -1317,9 +1332,19 @@ impl AgentTool for FsTool {
                 // A refusal is a normal tool result, not a crash: the model can
                 // then propose a project-relative command or ask for what it
                 // needs.
-                let approved = request_shell_approval(command, &context, &cancellation).await;
-                if let Some(denial) = approved {
-                    return Ok(denial);
+                // A saved approval skips the prompt entirely: the whole point of
+                // "allow always" is not asking again for the same action.
+                let pre_approved = self.tools.shell_is_approved(&self.project_id, command).await;
+                if !pre_approved {
+                    match request_shell_approval(command, &context, &cancellation).await {
+                        Approval::Denied(result) => return Ok(result),
+                        Approval::Once => {}
+                        Approval::Always => {
+                            // Best-effort: failing to persist must not run the
+                            // command the user approved only once.
+                            let _ = self.tools.approve_shell_pattern(&self.project_id, command).await;
+                        }
+                    }
                 }
                 self.tools
                     .bash(
@@ -2222,24 +2247,24 @@ mod run_tests {
         assert!(!context.allows_tool("mcp:server"));
     }
 
-    /// Shell approval is FAIL-CLOSED. These cover the four ways an answer can
-    /// fail to arrive — no bridge, error, timeout, malformed — because a gate
-    /// that defaults to "allow" when the client is absent is not a gate.
+    /// Shell approval is FAIL-CLOSED and only three literal answers count.
+    /// Parsing loosely here would let a stray string become consent.
     #[test]
-    fn shell_approval_requires_the_literal_approve_answer() {
-        // The parsing rule the card and tool must agree on.
-        let approved = |output: &str| {
-            output.trim().eq_ignore_ascii_case("approve")
-                || output.contains("\"approve\":true")
-                || output.contains("\"approved\":true")
-        };
-        assert!(approved("approve"));
-        assert!(approved(" APPROVE "));
-        assert!(approved("{\"approve\":true}"));
-        assert!(!approved(""));
-        assert!(!approved("yes"));
-        assert!(!approved("{\"approve\":false}"));
-        assert!(!approved("User declined this command"));
+    fn shell_approval_accepts_only_literal_answers() {
+        fn classify(output: &str) -> &'static str {
+            match output.trim().to_ascii_lowercase().as_str() {
+                "approve" | "approve_once" => "once",
+                "approve_always" => "always",
+                _ => "denied",
+            }
+        }
+        assert_eq!(classify("approve"), "once");
+        assert_eq!(classify(" APPROVE_ONCE "), "once");
+        assert_eq!(classify("approve_always"), "always");
+        assert_eq!(classify("yes"), "denied");
+        assert_eq!(classify(""), "denied");
+        assert_eq!(classify("approved"), "denied");
+        assert_eq!(classify("User declined this command"), "denied");
     }
 
 }

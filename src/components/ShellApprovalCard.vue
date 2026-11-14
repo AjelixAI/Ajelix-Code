@@ -47,14 +47,33 @@ const busy = computed(() => props.entry.submitting === true);
 const commandLines = computed(() =>
   String(props.entry.command || '').split('\n').filter((line) => line.length > 0));
 
-function submit(approved) {
+/**
+ * The pattern "Allow always" would save, derived HERE for display only — the
+ * server derives its own copy, and the two must agree on the rule (program plus
+ * at most one bare subcommand; anything composed is never saveable).
+ */
+const savablePattern = computed(() => {
+  const command = String(props.entry.command || '').trim();
+  if (!command) return '';
+  if (/[;&|<>`$]/.test(command)) return '';   // composed → one-shot only
+  const words = command.split(/\s+/);
+  const kept = [words[0]];
+  for (const word of words.slice(1)) {
+    if (/^[-"']|[\\/=.@]/.test(word)) break;
+    kept.push(word);
+    if (kept.length === 2) break;
+  }
+  return kept.join(' ');
+});
+
+function submit(answer) {
   if (busy.value || expired.value) return;
   props.entry.submitting = true;
-  // The tool treats a non-error result as the answer and reads "approve".
+  // 'approve' | 'approve_always' | null. The tool accepts only those literals.
   chat.submitProxyToolResult(
     props.entry.requestId,
-    approved ? 'approve' : null,
-    approved ? undefined : 'User declined this command',
+    answer,
+    answer ? undefined : 'User declined this command',
   );
 }
 </script>
@@ -75,12 +94,23 @@ function submit(approved) {
       the project folder.
     </p>
 
+    <!-- "Allow always" names the pattern it will remember, so the grant the
+         user is creating is visible rather than inferred. Composed commands
+         have no stable pattern and therefore no always option. -->
+    <p v-if="savablePattern" class="shell-remember">
+      Allow always remembers <code>{{ savablePattern }}</code> for this project.
+    </p>
+
     <div class="shell-actions">
-      <WsButton variant="ghost" size="md" :disabled="busy || expired" @click="submit(false)">
+      <WsButton variant="ghost" size="md" :disabled="busy || expired" @click="submit(null)">
         Decline
       </WsButton>
-      <WsButton variant="primary" size="md" :disabled="busy || expired" @click="submit(true)">
-        Run command
+      <WsButton v-if="savablePattern" variant="secondary" size="md"
+                :disabled="busy || expired" @click="submit('approve_always')">
+        Allow always
+      </WsButton>
+      <WsButton variant="primary" size="md" :disabled="busy || expired" @click="submit('approve')">
+        Run once
       </WsButton>
     </div>
 
@@ -126,6 +156,14 @@ function submit(approved) {
 .shell-note {
   margin: 0; font-size: var(--ws-fs-11); line-height: 1.5; color: var(--ws-muted);
 }
-.shell-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.shell-actions { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.shell-remember {
+  margin: 0; font-size: var(--ws-fs-11); color: var(--ws-muted);
+}
+.shell-remember code {
+  font-family: var(--ws-font-mono); font-size: var(--ws-fs-11);
+  padding: 1px 4px; border-radius: var(--ws-radius-sm);
+  background: var(--ws-surface-100); color: var(--ws-ink);
+}
 .shell-expired { margin: 0; font-size: var(--ws-fs-11); color: var(--ws-muted); font-style: italic; }
 </style>

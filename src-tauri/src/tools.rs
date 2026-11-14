@@ -117,6 +117,29 @@ impl LocalTools {
         run_blocking(move || workspace.write_external(&project_id, &path, &content)).await
     }
 
+    /// Does a saved approval already cover this command for this project?
+    pub async fn shell_is_approved(&self, project_id: &str, command: &str) -> bool {
+        let workspace = self.workspace.clone();
+        let project_id = project_id.to_owned();
+        let command = command.to_owned();
+        run_blocking(move || workspace.shell_is_approved(&project_id, &command))
+            .await
+            .unwrap_or(false)   // fail closed: no read, no approval
+    }
+
+    /// Save the pattern a command generalises to (None when it should stay
+    /// one-shot).
+    pub async fn approve_shell_pattern(
+        &self,
+        project_id: &str,
+        command: &str,
+    ) -> Result<Option<String>> {
+        let workspace = self.workspace.clone();
+        let project_id = project_id.to_owned();
+        let command = command.to_owned();
+        run_blocking(move || workspace.approve_shell_pattern(&project_id, &command)).await
+    }
+
     pub async fn bash(
         &self,
         _chat_id: &str,

@@ -698,6 +698,25 @@ pub async fn external_directory_revoke(
 }
 
 #[tauri::command]
+pub async fn shell_approvals_list(
+    project_id: String,
+    state: State<'_, HostedState>,
+) -> CommandResult<Vec<String>> {
+    let state = state.inner().clone();
+    blocking(move || state.workspace.shell_approvals(&project_id)).await
+}
+
+#[tauri::command]
+pub async fn shell_approval_revoke(
+    project_id: String,
+    pattern: String,
+    state: State<'_, HostedState>,
+) -> CommandResult<()> {
+    let state = state.inner().clone();
+    blocking(move || state.workspace.revoke_shell_approval(&project_id, &pattern)).await
+}
+
+#[tauri::command]
 pub async fn knowledge_list(state: State<'_, HostedState>) -> CommandResult<Vec<KnowledgeBase>> {
     let state = state.inner().clone();
     blocking(move || state.products.knowledge()).await
