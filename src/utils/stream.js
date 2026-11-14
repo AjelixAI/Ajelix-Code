@@ -465,6 +465,24 @@ export function handleStreamEvent(draft, eventType, raw, effects = {}) {
       const callId = parsed.toolCallId || parsed.ToolCallId;
       if (callId && draft.completedToolCalls?.value?.has(callId)) break;
       const toolName = parsed.tool || parsed.Tool;
+      // Shell approval rides the SAME suspension as `question` — one approval
+      // surface, one card list. A shell command can reach anywhere the user
+      // can, so it cannot be contained by path rules; it is gated by explicit
+      // consent instead. Rejected-by-default for anything else: an unknown
+      // proxy tool must not resume the loop with invented success.
+      if (toolName === 'shell_approval') {
+        const approvalArgs = parsed.args || parsed.Args || {};
+        draft.pendingQuestions.value.push({
+          requestId: parsed.requestId,
+          toolCallId: callId || null,
+          chatId: draft.chatId.value,
+          kind: 'shell_approval',
+          command: typeof approvalArgs.command === 'string' ? approvalArgs.command : '',
+          windowStart: Date.now(),
+          submitting: false,
+        });
+        break;
+      }
       if (toolName !== 'question') {
         void submitProxyToolResult(parsed.requestId, null,
           `Tool '${toolName}' is not supported by this client`);

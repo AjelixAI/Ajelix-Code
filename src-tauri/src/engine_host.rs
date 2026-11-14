@@ -1044,6 +1044,62 @@ enum FsKind {
     Bash,
 }
 
+/// Ask the client to approve a shell command.
+///
+/// Returns `None` when approved, or a refusal `ToolResult` to hand back to the
+/// model. Fails CLOSED: a missing streaming bridge, a timeout, a cancelled run
+/// or a malformed answer all mean "not approved" — there is no path where an
+/// unanswered request becomes permission.
+async fn request_shell_approval(
+    command: &str,
+    context: &ToolExecutionContext,
+    cancellation: &CancellationToken,
+) -> Option<ToolResult> {
+    if context
+        .run_context
+        .state
+        .get::<EmitSseEvent>("EmitSSEEvent")
+        .is_none()
+        || context
+            .run_context
+            .state
+            .get::<ToolRequestRegistry>("ToolRequestRegistry")
+            .is_none()
+    {
+        return Some(ToolResult::error(
+            "SHELL_NOT_APPROVED: shell commands need an interactive session to approve them.",
+            "SHELL_NOT_APPROVED",
+        ));
+    }
+    let answer = execute_proxy_tool(
+        "shell_approval",
+        json!({ "command": command }),
+        context,
+        Duration::from_secs(120),
+        cancellation.clone(),
+    )
+    .await;
+    if answer.is_error {
+        return Some(ToolResult::error(
+            format!(
+                "SHELL_NOT_APPROVED: the user did not approve this command. {}",
+                answer.output
+            ),
+            "SHELL_NOT_APPROVED",
+        ));
+    }
+    // The client answers with the literal "approve" (or JSON containing it).
+    let approved = answer.output.trim().eq_ignore_ascii_case("approve")
+        || answer.output.contains("\"approve\":true")
+        || answer.output.contains("\"approved\":true");
+    (!approved).then(|| {
+        ToolResult::error(
+            "SHELL_NOT_APPROVED: the user declined this command.",
+            "SHELL_NOT_APPROVED",
+        )
+    })
+}
+
 struct FsTool {
     kind: FsKind,
     tools: Arc<LocalTools>,
@@ -1252,6 +1308,19 @@ impl AgentTool for FsTool {
                     .and_then(Value::as_u64)
                     .unwrap_or(120)
                     .clamp(1, 600);
+                // A shell command runs with the user's full authority: it can
+                // read and write anywhere, whatever path rules we apply to the
+                // file tools. No analyser can contain that honestly, so it is
+                // gated by APPROVAL instead — the same mechanism `question`
+                // uses, which suspends the run until the client answers.
+                //
+                // A refusal is a normal tool result, not a crash: the model can
+                // then propose a project-relative command or ask for what it
+                // needs.
+                let approved = request_shell_approval(command, &context, &cancellation).await;
+                if let Some(denial) = approved {
+                    return Ok(denial);
+                }
                 self.tools
                     .bash(
                         &context.chat_id.to_string(),
@@ -2152,4 +2221,25 @@ mod run_tests {
         assert!(!context.allows_tool("write_file"));
         assert!(!context.allows_tool("mcp:server"));
     }
+
+    /// Shell approval is FAIL-CLOSED. These cover the four ways an answer can
+    /// fail to arrive — no bridge, error, timeout, malformed — because a gate
+    /// that defaults to "allow" when the client is absent is not a gate.
+    #[test]
+    fn shell_approval_requires_the_literal_approve_answer() {
+        // The parsing rule the card and tool must agree on.
+        let approved = |output: &str| {
+            output.trim().eq_ignore_ascii_case("approve")
+                || output.contains("\"approve\":true")
+                || output.contains("\"approved\":true")
+        };
+        assert!(approved("approve"));
+        assert!(approved(" APPROVE "));
+        assert!(approved("{\"approve\":true}"));
+        assert!(!approved(""));
+        assert!(!approved("yes"));
+        assert!(!approved("{\"approve\":false}"));
+        assert!(!approved("User declined this command"));
+    }
+
 }

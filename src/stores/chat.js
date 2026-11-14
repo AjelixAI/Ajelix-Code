@@ -1802,6 +1802,9 @@ export const useChatStore = defineStore('chat', () => {
     sendMessage, cancelStream, loadHistory, loadOlder, loadingOlder, hasMoreAtStart, loadChats, newChat, newChatForPath, openArtifact, saveArtifactToWorkspace, artifactSaving, shareFile, unshareFile,
     pendingQuestions,
     pendingQuestionsForActive,
+    // Approval answers (shell consent) resolve through the same proxy channel
+    // as question answers, so both cards share one submission path.
+    submitProxyToolResult: questions.submitProxyToolResult,
     pendingQuestionSentinels: questions.pendingQuestionSentinel,
     answerQuestion: (e) => questions.answerQuestion(e, (msg) => sendMessage(msg)),
     todosSaving, addTodo, toggleTodo, removeTodo,

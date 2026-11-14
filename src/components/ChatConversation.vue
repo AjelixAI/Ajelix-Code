@@ -5,6 +5,7 @@ import ProgressBar from 'primevue/progressbar';
 import { useChatStore } from '../stores/chat.js';
 import { useSessionStore } from '../stores/session.js';
 import ChatComposer from './ChatComposer.vue';
+import ShellApprovalCard from './ShellApprovalCard.vue';
 import QuestionCard from './QuestionCard.vue';
 import { formatGeneratingLabel } from '../utils/tools.js';
 import { parsePlaybookTag } from '../utils/playbookTags.js';
@@ -283,7 +284,10 @@ onMounted(() => nextTick(scrollToBottom));
     <!-- Proxy-tool question cards (B2C parity): docked above composer so the
          model's pending question is the next thing the user answers -->
     <div v-if="chat.pendingQuestionsForActive.length" class="flex-shrink-0 px-5 pb-2 max-w-2xl mx-auto w-full space-y-2">
-      <QuestionCard v-for="entry in chat.pendingQuestionsForActive" :key="entry.requestId" :entry="entry" />
+      <template v-for="entry in chat.pendingQuestionsForActive" :key="entry.requestId">
+        <ShellApprovalCard v-if="entry.kind === 'shell_approval'" :entry="entry" />
+        <QuestionCard v-else :entry="entry" />
+      </template>
     </div>
 
     <!-- Queued follow-ups (typed while the agent streams): staged as
