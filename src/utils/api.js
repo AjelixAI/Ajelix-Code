@@ -723,17 +723,30 @@ async function dispatch(path, init = {}) {
   }
   // External directory grants: read-only access outside the project root.
   // Denied by default; the agent's denial names the directory to grant.
+  // Grants are PER PROJECT: the active project is the scope. Without one there
+  // is nothing to scope to, so the route says so rather than silently falling
+  // back to a global list.
   if (pathname === '/api/permissions/external-directories') {
-    if (method === 'GET') return response(await command('external_directories_list'));
+    const project = (await boot()).activeProject;
+    if (!project?.id) failure('Choose a project folder first.', 400);
+    if (method === 'GET') {
+      return response(await command('external_directories_list', { projectId: project.id }));
+    }
     if (method === 'POST') {
       const dir = typeof body.directory === 'string' ? body.directory.trim() : '';
       if (!dir) failure('A directory is required.', 400);
-      return response({ directory: await command('external_directory_grant', { directory: dir }) });
+      return response(await command('external_directory_grant', { projectId: project.id, directory: dir })
+        .then((directory) => ({ directory })));
     }
   }
   const extRevoke = pathname.match(/^\/api\/permissions\/external-directories\/(.+)$/);
   if (extRevoke && method === 'DELETE') {
-    await command('external_directory_revoke', { directory: decodeURIComponent(extRevoke[1]) });
+    const project = (await boot()).activeProject;
+    if (!project?.id) failure('Choose a project folder first.', 400);
+    await command('external_directory_revoke', {
+      projectId: project.id,
+      directory: decodeURIComponent(extRevoke[1]),
+    });
     return response(null, 204);
   }
 

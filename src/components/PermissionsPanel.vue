@@ -11,18 +11,21 @@
   repeatedly mid-run.
 -->
 <script setup>
-import { ref, onMounted } from 'vue';
+import { ref, onMounted, computed, watch } from 'vue';
 import { api, ApiUnauthorized } from '../utils/api.js';
 import { chooseProjectFolder } from '../utils/api.js';
 import WsPanel from '../panels/WsPanel.vue';
 import WsPanelEmpty from '../panels/WsPanelEmpty.vue';
 import { WsIcon, WsButton } from '../ui/index.js';
 import { useToast } from 'primevue/usetoast';
+import { useChatStore } from '../stores/chat.js';
 
 const open = defineModel('open', { type: Boolean, default: true });
 const emit = defineEmits(['preview', 'editai']);
 
 const toast = useToast();
+const chat = useChatStore();
+const projectName = computed(() => chat.activeProject?.name || '');
 const grants = ref([]);
 const busy = ref(false);
 const loading = ref(false);
@@ -80,6 +83,9 @@ async function revoke(dir) {
   }
 }
 
+// Grants belong to the ACTIVE project; switching projects must not show the
+// previous project's list.
+watch(() => chat.activeProject?.id, load);
 onMounted(load);
 </script>
 
@@ -96,9 +102,10 @@ onMounted(load);
     </template>
 
     <p class="perm-note">
-      The agent can read files anywhere inside the project folder. Anything
-      outside it is denied until you allow the directory here — and access is
-      read-only, so the agent can consult it but never change it.
+      Applies to <strong>{{ projectName || 'this project' }}</strong> only.
+      The agent can read files anywhere inside the project folder; anything
+      outside it is denied until you allow the directory here. Access is
+      read-only, so the agent can consult a folder but never change it.
     </p>
 
     <ul v-if="grants.length" class="perm-list">

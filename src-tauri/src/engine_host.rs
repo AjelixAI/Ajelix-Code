@@ -1126,7 +1126,7 @@ impl AgentTool for FsTool {
                     || path.starts_with("~/")
                     || path.starts_with("$HOME/");
                 let read = if is_absolute {
-                    self.tools.read_external(path).await
+                    self.tools.read_external(&self.project_id, path).await
                 } else {
                     self.tools.read(&self.project_id, path).await
                 };

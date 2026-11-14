@@ -25,10 +25,11 @@ impl LocalTools {
     /// Read an absolute path OUTSIDE the project, if a grant covers it.
     /// Read-only on purpose: a grant lets the agent consult reference material,
     /// never modify it.
-    pub async fn read_external(&self, path: &str) -> Result<String> {
+    pub async fn read_external(&self, project_id: &str, path: &str) -> Result<String> {
         let workspace = self.workspace.clone();
+        let project_id = project_id.to_owned();
         let path = path.to_owned();
-        run_blocking(move || workspace.read_external(&path)).await
+        run_blocking(move || workspace.read_external(&project_id, &path)).await
     }
 
     pub async fn write(

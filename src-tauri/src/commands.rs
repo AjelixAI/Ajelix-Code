@@ -658,14 +658,18 @@ pub async fn workspace_save(
 }
 
 #[tauri::command]
+/// Grants are PER PROJECT: the command takes the project it applies to, so a
+/// grant made while working in one repository cannot be read by an agent
+/// running in another.
 pub async fn external_directories_list(
+    project_id: String,
     state: State<'_, HostedState>,
 ) -> CommandResult<Vec<String>> {
     let state = state.inner().clone();
     blocking(move || {
         Ok(state
             .workspace
-            .external_grants()?
+            .external_grants(&project_id)?
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect::<Vec<_>>())
@@ -675,12 +679,13 @@ pub async fn external_directories_list(
 
 #[tauri::command]
 pub async fn external_directory_grant(
+    project_id: String,
     directory: String,
     state: State<'_, HostedState>,
 ) -> CommandResult<String> {
     let state = state.inner().clone();
     blocking(move || {
-        let canonical = state.workspace.grant_external_directory(&directory)?;
+        let canonical = state.workspace.grant_external_directory(&project_id, &directory)?;
         Ok(canonical.to_string_lossy().into_owned())
     })
     .await
@@ -688,11 +693,12 @@ pub async fn external_directory_grant(
 
 #[tauri::command]
 pub async fn external_directory_revoke(
+    project_id: String,
     directory: String,
     state: State<'_, HostedState>,
 ) -> CommandResult<()> {
     let state = state.inner().clone();
-    blocking(move || state.workspace.revoke_external_directory(&directory)).await
+    blocking(move || state.workspace.revoke_external_directory(&project_id, &directory)).await
 }
 
 #[tauri::command]
