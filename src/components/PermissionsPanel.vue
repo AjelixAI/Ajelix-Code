@@ -43,7 +43,7 @@ async function load() {
   }
 }
 
-async function addGrant() {
+async function addGrant(access = 'read') {
   if (busy.value) return;
   try {
     const dir = await chooseProjectFolder();
@@ -51,13 +51,15 @@ async function addGrant() {
     busy.value = true;
     const saved = await api('/api/permissions/external-directories', {
       method: 'POST',
-      body: { directory: dir },
+      body: { directory: dir, access },
     });
     await load();
     toast.add({
       severity: 'success',
       summary: 'Directory allowed',
-      detail: `${saved.directory} is now readable by the agent (read-only).`,
+      detail: saved.access === 'write'
+        ? `${saved.directory} is now readable AND writable by the agent.`
+        : `${saved.directory} is now readable by the agent (read-only).`,
       life: 4000,
     });
   } catch (e) {
@@ -95,25 +97,33 @@ onMounted(load);
            :busy="loading" :error="error" :no-search="true"
            tab-label="Permissions panel" @retry="load">
     <template #actions>
-      <button type="button" class="perm-add" title="Allow a directory" aria-label="Allow a directory"
-              :disabled="busy" @click="addGrant">
-        <WsIcon name="plus" :size="14" />
+      <!-- Two explicit actions rather than a checkbox: granting WRITE outside
+           the project is a different decision from granting read. -->
+      <button type="button" class="perm-add" title="Allow reading a directory"
+              aria-label="Allow reading a directory" :disabled="busy" @click="addGrant('read')">
+        <WsIcon name="folder-open" :size="14" />
+      </button>
+      <button type="button" class="perm-add perm-add--write" title="Allow reading and writing a directory"
+              aria-label="Allow reading and writing a directory" :disabled="busy" @click="addGrant('write')">
+        <WsIcon name="pen-to-square" :size="13" />
       </button>
     </template>
 
     <p class="perm-note">
       Applies to <strong>{{ projectName || 'this project' }}</strong> only.
-      The agent can read files anywhere inside the project folder; anything
-      outside it is denied until you allow the directory here. Access is
-      read-only, so the agent can consult a folder but never change it.
+      The agent can read and write anywhere inside the project folder; anything
+      outside it is denied until you allow the directory here. <strong>read</strong>
+      lets the agent consult a folder; <strong>write</strong> also lets it change
+      files there.
     </p>
 
     <ul v-if="grants.length" class="perm-list">
-      <li v-for="dir in grants" :key="dir" class="perm-row">
-        <WsIcon name="folder-open" :size="14" class="perm-ico" />
-        <span class="perm-path" :title="dir">{{ dir }}</span>
-        <button type="button" class="perm-revoke" :aria-label="'Revoke access to ' + dir"
-                :title="'Revoke access to ' + dir" :disabled="busy" @click="revoke(dir)">
+      <li v-for="grant in grants" :key="grant.path" class="perm-row">
+        <WsIcon :name="grant.access === 'write' ? 'pen-to-square' : 'folder-open'" :size="14" class="perm-ico" />
+        <span class="perm-path" :title="grant.path">{{ grant.path }}</span>
+        <span class="perm-level" :class="{ 'is-write': grant.access === 'write' }">{{ grant.access }}</span>
+        <button type="button" class="perm-revoke" :aria-label="'Revoke access to ' + grant.path"
+                :title="'Revoke access to ' + grant.path" :disabled="busy" @click="revoke(grant.path)">
           <WsIcon name="times" :size="12" />
         </button>
       </li>
@@ -132,6 +142,7 @@ onMounted(load);
   display: inline-grid; place-items: center; cursor: pointer;
 }
 .perm-add:hover:not(:disabled) { background: var(--ws-surface-50); color: var(--ws-ink); }
+.perm-add--write:hover:not(:disabled) { color: var(--ws-error); }
 .perm-add:disabled { opacity: .4; cursor: not-allowed; }
 
 .perm-note {
@@ -152,6 +163,12 @@ onMounted(load);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   direction: ltr;
 }
+.perm-level {
+  flex: none; font-family: var(--ws-font-ui); font-size: var(--ws-fs-10);
+  text-transform: uppercase; letter-spacing: .04em;
+  color: var(--ws-muted);
+}
+.perm-level.is-write { color: var(--ws-error); font-weight: 600; }
 .perm-revoke {
   flex: none; width: 20px; height: 20px; min-height: 0;
   display: grid; place-items: center;

@@ -103,6 +103,20 @@ impl LocalTools {
         run_blocking(move || workspace.glob(&project_id, &pattern, limit)).await
     }
 
+    /// Write an absolute path outside the project, if a WRITE grant covers it.
+    pub async fn write_external(
+        &self,
+        project_id: &str,
+        path: &str,
+        content: &str,
+    ) -> Result<()> {
+        let workspace = self.workspace.clone();
+        let project_id = project_id.to_owned();
+        let path = path.to_owned();
+        let content = content.to_owned();
+        run_blocking(move || workspace.write_external(&project_id, &path, &content)).await
+    }
+
     pub async fn bash(
         &self,
         _chat_id: &str,

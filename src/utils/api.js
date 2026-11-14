@@ -735,8 +735,12 @@ async function dispatch(path, init = {}) {
     if (method === 'POST') {
       const dir = typeof body.directory === 'string' ? body.directory.trim() : '';
       if (!dir) failure('A directory is required.', 400);
-      return response(await command('external_directory_grant', { projectId: project.id, directory: dir })
-        .then((directory) => ({ directory })));
+      // `access` is 'read' or 'write'. Default read: the safe half.
+      const access = body.access === 'write' ? 'write' : 'read';
+      return response(
+        await command('external_directory_grant', { projectId: project.id, directory: dir, access })
+          .then((directory) => ({ directory, access })),
+      );
     }
   }
   const extRevoke = pathname.match(/^\/api\/permissions\/external-directories\/(.+)$/);

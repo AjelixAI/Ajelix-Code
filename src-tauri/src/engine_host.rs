@@ -1065,7 +1065,7 @@ impl AgentTool for FsTool {
     fn description(&self) -> &str {
         match self.kind {
             FsKind::Read => "Read a UTF-8 text file. Project-relative paths stay inside the project; an absolute path outside it needs a granted directory (ask the user).",
-            FsKind::Write => "Create or replace a UTF-8 text file in the workspace.",
+            FsKind::Write => "Create or replace a UTF-8 text file. Project-relative paths stay inside the project; an absolute path outside it needs a granted directory with WRITE access.",
             FsKind::Edit => "Replace one exact text occurrence in a workspace file.",
             FsKind::Glob => "Find files in the project by glob pattern, e.g. *.rs or src/**/*.ts.",
             FsKind::Grep => "Search the CONTENTS of project files for a literal substring.",
@@ -1135,6 +1135,24 @@ impl AgentTool for FsTool {
             FsKind::Write => {
                 let path = required_string(&arguments, "path")?;
                 let content = required_string(&arguments, "content")?;
+                let is_absolute = std::path::Path::new(path).is_absolute()
+                    || path.starts_with("~/")
+                    || path.starts_with("$HOME/");
+                if is_absolute {
+                    // Outside the project: needs a WRITE grant. A read grant is
+                    // not enough, which is the whole point of splitting them.
+                    return self
+                        .tools
+                        .write_external(&self.project_id, path, content)
+                        .await
+                        .map(|_| ToolResult::file_operation(format!("Wrote {path}"), vec![path.into()], None))
+                        .map_err(|error| {
+                            ajelix_agent::AgentError::new(
+                                ajelix_agent::ErrorKind::Tool,
+                                error.to_string(),
+                            )
+                        });
+                }
                 self.tools
                     .write(
                         &context.chat_id.to_string(),

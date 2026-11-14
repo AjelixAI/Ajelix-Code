@@ -664,28 +664,24 @@ pub async fn workspace_save(
 pub async fn external_directories_list(
     project_id: String,
     state: State<'_, HostedState>,
-) -> CommandResult<Vec<String>> {
+) -> CommandResult<Vec<crate::workspace::ExternalGrant>> {
     let state = state.inner().clone();
-    blocking(move || {
-        Ok(state
-            .workspace
-            .external_grants(&project_id)?
-            .into_iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>())
-    })
-    .await
+    blocking(move || Ok(state.workspace.external_grant_entries(&project_id)?)).await
 }
 
 #[tauri::command]
 pub async fn external_directory_grant(
     project_id: String,
     directory: String,
+    access: Option<String>,
     state: State<'_, HostedState>,
 ) -> CommandResult<String> {
     let state = state.inner().clone();
+    let level = crate::workspace::Access::parse(access.as_deref().unwrap_or("read"));
     blocking(move || {
-        let canonical = state.workspace.grant_external_directory(&project_id, &directory)?;
+        let canonical = state
+            .workspace
+            .grant_external_directory(&project_id, &directory, level)?;
         Ok(canonical.to_string_lossy().into_owned())
     })
     .await

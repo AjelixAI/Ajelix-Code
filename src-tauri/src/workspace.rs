@@ -16,6 +16,63 @@ pub const MAX_SEARCH_LIMIT: usize = 1000;
 const MAX_SEARCH_EXCERPT_BYTES: usize = 512;
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// What an external-directory grant permits.
+///
+/// READ and WRITE are distinct on purpose: a read-only grant for a reference
+/// folder must not quietly become a write grant because a caller asked for
+/// writes. A write grant implies read; read never implies write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+impl Access {
+    pub fn label(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::Write => "write",
+        }
+    }
+
+    /// Parse the stored/transport spelling. Anything unrecognised is READ, so
+    /// an old or malformed value can never widen access to write.
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "write" => Access::Write,
+            _ => Access::Read,
+        }
+    }
+}
+
+/// One stored external-directory grant.
+///
+/// The schema is enforced by serde rather than hand-parsed: a malformed entry
+/// is dropped, never guessed at. Permission data that fails to parse must deny,
+/// because the alternative is granting access the user never chose.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalGrant {
+    pub path: String,
+    #[serde(deserialize_with = "deserialize_access", serialize_with = "serialize_access")]
+    pub access: Access,
+}
+
+fn deserialize_access<'de, D>(deserializer: D) -> std::result::Result<Access, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(Access::parse(&raw))
+}
+
+fn serialize_access<S>(access: &Access, serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(access.label())
+}
+
 #[derive(Debug, Clone)]
 pub struct FileTree {
     storage: Arc<Storage>,
@@ -223,37 +280,107 @@ impl FileTree {
         Ok(())
     }
 
-    /// Read a file OUTSIDE the project root, from a directory the user has
-    /// explicitly granted.
+    /// Read a file OUTSIDE the project root, from a granted directory.
     ///
     /// This is opencode's `external_directory` permission. Everything inside a
     /// project is scoped by `resolve_at_root`; anything outside is DENIED unless
-    /// the user granted that directory. Read-only: a grant lets the agent read
-    /// reference material (`~/reference`, a spec repo), never write to it.
+    /// this project has granted that directory. A read grant is enough here.
     ///
     /// The denial is a distinct, nameable error so the agent can SAY what it
-    /// needs ("grant access to ~/reference") instead of reporting a generic
+    /// needs ("allow read on ~/reference") instead of reporting a generic
     /// failure — opencode's model, where the client can answer an `ask`.
     pub fn read_external(&self, project_id: &str, absolute: &str) -> Result<String> {
-        let granted = self.external_grants(project_id)?;
-        let path = self.resolve_external(absolute, &granted)?;
+        let path = self.resolve_external(project_id, absolute, Access::Read)?;
         let bytes = Storage::bounded_read(&path, MAX_WORKSPACE_FILE_BYTES)?;
         String::from_utf8(bytes).map_err(|_| error("external file is not valid UTF-8"))
     }
 
-    /// The directories granted for external reads **by this project**.
+    /// Write a file OUTSIDE the project root, from a granted directory.
+    ///
+    /// Requires a WRITE grant on that directory. Creates the file when absent,
+    /// overwrites when present, and — like every other write here — refuses to
+    /// follow a symlink out of the granted tree.
+    pub fn write_external(&self, project_id: &str, absolute: &str, content: &str) -> Result<()> {
+        if content.len() as u64 > MAX_WORKSPACE_FILE_BYTES {
+            return Err(error(format!(
+                "content exceeds {MAX_WORKSPACE_FILE_BYTES} byte write limit"
+            )));
+        }
+        // Resolve the PARENT for a new file: canonicalising the target itself
+        // fails when the file does not exist yet, and the grant must be checked
+        // against a real path either way.
+        let expanded = expand_home(absolute.trim());
+        if !expanded.is_absolute() {
+            return Err(error(
+                "EXTERNAL_DENIED: an external path must be absolute; use a project-relative path for files inside the project",
+            ));
+        }
+        let parent = expanded
+            .parent()
+            .ok_or_else(|| error("external path has no parent directory"))?;
+        let canonical_parent = fs::canonicalize(parent).map_err(|e| {
+            error(format!("external path {}: {e}", parent.display()))
+        })?;
+        let granted = self.resolved_grants(project_id, Access::Write)?;
+        if !granted.iter().any(|dir| canonical_parent.starts_with(dir)) {
+            return Err(error(format!(
+                "EXTERNAL_DENIED: no WRITE grant covers {} for this project. Ask the user to allow writing there.",
+                canonical_parent.display()
+            )));
+        }
+        let target = canonical_parent.join(
+            expanded
+                .file_name()
+                .ok_or_else(|| error("external path has no file name"))?,
+        );
+        // Refuse to write THROUGH a symlink: the link target may sit outside
+        // the grant even though the link itself does.
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(error("EXTERNAL_DENIED: refusing to write through a symlink"));
+            }
+        }
+        Storage::atomic_write(&target, content.as_bytes())
+    }
+
+    /// The directories granted for external access **by this project**.
     ///
     /// Grants are per-project, not global: allowing `~/reference` while working
-    /// in repo A must not silently widen what an agent running in repo B can
-    /// read. opencode's saved approvals are project-scoped for the same reason.
-    pub fn external_grants(&self, project_id: &str) -> Result<Vec<PathBuf>> {
-        let raw = self.project_grants(project_id)?;
+    /// in repo A must not widen what an agent running in repo B can reach.
+    /// `access` filters by level — a read grant does not imply write.
+    pub fn external_grants(&self, project_id: &str, access: Access) -> Result<Vec<PathBuf>> {
+        self.resolved_grants(project_id, access)
+    }
+
+    /// Grants as a list of (path, level), for the UI to render both levels.
+    pub fn external_grant_entries(&self, project_id: &str) -> Result<Vec<ExternalGrant>> {
+        Ok(self
+            .project_grants(project_id)?
+            .into_iter()
+            .map(|grant| ExternalGrant {
+                // Report the canonical path when it still resolves, so the UI
+                // shows what enforcement actually uses. A grant whose directory
+                // has been deleted keeps its stored path so it can be revoked.
+                path: fs::canonicalize(expand_home(&grant.path))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(grant.path),
+                access: grant.access,
+            })
+            .collect())
+    }
+
+    fn resolved_grants(&self, project_id: &str, access: Access) -> Result<Vec<PathBuf>> {
         let mut out = Vec::new();
-        for entry in raw {
-            // A grant must be an ABSOLUTE, existing directory. A relative or
-            // missing path would make the grant mean nothing at run time.
-            let path = expand_home(&entry);
-            let Ok(canonical) = fs::canonicalize(&path) else {
+        for grant in self.project_grants(project_id)? {
+            // A WRITE grant implies read; a READ grant never implies write.
+            let allowed = match access {
+                Access::Read => true,
+                Access::Write => grant.access == Access::Write,
+            };
+            if !allowed {
+                continue;
+            }
+            let Ok(canonical) = fs::canonicalize(expand_home(&grant.path)) else {
                 continue;
             };
             if canonical.is_dir() {
@@ -263,28 +390,31 @@ impl FileTree {
         Ok(out)
     }
 
-    /// Raw stored grant strings for a project (no canonicalisation), so a
-    /// directory that has since been deleted can still be listed and revoked.
-    fn project_grants(&self, project_id: &str) -> Result<Vec<String>> {
+    /// Stored grants for a project, parsed strictly.
+    ///
+    /// One schema, enforced by serde: an entry that does not have a `path` and
+    /// an `access` is DROPPED rather than guessed at. A malformed grant must
+    /// never be interpreted as permission — failing closed is the only safe
+    /// reading of a corrupted permission file.
+    fn project_grants(&self, project_id: &str) -> Result<Vec<ExternalGrant>> {
         let settings = self.storage.load_settings()?;
-        Ok(settings
+        let Some(entries) = settings
             .extra
             .get("externalDirectories")
             .and_then(|v| v.as_object())
             .and_then(|by_project| by_project.get(project_id))
             .and_then(|v| v.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default())
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(entries
+            .iter()
+            .filter_map(|entry| serde_json::from_value::<ExternalGrant>(entry.clone()).ok())
+            .filter(|grant| !grant.path.trim().is_empty())
+            .collect())
     }
 
-    fn save_project_grants(&self, project_id: &str, list: Vec<String>) -> Result<()> {
+    fn save_project_grants(&self, project_id: &str, list: Vec<ExternalGrant>) -> Result<()> {
         let mut settings = self.storage.load_settings()?;
         let mut by_project = settings
             .extra
@@ -295,7 +425,12 @@ impl FileTree {
         by_project.insert(
             project_id.to_owned(),
             serde_json::Value::Array(
-                list.into_iter().map(serde_json::Value::String).collect(),
+                list.into_iter()
+                    .map(|grant| serde_json::json!({
+                        "path": grant.path,
+                        "access": grant.access.label(),
+                    }))
+                    .collect(),
             ),
         );
         settings.extra.insert(
@@ -305,22 +440,36 @@ impl FileTree {
         self.storage.save_settings(&settings)
     }
 
-    /// Add a directory to THIS project's grant list. Returns the canonical path.
-    pub fn grant_external_directory(&self, project_id: &str, directory: &str) -> Result<PathBuf> {
+    /// Add (or upgrade) a grant for THIS project. Returns the canonical path.
+    ///
+    /// Granting write on a directory that already has read REPLACES the entry
+    /// with write rather than stacking two rows for the same folder.
+    pub fn grant_external_directory(
+        &self,
+        project_id: &str,
+        directory: &str,
+        access: Access,
+    ) -> Result<PathBuf> {
         let expanded = expand_home(directory.trim());
-        let canonical = fs::canonicalize(&expanded).map_err(|e| {
-            error(format!("cannot grant {}: {e}", expanded.display()))
-        })?;
+        let canonical = fs::canonicalize(&expanded)
+            .map_err(|e| error(format!("cannot grant {}: {e}", expanded.display())))?;
         if !canonical.is_dir() {
             return Err(error(format!(
                 "cannot grant {}: not a directory",
                 canonical.display()
             )));
         }
-        let mut list = self.project_grants(project_id)?;
         let value = canonical.to_string_lossy().into_owned();
-        if !list.iter().any(|entry| entry == &value) {
-            list.push(value);
+        let mut list = self.project_grants(project_id)?;
+        match list.iter_mut().find(|grant| grant.path == value) {
+            Some(grant) => {
+                // Granting write upgrades; granting read never downgrades an
+                // existing write grant (the user would have to revoke it).
+                if access == Access::Write {
+                    grant.access = Access::Write;
+                }
+            }
+            None => list.push(ExternalGrant { path: value, access }),
         }
         self.save_project_grants(project_id, list)?;
         Ok(canonical)
@@ -330,43 +479,48 @@ impl FileTree {
     pub fn revoke_external_directory(&self, project_id: &str, directory: &str) -> Result<()> {
         let target = fs::canonicalize(expand_home(directory.trim())).ok();
         let mut list = self.project_grants(project_id)?;
-        list.retain(|raw| {
-            let same = match (&target, fs::canonicalize(expand_home(raw)).ok()) {
+        list.retain(|grant| {
+            let same = match (&target, fs::canonicalize(expand_home(&grant.path)).ok()) {
                 (Some(a), Some(b)) => a == &b,
-                _ => raw.eq_ignore_ascii_case(directory.trim()),
+                _ => grant.path.eq_ignore_ascii_case(directory.trim()),
             };
             !same
         });
         self.save_project_grants(project_id, list)
     }
 
-    /// Resolve an external path against the grants: it must sit INSIDE one of
-    /// them (canonical, so `..` and symlinks cannot climb out of a grant).
-    fn resolve_external(&self, absolute: &str, granted: &[PathBuf]) -> Result<PathBuf> {
+    /// Resolve an external path against the grants at the required level.
+    fn resolve_external(
+        &self,
+        project_id: &str,
+        absolute: &str,
+        access: Access,
+    ) -> Result<PathBuf> {
         let expanded = expand_home(absolute.trim());
         if !expanded.is_absolute() {
             return Err(error(
                 "EXTERNAL_DENIED: an external path must be absolute; use a project-relative path for files inside the project",
             ));
         }
-        let canonical = fs::canonicalize(&expanded).map_err(|e| {
-            error(format!("external path {}: {e}", expanded.display()))
-        })?;
+        let canonical = fs::canonicalize(&expanded)
+            .map_err(|e| error(format!("external path {}: {e}", expanded.display())))?;
         if !canonical.is_file() {
             return Err(error(format!(
                 "external path is not a file: {}",
                 canonical.display()
             )));
         }
+        let granted = self.resolved_grants(project_id, access)?;
         if granted.iter().any(|dir| canonical.starts_with(dir)) {
             return Ok(canonical);
         }
-        // Name the directory the agent would need, so the denial is actionable.
         let dir = canonical.parent().unwrap_or(&canonical);
         Err(error(format!(
-            "EXTERNAL_DENIED: {} is outside the project and no grant covers {} for this project. Ask the user to allow that directory.",
+            "EXTERNAL_DENIED: {} is outside the project and no {} grant covers {} for this project. Ask the user to allow {} access there.",
             canonical.display(),
-            dir.display()
+            access.label(),
+            dir.display(),
+            access.label(),
         )))
     }
 
@@ -1622,7 +1776,7 @@ mod tests {
         // 2. Grant the directory → the read works.
         fixture
             .workspace
-            .grant_external_directory("project", &outside.to_string_lossy())
+            .grant_external_directory("project", &outside.to_string_lossy(), Access::Read)
             .expect("granting an existing directory must succeed");
         assert_eq!(
             fixture.workspace.read_external("project", &doc.to_string_lossy()).unwrap(),
@@ -1658,7 +1812,7 @@ mod tests {
         fs::write(sibling.join("key.txt"), "secret").unwrap();
         fixture
             .workspace
-            .grant_external_directory("project", &granted.to_string_lossy())
+            .grant_external_directory("project", &granted.to_string_lossy(), Access::Read)
             .unwrap();
 
         let escape = granted.join("..").join("private").join("key.txt");
@@ -1711,7 +1865,7 @@ mod tests {
         // Granted for "project" only.
         fixture
             .workspace
-            .grant_external_directory("project", &shared.to_string_lossy())
+            .grant_external_directory("project", &shared.to_string_lossy(), Access::Read)
             .unwrap();
         assert_eq!(
             fixture.workspace.read_external("project", &doc.to_string_lossy()).unwrap(),
@@ -1726,15 +1880,140 @@ mod tests {
         assert!(format!("{denied}").contains("EXTERNAL_DENIED"), "{denied}");
 
         // And the grant lists are independent.
-        assert_eq!(fixture.workspace.external_grants("project").unwrap().len(), 1);
-        assert!(fixture.workspace.external_grants("other").unwrap().is_empty());
+        assert_eq!(fixture.workspace.external_grants("project", Access::Read).unwrap().len(), 1);
+        assert!(fixture.workspace.external_grants("other", Access::Read).unwrap().is_empty());
 
         // Revoking in one project leaves the other untouched.
         fixture
             .workspace
             .revoke_external_directory("project", &shared.to_string_lossy())
             .unwrap();
-        assert!(fixture.workspace.external_grants("project").unwrap().is_empty());
+        assert!(fixture.workspace.external_grants("project", Access::Read).unwrap().is_empty());
+    }
+
+
+    /// Read and WRITE are separate grants. This is the safety property that
+    /// makes external writes acceptable at all: allowing a folder for reading
+    /// reference material must never let the agent modify it.
+    #[test]
+    fn external_write_requires_a_write_grant() {
+        let fixture = fixture();
+        let outside = fixture.root.parent().unwrap().join("editable");
+        fs::create_dir_all(&outside).unwrap();
+        let note = outside.join("note.md");
+        fs::write(&note, "original").unwrap();
+        let path = note.to_string_lossy().into_owned();
+
+        // Read grant only: reads work, writes are denied.
+        fixture
+            .workspace
+            .grant_external_directory("project", &outside.to_string_lossy(), Access::Read)
+            .unwrap();
+        assert_eq!(fixture.workspace.read_external("project", &path).unwrap(), "original");
+        let denied = fixture
+            .workspace
+            .write_external("project", &path, "changed")
+            .expect_err("a read grant must not permit writes");
+        assert!(format!("{denied}").contains("EXTERNAL_DENIED"), "{denied}");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "original", "file untouched");
+
+        // Upgrading to a write grant replaces the entry (one row, not two).
+        fixture
+            .workspace
+            .grant_external_directory("project", &outside.to_string_lossy(), Access::Write)
+            .unwrap();
+        let entries = fixture.workspace.external_grant_entries("project").unwrap();
+        assert_eq!(entries.len(), 1, "grant is replaced, not duplicated: {entries:?}");
+        assert_eq!(entries[0].access, Access::Write);
+
+        // Write grant implies read; writes now land.
+        assert_eq!(fixture.workspace.read_external("project", &path).unwrap(), "original");
+        fixture.workspace.write_external("project", &path, "changed").unwrap();
+        assert_eq!(fs::read_to_string(&note).unwrap(), "changed");
+
+        // A NEW file in a write-granted directory is allowed too.
+        let fresh = outside.join("new.md");
+        fixture
+            .workspace
+            .write_external("project", &fresh.to_string_lossy(), "fresh")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "fresh");
+    }
+
+    /// Revoking removes BOTH levels; there is no way to leave a write grant
+    /// behind while reporting the folder as unshared.
+    #[test]
+    fn revoking_removes_a_write_grant_entirely() {
+        let fixture = fixture();
+        let outside = fixture.root.parent().unwrap().join("revoked");
+        fs::create_dir_all(&outside).unwrap();
+        fixture
+            .workspace
+            .grant_external_directory("project", &outside.to_string_lossy(), Access::Write)
+            .unwrap();
+        fixture
+            .workspace
+            .revoke_external_directory("project", &outside.to_string_lossy())
+            .unwrap();
+        assert!(fixture.workspace.external_grant_entries("project").unwrap().is_empty());
+        let fresh = outside.join("x.md");
+        assert!(fixture
+            .workspace
+            .write_external("project", &fresh.to_string_lossy(), "x")
+            .is_err());
+    }
+
+
+
+    /// A grant that does not parse must be DROPPED, not guessed at. Permission
+    /// data failing to parse is the one case where the safe reading is denial —
+    /// guessing "read" would still be inventing access the user never granted.
+    #[test]
+    fn malformed_grants_are_dropped_not_guessed() {
+        let fixture = fixture();
+        let outside = fixture.root.parent().unwrap().join("good");
+        fs::create_dir_all(&outside).unwrap();
+        let canonical = fs::canonicalize(&outside).unwrap();
+
+        let mut settings = fixture.workspace.storage.load_settings().unwrap();
+        settings.extra.insert(
+            "externalDirectories".into(),
+            serde_json::json!({
+                "project": [
+                    { "path": canonical.to_string_lossy(), "access": "read" },
+                    { "path": canonical.to_string_lossy() },              // no level
+                    { "access": "write" },                               // no path
+                    "a bare string",                                     // wrong shape
+                    { "path": "", "access": "write" },                   // empty path
+                ],
+            }),
+        );
+        fixture.workspace.storage.save_settings(&settings).unwrap();
+
+        let entries = fixture.workspace.external_grant_entries("project").unwrap();
+        assert_eq!(entries.len(), 1, "only the well-formed grant survives: {entries:?}");
+        assert_eq!(entries[0].access, Access::Read);
+    }
+
+    /// The stored schema round-trips: what we write is what we read.
+    #[test]
+    fn grant_schema_round_trips() {
+        let fixture = fixture();
+        let outside = fixture.root.parent().unwrap().join("rt");
+        fs::create_dir_all(&outside).unwrap();
+        fixture
+            .workspace
+            .grant_external_directory("project", &outside.to_string_lossy(), Access::Write)
+            .unwrap();
+
+        let raw = fixture.workspace.storage.load_settings().unwrap();
+        let stored = raw.extra.get("externalDirectories").unwrap();
+        assert_eq!(stored["project"][0]["access"], "write", "level is persisted: {stored}");
+
+        let entries = fixture.workspace.external_grant_entries("project").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].access, Access::Write);
+        assert!(entries[0].path.ends_with("rt") || entries[0].path.contains("rt"));
     }
 
 }
