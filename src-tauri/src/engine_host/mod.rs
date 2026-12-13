@@ -1415,6 +1415,8 @@ modify files or run mutating commands.\n",
         });
         let topic_model = model.clone();
         let topic_account = account.clone();
+        let agent_temperature = definition.temperature();
+        let agent_top_p = definition.top_p();
         let base_context = AgentRunContext {
             user_id: account.subject,
             org_id: account.org.unwrap_or_default(),
@@ -1422,6 +1424,8 @@ modify files or run mutating commands.\n",
             project_id,
             model: upstream_model,
             reasoning_effort,
+            temperature: agent_temperature,
+            top_p: agent_top_p,
             max_context_tokens: reported_window,
             current_agent_id: Some(definition.id),
             steering: Some(control.steering.clone()),

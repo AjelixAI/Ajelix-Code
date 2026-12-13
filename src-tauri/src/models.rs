@@ -305,6 +305,20 @@ impl AgentDefinition {
             .and_then(|value| value.as_str())
             .is_some_and(|mode| mode.eq_ignore_ascii_case("custom"))
     }
+
+    pub fn temperature(&self) -> Option<f64> {
+        self.extra
+            .get("temperature")
+            .and_then(|value| value.as_f64())
+            .filter(|v| v.is_finite() && (0.0..=2.0).contains(v))
+    }
+
+    pub fn top_p(&self) -> Option<f64> {
+        self.extra
+            .get("topP")
+            .and_then(|value| value.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

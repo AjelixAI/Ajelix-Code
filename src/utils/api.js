@@ -200,6 +200,8 @@ const agentBody = (agent) => {
     displayName: agent.name,
     description: agent.description,
     defaultModel: agent.model,
+    temperature: typeof agent.temperature === 'number' ? agent.temperature : null,
+    topP: typeof agent.topP === 'number' ? agent.topP : null,
     systemPromptAppend: agent.instructions,
     promptMode: agent.promptMode || 'append',
     enabled: agent.enabled !== false,
@@ -219,6 +221,12 @@ function nativeAgent(body, id, existing = null) {
     instructions: body.instructions ?? body.systemPromptAppend ?? existing?.instructions ?? '',
     promptMode: (body.promptMode ?? existing?.promptMode) === 'custom' ? 'custom' : 'append',
     model: body.model ?? existing?.model ?? null,
+    temperature: body.temperature === null
+      ? null
+      : (typeof body.temperature === 'number' ? body.temperature : (existing?.temperature ?? null)),
+    topP: body.topP === null
+      ? null
+      : (typeof body.topP === 'number' ? body.topP : (existing?.topP ?? null)),
     tools,
     // Opt-out list. Absence means enabled, so this is the ONLY thing that
     // decides which tools an agent cannot call. It was being dropped here,
