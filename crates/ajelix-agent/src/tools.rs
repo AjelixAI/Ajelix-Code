@@ -655,11 +655,13 @@ impl ToolExecutor {
         let work = {
             let tool = tool.clone();
             let context = context.clone();
-            let arguments = arguments.clone();
+            let mut arguments = arguments.clone();
             let cancellation = tool_cancellation.clone();
             async move {
+                let schema = tool.parameters_schema();
+                coerce_arguments_against_schema(&schema, &mut arguments);
                 if let Err(reason) =
-                    validate_arguments_against_schema(&tool.parameters_schema(), &arguments)
+                    validate_arguments_against_schema(&schema, &arguments)
                 {
                     return Ok(ToolResult::error(
                         format!("Invalid arguments for tool '{name}': {reason}"),
@@ -843,6 +845,61 @@ impl ToolExecutor {
 /// Returns an actionable error string naming missing required fields, casing
 /// mismatches (e.g. `oldText` vs `old_text`), or type mismatches so the model
 /// fixes the call in one turn instead of guessing.
+/// Unwrap double-encoded JSON strings when a tool parameter schema expects an
+/// `array` or `object` (a common quirk in open-weight and local models calling
+/// nested tools like `question` or `todo_write`). Leaves genuinely invalid
+/// strings untouched so `validate_arguments_against_schema` still rejects them.
+pub fn coerce_arguments_against_schema(schema: &Value, value: &mut Value) {
+    let Some(schema_obj) = schema.as_object() else {
+        return;
+    };
+    if let Value::String(raw) = value {
+        let trimmed = raw.trim();
+        let expected = schema_obj.get("type");
+        let wants_array = expected.is_some_and(|t| schema_allows_type(t, "array"));
+        let wants_object = expected.is_some_and(|t| schema_allows_type(t, "object"));
+        let wants_string = expected.is_some_and(|t| schema_allows_type(t, "string"));
+        if !wants_string {
+            if wants_array && trimmed.starts_with('[') && trimmed.ends_with(']') {
+                if let Ok(parsed @ Value::Array(_)) = serde_json::from_str::<Value>(trimmed) {
+                    *value = parsed;
+                }
+            } else if wants_object && trimmed.starts_with('{') && trimmed.ends_with('}') {
+                if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+                    *value = parsed;
+                }
+            }
+        }
+    }
+    match value {
+        Value::Object(map) => {
+            if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
+                for (key, prop_schema) in props {
+                    if let Some(entry) = map.get_mut(key) {
+                        coerce_arguments_against_schema(prop_schema, entry);
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema_obj.get("items") {
+                for item in items {
+                    coerce_arguments_against_schema(item_schema, item);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn schema_allows_type(expected: &Value, target: &str) -> bool {
+    match expected {
+        Value::String(s) => s == target,
+        Value::Array(items) => items.iter().filter_map(Value::as_str).any(|s| s == target),
+        _ => false,
+    }
+}
+
 pub fn validate_arguments_against_schema(
     schema: &Value,
     arguments: &Value,
@@ -1550,6 +1607,45 @@ mod timeout_budget_tests {
         assert!(res[0].result.is_error);
         assert_eq!(res[0].result.error_code.as_deref(), Some("UNKNOWN_TOOL"));
         assert!(res[0].result.output.contains("Did you mean: edit_file"), "{}", res[0].result.output);
+    }
+
+    #[test]
+    fn coerces_double_encoded_json_arrays_and_objects_for_question_tool() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string" },
+                            "options": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": { "label": { "type": "string" } }
+                                }
+                            }
+                        },
+                        "required": ["question", "options"]
+                    }
+                }
+            },
+            "required": ["questions"]
+        });
+
+        let mut args = json!({
+            "questions": r#"[{"question":"What's the site for?","options":"[{\"label\":\"Portfolio\"},{\"label\":\"SaaS\"}]"}]"#
+        });
+        super::coerce_arguments_against_schema(&schema, &mut args);
+        assert!(super::validate_arguments_against_schema(&schema, &args).is_ok());
+        assert_eq!(args["questions"][0]["options"][0]["label"], "Portfolio");
+
+        // Invalid non-JSON string must remain rejected.
+        let mut bad = json!({ "questions": "not-json" });
+        super::coerce_arguments_against_schema(&schema, &mut bad);
+        assert!(super::validate_arguments_against_schema(&schema, &bad).is_err());
     }
 }
 
