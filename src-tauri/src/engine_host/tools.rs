@@ -1,0 +1,2720 @@
+use super::*;
+
+async fn request_shell_approval(
+    command: &str,
+    context: &ToolExecutionContext,
+    cancellation: &CancellationToken,
+) -> Approval {
+    if context
+        .run_context
+        .state
+        .get::<EmitSseEvent>("EmitSSEEvent")
+        .is_none()
+        || context
+            .run_context
+            .state
+            .get::<ToolRequestRegistry>("ToolRequestRegistry")
+            .is_none()
+    {
+        return Approval::Denied(ToolResult::error(
+            "SHELL_NOT_APPROVED: shell commands need an interactive session to approve them.",
+            "SHELL_NOT_APPROVED",
+        ));
+    }
+    let answer = execute_proxy_tool(
+        "shell_approval",
+        json!({ "command": command }),
+        context,
+        Duration::from_secs(120),
+        cancellation.clone(),
+    )
+    .await;
+    if answer.is_error {
+        return Approval::Denied(ToolResult::error(
+            format!(
+                "SHELL_NOT_APPROVED: the user did not approve this command. {}",
+                answer.output
+            ),
+            "SHELL_NOT_APPROVED",
+        ));
+    }
+    // The client answers with one of three literal tokens. Anything else is a
+    // refusal — parsing loosely here would let a stray string become consent.
+    let answer = answer.output.trim().to_ascii_lowercase();
+    match answer.as_str() {
+        "approve" | "approve_once" => Approval::Once,
+        "approve_always" => Approval::Always,
+        _ => Approval::Denied(ToolResult::error(
+            "SHELL_NOT_APPROVED: the user declined this command.",
+            "SHELL_NOT_APPROVED",
+        )),
+    }
+}
+
+pub(super) struct FsTool {
+    pub(super) kind: FsKind,
+    pub(super) tools: Arc<LocalTools>,
+    pub(super) project_id: String,
+}
+
+#[async_trait]
+impl AgentTool for FsTool {
+    fn name(&self) -> &str {
+        match self.kind {
+            FsKind::Read => "read_file",
+            FsKind::Write => "write_file",
+            FsKind::Edit => "edit_file",
+            FsKind::Glob => "glob",
+            FsKind::Grep => "grep",
+            FsKind::Bash => "bash",
+        }
+    }
+    fn description(&self) -> &str {
+        match self.kind {
+            FsKind::Read => "Read a workspace file. For UTF-8 text files, returns text (optionally sliced via offset/limit). For images (.png, .jpg, .jpeg, .webp, .gif), attaches the image directly into your visual context so you can inspect screenshots, UI layouts, and designs visually (use this instead of ocr for visual inspection). Read before editing: an edit must reproduce the file's exact bytes. Project-relative paths stay inside the project; an absolute path outside it needs a granted directory (ask the user).",
+            // Measured: because no description said so, the model built a Go
+            // file by chaining `echo` into a new subdirectory — 400 characters
+            // of shell that broke on the first redirect — instead of calling
+            // this tool. Parent directories are created automatically.
+            FsKind::Write => "Create or replace a UTF-8 text file. Parent directories are created automatically, so no mkdir is needed. Project-relative paths stay inside the project; an absolute path outside it needs a granted directory with WRITE access.",
+            FsKind::Edit => "Replace one exact text occurrence in a workspace file. oldText must match the file byte for byte, including tabs and line endings, and must occur exactly once — include surrounding lines to disambiguate. To create a file or rewrite most of it, use write_file instead.",
+            FsKind::Glob => "Find files in the project by glob pattern, e.g. *.rs or src/**/*.ts.",
+            FsKind::Grep => "Search the CONTENTS of project files for a literal substring.",
+            FsKind::Bash => "Run a shell command in the workspace and return real stdout/stderr.",
+        }
+    }
+    fn parameters_schema(&self) -> Value {
+        match self.kind {
+            FsKind::Read => {
+                json!({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative path"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"required":["path"]})
+            }
+            FsKind::Write => {
+                json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]})
+            }
+            FsKind::Edit => {
+                json!({"type":"object","properties":{"path":{"type":"string"},"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["path","oldText","newText"]})
+            }
+            FsKind::Glob => {
+                json!({"type":"object","properties":{
+                    "pattern":{"type":"string","description":"Glob pattern, e.g. *.rs, src/*.ts, **/*.json"},
+                    "path":{"type":"string","description":"Optional workspace-relative subdirectory to narrow the search"},
+                    "limit":{"type":"integer","minimum":1}},"required":["pattern"]})
+            }
+            FsKind::Grep => {
+                json!({"type":"object","properties":{
+                    "query":{"type":"string"},
+                    "path":{"type":"string","description":"Optional workspace-relative subdirectory or file to narrow the search"},
+                    "limit":{"type":"integer","minimum":1}},"required":["query"]})
+            }
+            FsKind::Bash => {
+                json!({"type":"object","properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"required":["command"]})
+            }
+        }
+    }
+    fn is_destructive(&self) -> bool {
+        matches!(self.kind, FsKind::Write | FsKind::Edit | FsKind::Bash)
+    }
+    fn requires_confirmation(&self) -> bool {
+        self.is_destructive()
+    }
+    fn timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(if matches!(self.kind, FsKind::Bash) {
+            600
+        } else {
+            60
+        }))
+    }
+
+    async fn execute(
+        &self,
+        arguments: Value,
+        context: ToolExecutionContext,
+        cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let result = match self.kind {
+            FsKind::Read => {
+                let path = required_string(&arguments, "path")?;
+                // An ABSOLUTE path is external: reads outside the project are
+                // allowed only when the user granted that directory
+                // (`external_directory`). Relative paths stay fully scoped.
+                let is_absolute = std::path::Path::new(path).is_absolute()
+                    || path.starts_with("~/")
+                    || path.starts_with("$HOME/");
+                if !is_absolute {
+                    if let Some(media_type) = image_media_type(path) {
+                        use base64::Engine as _;
+                        const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+                        let read_img = self.tools.read_bytes(&self.project_id, path).await.and_then(|bytes| {
+                            if bytes.len() > MAX_IMAGE_BYTES {
+                                return Err(crate::error::error(format!(
+                                    "{path} is {} bytes; direct image read limit is {MAX_IMAGE_BYTES} bytes",
+                                    bytes.len()
+                                )));
+                            }
+                            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            Ok(ToolResult::image(path, &encoded, media_type))
+                        });
+                        return read_img.map_err(|error| {
+                            ajelix_agent::AgentError::new(
+                                ajelix_agent::ErrorKind::Tool,
+                                error.to_string(),
+                            )
+                        });
+                    }
+                }
+                let read = if is_absolute {
+                    self.tools.read_external(&self.project_id, path).await
+                } else {
+                    self.tools.read(&self.project_id, path).await
+                };
+                // Record the bytes so a later edit can tell whether the file
+                // moved on since this read.
+                if let (Ok(content), Some(set)) = (
+                    read.as_ref(),
+                    ajelix_agent::fs_read_set::read_set_from(&context.run_context.state),
+                ) {
+                    set.note_read(path, content);
+                }
+                read.map(ToolResult::success)
+            }
+            FsKind::Write => {
+                let path = required_string(&arguments, "path")?;
+                let content = required_string(&arguments, "content")?;
+                let is_absolute = std::path::Path::new(path).is_absolute()
+                    || path.starts_with("~/")
+                    || path.starts_with("$HOME/");
+                if is_absolute {
+                    // Outside the project: needs a WRITE grant. A read grant is
+                    // not enough, which is the whole point of splitting them.
+                    let written = self
+                        .tools
+                        .write_external(&self.project_id, path, content)
+                        .await;
+                    if let (Ok(()), Some(set)) = (
+                        &written,
+                        ajelix_agent::fs_read_set::read_set_from(&context.run_context.state),
+                    ) {
+                        set.note_write(path, content);
+                    }
+                    return written
+                        .map(|_| ToolResult::file_operation(format!("Wrote {path}"), vec![path.into()], None))
+                        .map_err(|error| {
+                            ajelix_agent::AgentError::new(
+                                ajelix_agent::ErrorKind::Tool,
+                                error.to_string(),
+                            )
+                        });
+                }
+                // Read the previous body BEFORE overwriting, so the row can
+                // report a real diff instead of the size of what was written.
+                // A missing file is not an error here: it means "created".
+                let prior = self.tools.read(&self.project_id, path).await.ok();
+                let written = self
+                    .tools
+                    .write(
+                        &context.chat_id.to_string(),
+                        &self.project_id,
+                        path,
+                        content,
+                        Some(&cancellation),
+                    )
+                    .await;
+                // A write means the agent KNOWS this file's contents. Recording
+                // it prevents the next edit from being refused as "never read"
+                // and costing a pointless round trip. Measured: without this,
+                // write-then-edit failed 3 times in one session.
+                if let (Ok(()), Some(set)) =
+                    (&written, ajelix_agent::fs_read_set::read_set_from(&context.run_context.state))
+                {
+                    set.note_write(path, content);
+                }
+                written.map(|_| {
+                    let (added, removed) = diff_counts(prior.as_deref(), content);
+                    // The counts go in the OUTPUT as well as the metadata. The
+                    // output is what persists with the tool row, so a reloaded
+                    // transcript keeps its diffs without a storage migration.
+                    let summary = if prior.is_none() {
+                        format!("Wrote {path} (+{added})")
+                    } else {
+                        format!("Wrote {path} (+{added} \u{2212}{removed})")
+                    };
+                    let mut metadata = Map::new();
+                    metadata.insert("added".into(), serde_json::json!(added));
+                    metadata.insert("removed".into(), serde_json::json!(removed));
+                    metadata.insert("created".into(), serde_json::json!(prior.is_none()));
+                    let mut result = ToolResult::file_operation(summary, vec![path.into()], None);
+                    result.metadata = Some(metadata);
+                    result
+                })
+            }
+            FsKind::Edit => {
+                let path = required_string(&arguments, "path")?;
+                let old = arguments
+                    .get("oldText")
+                    .or_else(|| arguments.get("old_text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let new = arguments
+                    .get("newText")
+                    .or_else(|| arguments.get("new_text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                // REFUSE a stale edit before touching the file.
+                //
+                // An edit compares text. If the file moved on since the model
+                // last looked, the text may still match — in a place the model
+                // no longer means — and the change lands somewhere unintended.
+                // Checking first turns a silently wrong edit into one retry.
+                if let Some(set) = ajelix_agent::fs_read_set::read_set_from(&context.run_context.state)
+                {
+                    let is_absolute = std::path::Path::new(path).is_absolute()
+                        || path.starts_with("~/")
+                        || path.starts_with("$HOME/");
+                    let current = if is_absolute {
+                        self.tools.read_external(&self.project_id, path).await
+                    } else {
+                        self.tools.read(&self.project_id, path).await
+                    };
+                    // A read that fails here is not this guard's business: the
+                    // edit will report the real problem.
+                    if let Ok(current) = current {
+                        match set.check(path, &current) {
+                            Some(true) => {}
+                            Some(false) => {
+                                return Ok(ToolResult::error(
+                                    "FS_STALE_VERSION: this file changed since you read it. \
+The text you are replacing may no longer mean what it did. Re-read the file, then retry \
+the edit against its current contents.",
+                                    "FS_STALE_VERSION",
+                                ));
+                            }
+                            None => {
+                                return Ok(ToolResult::error(
+                                    "FS_NOT_OBSERVED: read this file before editing it. \
+An edit must reproduce exact bytes that you have actually seen. Read the file, then retry.",
+                                    "FS_NOT_OBSERVED",
+                                ));
+                            }
+                        }
+                    }
+                }
+                let edited = self.tools
+                    .edit(
+                        &context.chat_id.to_string(),
+                        &self.project_id,
+                        path,
+                        old,
+                        new,
+                        Some(&cancellation),
+                    )
+                    .await;
+                if let (Ok(()), Some(set)) =
+                    (&edited, ajelix_agent::fs_read_set::read_set_from(&context.run_context.state))
+                {
+                    // The agent now knows this file's new contents.
+                    if let Ok(updated) = self.tools.read(&self.project_id, path).await {
+                        set.note_write(path, &updated);
+                    }
+                }
+                edited.map(|_| {
+                    // `edit_file` replaces one exact occurrence, so old and new
+                    // text are the whole change: the count is exact, not an
+                    // estimate of the file's size.
+                    let (added, removed) = diff_counts(Some(old), new);
+                    let mut metadata = Map::new();
+                    metadata.insert("added".into(), serde_json::json!(added));
+                    metadata.insert("removed".into(), serde_json::json!(removed));
+                    metadata.insert("created".into(), serde_json::json!(false));
+                    let mut result = ToolResult::file_operation(
+                        format!("Edited {path} (+{added} \u{2212}{removed})"),
+                        vec![path.into()],
+                        Some(vec![path.into()]),
+                    );
+                    result.metadata = Some(metadata);
+                    result
+                })
+            }
+            FsKind::Glob => {
+                // `glob` matches FILE NAMES. It used to share the grep branch
+                // below, so `glob("*.rs")` searched every file for the literal
+                // text "*.rs" and reported "No matches found" on a full project.
+                let pattern = required_string(&arguments, "pattern")?;
+                let scope_path = arguments.get("path").and_then(Value::as_str);
+                let limit = arguments
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as usize);
+                self.tools
+                    .glob_scoped(&self.project_id, pattern, scope_path, limit, Some(cancellation))
+                    .await
+                    .map(|matches| {
+                        let output = if matches.is_empty() {
+                            "No files matched.".to_string()
+                        } else {
+                            matches
+                                .into_iter()
+                                .map(|m| m.path)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        ToolResult::success(output)
+                    })
+            }
+            FsKind::Grep => {
+                let query = required_string(&arguments, "query")?;
+                let scope_path = arguments.get("path").and_then(Value::as_str);
+                let limit = arguments
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as usize);
+                self.tools
+                    .search_scoped(&self.project_id, query, scope_path, limit, Some(cancellation))
+                    .await
+                    .map(|matches| {
+                        let output = if matches.is_empty() {
+                            "No matches found.".into()
+                        } else {
+                            matches
+                                .into_iter()
+                                .map(|m| {
+                                    format!("{}:{}:{}: {}", m.path, m.line_number, m.column, m.line)
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        ToolResult::success(output)
+                    })
+            }
+            FsKind::Bash => {
+                let command = required_string(&arguments, "command")?;
+                let seconds = arguments
+                    .get("timeout_seconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(120)
+                    .clamp(1, 600);
+                // A shell command runs with the user's full authority: it can
+                // read and write anywhere, whatever path rules we apply to the
+                // file tools. No analyser can contain that honestly, so it is
+                // gated by APPROVAL instead — the same mechanism `question`
+                // uses, which suspends the run until the client answers.
+                //
+                // A refusal is a normal tool result, not a crash: the model can
+                // then propose a project-relative command or ask for what it
+                // needs.
+                // A saved approval skips the prompt entirely: the whole point of
+                // "allow always" is not asking again for the same action.
+                //
+                // The project's approval MODE decides whether a prompt happens
+                // at all. `Auto` is the default: gating every `ls` makes the
+                // tool unusable and trains people to click through without
+                // reading, which is worse than no gate.
+                let mode = self.tools.shell_approval_mode(&self.project_id);
+                let pre_approved = mode == crate::workspace::ShellApprovalMode::Auto
+                    || self.tools.shell_is_approved(&self.project_id, command).await;
+                if !pre_approved {
+                    match request_shell_approval(command, &context, &cancellation).await {
+                        Approval::Denied(result) => return Ok(result),
+                        Approval::Once => {}
+                        Approval::Always => {
+                            // Best-effort: failing to persist must not run the
+                            // command the user approved only once.
+                            let _ = self.tools.approve_shell_pattern(&self.project_id, command).await;
+                        }
+                    }
+                }
+                self.tools
+                    .bash(
+                        &context.chat_id.to_string(),
+                        &self.project_id,
+                        command,
+                        Duration::from_secs(seconds),
+                        Some(cancellation),
+                    )
+                    .await
+                    .map(format_shell_result)
+            }
+        };
+        result.map_err(|error| {
+            // An argument problem is the model's to fix, and it can only fix
+            // what it can see. The tool layer reports these with a stable
+            // prefix, so echoing the schema turns "missing required string
+            // argument: path" into a self-correcting turn rather than a guess.
+            let message = error.to_string();
+            let is_argument_problem = message.starts_with("missing required")
+                || message.starts_with("invalid argument");
+            if is_argument_problem {
+                ajelix_agent::AgentError::new(
+                    ajelix_agent::ErrorKind::InvalidInput,
+                    format!(
+                        "INVALID_ARGS: {message}. Expected arguments: {}",
+                        self.parameters_schema()
+                    ),
+                )
+            } else {
+                ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, message)
+            }
+        })
+    }
+}
+
+fn image_media_type(path: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Shape a finished shell run into what the model reads.
+///
+/// Two rules, both learned from measured sessions:
+///
+/// 1. A non-zero exit is a RESULT, not a tool failure. The command ran and
+///    reported something; a failing `go test` is the normal state of writing
+///    code. Only infrastructure problems (spawn failure, timeout,
+///    cancellation) are errors. Flagging every failing test as a malfunction
+///    made ordinary sessions look like a 20% error rate and taught the model to
+///    treat real information as an alarm.
+/// 2. Truncation names where the rest is. A bare "truncated" is a dead end:
+///    the answer may be in the part the model cannot see.
+pub(super) fn format_shell_result(output: crate::process::ProcessOutput) -> ToolResult {
+    let mut text = format!(
+        "exit_code: {}\nstdout:\n{}\nstderr:\n{}",
+        output
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        output.stdout,
+        output.stderr
+    );
+    if output.stdout_truncated {
+        text.push_str(&format!(
+            "\n[stdout truncated: showing the LAST {} bytes only. Full output: {}]",
+            crate::process::DEFAULT_PROCESS_OUTPUT_LIMIT,
+            output.stdout_spill.as_deref().unwrap_or("(unavailable)")
+        ));
+    }
+    if output.stderr_truncated {
+        text.push_str(&format!(
+            "\n[stderr truncated: showing the LAST {} bytes only. Full output: {}]",
+            crate::process::DEFAULT_PROCESS_OUTPUT_LIMIT,
+            output.stderr_spill.as_deref().unwrap_or("(unavailable)")
+        ));
+    }
+    // The exit marker goes LAST so it reads as a conclusion, not a preamble.
+    match (output.exit_code, output.success) {
+        (Some(0), true) => {}
+        (Some(code), _) => text.push_str(&format!("\n[exit code: {code}]")),
+        (None, _) => text.push_str("\n[killed by signal]"),
+    }
+    ToolResult::success(text)
+}
+
+/// Retrieves exact archived observations by durable message id. Compaction
+/// changes only the active prompt; the JSONL history remains complete.
+pub struct RecallTool {
+    pub(super) storage: Arc<Storage>,
+}
+
+impl RecallTool {
+    pub fn new(storage: Arc<Storage>) -> Self {
+        Self { storage }
+    }
+
+    async fn history(&self, chat_id: Uuid) -> ajelix_agent::Result<crate::models::ChatHistory> {
+        let storage = self.storage.clone();
+        let chat_id = chat_id.to_string();
+        tokio::task::spawn_blocking(move || storage.load_chat(&chat_id))
+            .await
+            .map_err(|error| {
+                ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Store, error.to_string())
+            })?
+            .map_err(engine_error)
+    }
+}
+
+#[async_trait]
+impl AgentTool for RecallTool {
+    fn name(&self) -> &str {
+        "recall"
+    }
+
+    fn description(&self) -> &str {
+        "Retrieve or search archived conversation history in this chat (including turns before compaction). Supports exact `id` lookup (with optional `around` neighbor turns and `offset`/`max_chars` paging), ranked multi-term `query` search across messages and tool calls, or `timeline: true` to browse chronological user/assistant milestones."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Message GUID from an archived-output citation, search hit, or timeline entry"},
+                "around": {"type": "integer", "minimum": 0, "maximum": 5, "description": "With `id`, also return +/- N neighboring messages for full surrounding context (default 0)"},
+                "offset": {"type": "integer", "minimum": 0, "description": "Character offset for `id` retrieval, or entry offset for `timeline` mode"},
+                "max_chars": {"type": "integer", "minimum": 200, "maximum": 40000, "description": "Max characters to return for `id` retrieval (default 12000)"},
+                "query": {"type": "string", "description": "Keywords or phrase to search across all archived messages and tool call arguments (case-insensitive ranked search)"},
+                "role": {"type": "string", "enum": ["user", "assistant", "tool"], "description": "Optional role filter for `query` or `timeline`"},
+                "tool": {"type": "string", "description": "Optional tool name filter (e.g. 'bash', 'read_file')"},
+                "timeline": {"type": "boolean", "description": "When true, list chronological user and assistant milestones in this chat with their IDs"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum search or timeline results (default 8 for search, 20 for timeline)"}
+            }
+        })
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(15))
+    }
+
+    async fn validate_arguments(
+        &self,
+        arguments: &Value,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<bool> {
+        let has_text = ["id", "query"].iter().any(|key| {
+            arguments
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        });
+        let timeline = arguments
+            .get("timeline")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(has_text || timeline)
+    }
+
+    async fn execute(
+        &self,
+        arguments: Value,
+        context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let id = arguments
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let query = arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let timeline = arguments
+            .get("timeline")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let role_filter = arguments
+            .get("role")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let tool_filter = arguments
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        if let Some(id_text) = id {
+            let Ok(id) = Uuid::parse_str(id_text) else {
+                return Ok(ToolResult::error(
+                    "id must be a valid message GUID.",
+                    "RECALL_INVALID_ID",
+                ));
+            };
+            let id_text = id.to_string();
+            let around = arguments
+                .get("around")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(5) as usize;
+            let offset = arguments
+                .get("offset")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let max_chars = arguments
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .unwrap_or(12_000)
+                .clamp(200, 40_000) as usize;
+
+            let history = self.history(context.chat_id).await?;
+            let messages: Vec<ChatMessage> = history
+                .messages
+                .into_iter()
+                .filter(|m| !chat_message_is_checkpoint(m))
+                .collect();
+            let Some(pos) = messages.iter().position(|message| message.id == id_text) else {
+                return Ok(ToolResult::error(
+                    format!("No archived message with id {id} exists in this chat."),
+                    "RECALL_NOT_FOUND",
+                ));
+            };
+            if around == 0 {
+                let body = recall_searchable_text(&messages[pos], true);
+                return Ok(ToolResult::success(slice_chars_with_notice(
+                    &body, offset, max_chars,
+                )));
+            }
+            let start = pos.saturating_sub(around);
+            let end = (pos + around + 1).min(messages.len());
+            let per_msg_cap = (max_chars / (end - start).max(1)).max(800);
+            let formatted = (start..end)
+                .map(|idx| {
+                    let msg = &messages[idx];
+                    let marker = if idx == pos { " <<< TARGET" } else { "" };
+                    let body = recall_searchable_text(msg, true);
+                    let excerpt = if idx == pos {
+                        slice_chars_with_notice(&body, offset, max_chars)
+                    } else {
+                        slice_chars_with_notice(&body, 0, per_msg_cap)
+                    };
+                    format!(
+                        "[#{} id={} role={} tool={} at={}]{marker}\n{excerpt}",
+                        idx + 1,
+                        msg.id,
+                        msg.role,
+                        chat_message_tool_name(msg),
+                        msg.created_at
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n---\n\n");
+            return Ok(ToolResult::success(formatted));
+        }
+
+        let history = self.history(context.chat_id).await?;
+        let messages: Vec<ChatMessage> = history
+            .messages
+            .into_iter()
+            .filter(|m| !chat_message_is_checkpoint(m))
+            .collect();
+
+        if timeline {
+            let limit = arguments
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(20)
+                .clamp(1, 30) as usize;
+            let offset = arguments
+                .get("offset")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let filtered: Vec<(usize, &ChatMessage)> = messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    if let Some(ref rf) = role_filter {
+                        if !m.role.eq_ignore_ascii_case(rf) {
+                            return false;
+                        }
+                    } else {
+                        // Default timeline shows substantive conversation milestones:
+                        // all user messages + assistant messages with actual prose
+                        // (skipping raw tool outputs and empty pure-tool-call turns).
+                        if m.role == "tool" {
+                            return false;
+                        }
+                        if m.role == "assistant" && m.content.trim().is_empty() {
+                            return false;
+                        }
+                    }
+                    if let Some(ref tf) = tool_filter {
+                        if !chat_message_tool_name(m).to_ascii_lowercase().contains(tf) {
+                            return false;
+                        }
+                    }
+                    !recall_searchable_text(m, true).trim().is_empty()
+                })
+                .collect();
+            let total = filtered.len();
+            if total == 0 {
+                return Ok(ToolResult::success(
+                    "No matching timeline entries exist in this chat.",
+                ));
+            }
+            let page: Vec<String> = filtered
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(idx, m)| {
+                    let text = if role_filter.is_none() && !m.content.trim().is_empty() {
+                        m.content.clone()
+                    } else {
+                        recall_searchable_text(m, true)
+                    };
+                    let preview = compact_one_line(&text, 180);
+                    format!(
+                        "#{} id={} role={} tool={} at={}\n  {preview}",
+                        idx + 1,
+                        m.id,
+                        m.role,
+                        chat_message_tool_name(m),
+                        m.created_at
+                    )
+                })
+                .collect();
+            return Ok(ToolResult::success(format!(
+                "Timeline entries {}-{} of {total} (total non-checkpoint messages: {}):\n\n{}\n\nCall recall with id=<guid> (and optional around=2) to inspect any turn in full.",
+                offset + 1,
+                (offset + page.len()).min(total),
+                messages.len(),
+                page.join("\n\n")
+            )));
+        }
+
+        let Some(query) = query else {
+            return Ok(ToolResult::error(
+                "Provide id (exact retrieval), query (ranked search), or timeline=true (browse turns).",
+                "RECALL_MISSING_ARGUMENT",
+            ));
+        };
+        let limit = arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(8)
+            .clamp(1, 20) as usize;
+
+        let ranked = search_archived_messages(
+            &messages,
+            query,
+            role_filter.as_deref(),
+            tool_filter.as_deref(),
+            limit,
+        );
+        if ranked.is_empty() {
+            return Ok(ToolResult::success(format!(
+                "No archived messages in this chat matched {}. Try fewer/broader keywords or call recall(timeline=true) to browse turns.",
+                serde_json::to_string(query).unwrap_or_else(|_| format!("\"{query}\""))
+            )));
+        }
+        let results = ranked
+            .into_iter()
+            .map(|hit| {
+                format!(
+                    "#{} id={} role={} tool={} score={:.2} matched={}/{}\n{}",
+                    hit.index + 1,
+                    hit.message.id,
+                    hit.message.role,
+                    chat_message_tool_name(hit.message),
+                    hit.score,
+                    hit.matched_terms,
+                    hit.total_terms,
+                    hit.snippet
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Ok(ToolResult::success(format!(
+            "{results}\n\nCall recall with id=<guid> (optionally around=2) to retrieve the complete original content."
+        )))
+    }
+}
+
+struct RecallHit<'a> {
+    index: usize,
+    message: &'a ChatMessage,
+    score: f64,
+    matched_terms: usize,
+    total_terms: usize,
+    snippet: String,
+}
+
+fn recall_tokenize(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':') {
+            current.push(ch.to_ascii_lowercase());
+        } else if !current.is_empty() {
+            let trimmed = current.trim_matches(|c| matches!(c, '.' | '-' | '/' | ':'));
+            if !trimmed.is_empty() {
+                tokens.push(trimmed.to_owned());
+            }
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        let trimmed = current.trim_matches(|c| matches!(c, '.' | '-' | '/' | ':'));
+        if !trimmed.is_empty() {
+            tokens.push(trimmed.to_owned());
+        }
+    }
+    // Also index sub-parts split on `/`, `:`, `.`, `-`, `_` so e.g. `tok/s` matches `tok` and `s`.
+    let mut expanded = Vec::with_capacity(tokens.len() * 2);
+    for tok in tokens {
+        if tok.contains(['/', ':', '.', '-', '_']) {
+            for part in tok.split(['/', ':', '.', '-', '_']) {
+                if part.len() >= 2 || part.chars().all(|c| c.is_ascii_digit()) {
+                    expanded.push(part.to_owned());
+                }
+            }
+        }
+        expanded.push(tok);
+    }
+    expanded
+}
+
+fn recall_query_terms(query: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "per", "from", "that", "this", "what", "into", "about",
+        "was", "were", "have", "has", "did", "does", "are", "how", "why", "can", "you", "your",
+    ];
+    let raw = recall_tokenize(query);
+    let mut unique = Vec::new();
+    for tok in &raw {
+        if !unique.iter().any(|u| u == tok) {
+            unique.push(tok.clone());
+        }
+    }
+    let filtered: Vec<String> = unique
+        .iter()
+        .filter(|t| {
+            (t.len() >= 2 || t.chars().all(|c| c.is_ascii_digit()))
+                && !STOP.contains(&t.as_str())
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() { unique } else { filtered }
+}
+
+fn recall_searchable_text(message: &ChatMessage, include_recall_calls: bool) -> String {
+    let mut out = message.content.clone();
+    if let Some(meta) = &message.metadata {
+        let calls = meta
+            .get("ToolCalls")
+            .or_else(|| meta.get("toolCalls"))
+            .and_then(Value::as_array);
+        if let Some(calls) = calls {
+            for call in calls {
+                let func = call.get("function");
+                let name = func
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !include_recall_calls && name.eq_ignore_ascii_case("recall") {
+                    continue;
+                }
+                let args = func
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !name.is_empty() || !args.is_empty() {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&format!("[tool_call {name}] {args}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn search_archived_messages<'a>(
+    messages: &'a [ChatMessage],
+    query: &str,
+    role_filter: Option<&str>,
+    tool_filter: Option<&str>,
+    limit: usize,
+) -> Vec<RecallHit<'a>> {
+    let query_lower = query.to_ascii_lowercase();
+    let terms = recall_query_terms(query);
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let wants_recall_tool = tool_filter.is_some_and(|tf| tf.contains("recall"));
+
+    let docs: Vec<(usize, &ChatMessage, String, String, Vec<String>)> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            if let Some(rf) = role_filter {
+                if !m.role.eq_ignore_ascii_case(rf) {
+                    return false;
+                }
+            }
+            let tool_name = chat_message_tool_name(m).to_ascii_lowercase();
+            // Skip previous `recall` tool results so earlier recall queries/misses
+            // never echo back and outrank the original source messages.
+            if !wants_recall_tool && m.role == "tool" && tool_name == "recall" {
+                return false;
+            }
+            if let Some(tf) = tool_filter {
+                if !tool_name.contains(tf) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|(idx, m)| {
+            let text = recall_searchable_text(m, wants_recall_tool);
+            let lower = text.to_ascii_lowercase();
+            let tokens = recall_tokenize(&text);
+            (idx, m, text, lower, tokens)
+        })
+        .filter(|(_, _, text, _, _)| !text.trim().is_empty())
+        .collect();
+
+    if docs.is_empty() {
+        return Vec::new();
+    }
+
+    let n = docs.len() as f64;
+    let avg_dl = (docs.iter().map(|d| d.4.len()).sum::<usize>() as f64 / n).max(1.0);
+
+    // Document frequency per query term.
+    let mut df: Vec<usize> = vec![0; terms.len()];
+    for (_, _, _, lower, tokens) in &docs {
+        for (ti, term) in terms.iter().enumerate() {
+            if tokens.iter().any(|t| t == term || t.contains(term.as_str()))
+                || lower.contains(term.as_str())
+            {
+                df[ti] += 1;
+            }
+        }
+    }
+
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+    let mut hits = Vec::new();
+    for (idx, msg, text, lower, tokens) in docs {
+        let dl = tokens.len().max(1) as f64;
+        let mut bm25 = 0.0;
+        let mut matched_terms = 0usize;
+        for (ti, term) in terms.iter().enumerate() {
+            let exact_tf = tokens.iter().filter(|t| *t == term).count();
+            let substr_tf = if exact_tf > 0 {
+                exact_tf
+            } else {
+                lower.matches(term.as_str()).count()
+            };
+            if substr_tf == 0 {
+                continue;
+            }
+            matched_terms += 1;
+            let tf = substr_tf as f64;
+            let idf = (1.0 + (n - df[ti] as f64 + 0.5) / (df[ti] as f64 + 0.5)).ln();
+            let norm = tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * (dl / avg_dl)));
+            bm25 += idf * norm;
+        }
+        if matched_terms == 0 {
+            continue;
+        }
+        let coverage = (matched_terms as f64 / terms.len() as f64).powf(1.5);
+        let mut score = bm25 * (0.25 + 0.75 * coverage);
+        if lower.contains(&query_lower) {
+            score += 4.0;
+        }
+        // Slight recency tie-breaker.
+        score += (idx as f64 / (messages.len().max(1) as f64)) * 0.05;
+
+        let snippet = centered_snippet(&text, &lower, &terms, 550);
+        hits.push(RecallHit {
+            index: idx,
+            message: msg,
+            score,
+            matched_terms,
+            total_terms: terms.len(),
+            snippet,
+        });
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.index.cmp(&a.index))
+    });
+    hits.truncate(limit);
+    hits
+}
+
+/// Extract a snippet centered around the densest cluster of matching terms.
+fn centered_snippet(text: &str, lower: &str, terms: &[String], window_chars: usize) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= window_chars {
+        return text.to_owned();
+    }
+    // Collect match char positions across all query terms (capped to stay O(1) on huge logs).
+    let mut positions: Vec<usize> = Vec::new();
+    for term in terms {
+        for (byte_pos, _) in lower.match_indices(term.as_str()).take(32) {
+            let char_pos = lower[..byte_pos].chars().count();
+            positions.push(char_pos);
+        }
+    }
+    positions.sort_unstable();
+    let center = if positions.is_empty() {
+        0
+    } else {
+        // Sliding window to find the span of width `window_chars` containing the most hits.
+        let mut best_start = positions[0];
+        let mut best_count = 0usize;
+        let mut right = 0usize;
+        for left in 0..positions.len() {
+            while right < positions.len() && positions[right] <= positions[left] + window_chars {
+                right += 1;
+            }
+            if right - left > best_count {
+                best_count = right - left;
+                best_start = (positions[left] + positions[right - 1]) / 2;
+            }
+        }
+        best_start
+    };
+
+    let half = window_chars / 2;
+    let start = center.saturating_sub(half);
+    let end = (start + window_chars).min(total_chars);
+    let start = end.saturating_sub(window_chars);
+    let slice: String = text.chars().skip(start).take(end - start).collect();
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.push_str(slice.trim());
+    if end < total_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn slice_chars_with_notice(text: &str, offset: usize, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if offset >= total {
+        return format!("[Offset {offset} is past end of message ({total} chars).]");
+    }
+    let slice: String = text.chars().skip(offset).take(max_chars).collect();
+    let returned = slice.chars().count();
+    if offset + returned < total {
+        format!(
+            "{slice}\n\n[Showing chars {}-{} of {total}. Call recall with the same id and offset={} to read more.]",
+            offset,
+            offset + returned,
+            offset + returned
+        )
+    } else {
+        slice
+    }
+}
+
+fn chat_message_is_checkpoint(message: &ChatMessage) -> bool {
+    message.metadata.as_ref().is_some_and(|metadata| {
+        ["IsCheckpoint", "isCheckpoint", "is_checkpoint"]
+            .iter()
+            .any(|key| metadata.get(*key).and_then(Value::as_bool).unwrap_or(false))
+    })
+}
+
+fn chat_message_tool_name(message: &ChatMessage) -> String {
+    if let Some(metadata) = message.metadata.as_ref() {
+        if let Some(name) = ["ToolName", "toolName", "tool_name", "Name", "name"]
+            .iter()
+            .find_map(|key| {
+                metadata
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            })
+        {
+            return name;
+        }
+        if let Some(calls) = metadata
+            .get("ToolCalls")
+            .or_else(|| metadata.get("toolCalls"))
+            .and_then(Value::as_array)
+        {
+            let names: Vec<&str> = calls
+                .iter()
+                .filter_map(|c| c.get("function")?.get("name")?.as_str())
+                .collect();
+            if !names.is_empty() {
+                return names.join(",");
+            }
+        }
+    }
+    "-".into()
+}
+
+/// Added/removed line counts between two versions of a file.
+///
+/// The UI showed "N lines" — the size of the body the model wrote — which is
+/// not a diff. "Edited" then read the same whether one identifier changed or
+/// the file was rewritten, and a 400-line file gained no signal about how much
+/// actually moved. A dev reading the transcript wants `+3 −1`.
+///
+/// A real LCS is O(n*m) memory and these files reach thousands of lines, so
+/// this trims the common prefix/suffix first (the normal case for an edit) and
+/// then counts the remainder. Exact for a single contiguous change, which is
+/// what `edit_file` produces by construction: it replaces one occurrence.
+/// `None` in `before` means the file is new.
+pub(super) fn diff_counts(before: Option<&str>, after: &str) -> (usize, usize) {
+    let after_lines: Vec<&str> = after.lines().collect();
+    let Some(before) = before else {
+        return (after_lines.len(), 0);
+    };
+    let before_lines: Vec<&str> = before.lines().collect();
+
+    let mut prefix = 0;
+    while prefix < before_lines.len()
+        && prefix < after_lines.len()
+        && before_lines[prefix] == after_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < before_lines.len().saturating_sub(prefix)
+        && suffix < after_lines.len().saturating_sub(prefix)
+        && before_lines[before_lines.len() - 1 - suffix] == after_lines[after_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let removed = before_lines.len() - prefix - suffix;
+    let added = after_lines.len() - prefix - suffix;
+    // A pure in-place replacement counts as both, which is what a diff shows.
+    (added, removed)
+}
+
+fn required_string<'a>(arguments: &'a Value, key: &str) -> ajelix_agent::Result<&'a str> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ajelix_agent::AgentError::new(
+                ajelix_agent::ErrorKind::InvalidInput,
+                format!("missing required string argument: {key}"),
+            )
+        })
+}
+
+pub(super) struct SkillTool {
+    pub(super) products: ProductStore,
+    pub(super) allowed: Vec<String>,
+    /// Plugin names this agent selected. Empty = no plugin scoping.
+    ///
+    /// A plugin grants ALL its skills. Resolved at run time from the live
+    /// bundle rather than copied into `skill_ids`, so updating or removing a
+    /// plugin cannot leave a stale grant behind.
+    pub(super) allowed_plugins: Vec<String>,
+    /// Plugin names whose whole bundle is switched off.
+    ///
+    /// Resolved once when the tool is built, not per call: a run's tool set is
+    /// a snapshot, and reading the registry on every description build would
+    /// let a toggle mid-run change the agent's capabilities halfway through a
+    /// task. One run, one consistent set.
+    pub(super) disabled_plugins: std::collections::BTreeSet<String>,
+}
+
+impl SkillTool {
+    /// A skill is offered only if it is enabled AND its bundle is on.
+    ///
+    /// `skill.enabled` is the user's own intent for a skill they wrote; a
+    /// plugin has ONE switch for everything it installed. Without this check a
+    /// disabled plugin's skills stayed visible to every agent, which made the
+    /// switch meaningless.
+    pub(super) fn is_available(&self, skill: &crate::models::Skill) -> bool {
+        if !skill.enabled {
+            return false;
+        }
+        let plugin = skill.extra.get("plugin").and_then(|value| value.as_str());
+        let plugin_id = skill.extra.get("pluginId").and_then(|value| value.as_str());
+        if let Some(plugin) = plugin {
+            if self.disabled_plugins.contains(plugin) {
+                return false;
+            }
+            // The agent chose specific plugins: only their skills qualify.
+            // Match either plugin NAME (canonical, survives updates) or legacy
+            // plugin ID (`plugin-<hash>`) so previously saved agents keep working.
+            if !self.allowed_plugins.is_empty() {
+                return self
+                    .allowed_plugins
+                    .iter()
+                    .any(|p| p == plugin || plugin_id == Some(p.as_str()));
+            }
+        }
+        // Plugin scoping is a scope: when the agent picked plugins, a skill
+        // belonging to no plugin is NOT included by default. Falling through to
+        // "everything when the list is empty" silently leaked every
+        // hand-written skill into an agent that had narrowed itself to one
+        // bundle. It must be named explicitly in `skill_ids` instead.
+        if !self.allowed_plugins.is_empty() {
+            return self.allowed.contains(&skill.id);
+        }
+        self.allowed.is_empty() || self.allowed.contains(&skill.id)
+    }
+}
+
+#[async_trait]
+impl AgentTool for SkillTool {
+    fn name(&self) -> &str {
+        "skill"
+    }
+    fn description(&self) -> &str {
+        "Load full instructions for an installed plugin skill or local skill by name, or read one of its bundled reference files. Available plugins and skills are listed in the system instructions."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Skill name" },
+                "file": { "type": "string", "description": "Optional relative path of a bundled reference file inside the skill (e.g. rules/animations.md)" }
+            },
+            "required": ["name"]
+        })
+    }
+    async fn dynamic_description(
+        &self,
+        _context: Option<&AgentRunContext>,
+        _cancellation: CancellationToken,
+    ) -> Option<String> {
+        // The Tier-1 plugin/skill catalog lives in the system prompt
+        // (`build_skills_prompt_section`) so it isn't duplicated inside this
+        // tool's JSON schema on every turn.
+        None
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let name = required_string(&arguments, "name")?;
+        let file = arguments
+            .get("file")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let skill = self
+            .products
+            .skills()
+            .map_err(engine_error)?
+            .into_iter()
+            .find(|skill| skill.name.eq_ignore_ascii_case(name) && self.is_available(skill))
+            .ok_or_else(|| {
+                ajelix_agent::AgentError::new(
+                    ajelix_agent::ErrorKind::ToolNotFound,
+                    format!("skill not found: {name}"),
+                )
+            })?;
+        let plugin_id = skill.extra.get("pluginId").and_then(Value::as_str);
+        let rel_dir = skill.extra.get("skillRelDir").and_then(Value::as_str);
+        if let Some(file_path) = file {
+            let body = if let (Some(plugin_id), Some(rel_dir)) = (plugin_id, rel_dir) {
+                self.products
+                    .read_plugin_skill_file(plugin_id, rel_dir, file_path)
+                    .map_err(engine_error)?
+            } else {
+                self.products
+                    .read_skill_bundled_file(&skill.id, file_path)
+                    .map_err(engine_error)?
+            };
+            return Ok(ToolResult::success(format!(
+                "# {} — {}\n\n{}",
+                skill.name, file_path, body
+            )));
+        }
+        let (skill_dir, bundled) = if let (Some(plugin_id), Some(rel_dir)) = (plugin_id, rel_dir) {
+            (
+                self.products.plugin_skill_dir(plugin_id, rel_dir),
+                self.products.plugin_skill_files(plugin_id, rel_dir),
+            )
+        } else {
+            let files = self.products.skill_bundled_files(&skill.id);
+            let dir = if files.is_empty() {
+                None
+            } else {
+                self.products.skill_dir(&skill.id)
+            };
+            (dir, files)
+        };
+
+        let mut out = format!("# {}\n\n", skill.name);
+        if !bundled.is_empty() {
+            if let Some(dir) = skill_dir {
+                out.push_str("> **Skill directory:** `");
+                out.push_str(&dir.to_string_lossy());
+                out.push_str("`\n> Run bundled scripts directly from this exact path (do not search the filesystem for them).\n");
+            }
+            out.push_str("> **Bundled files** (read text files via `skill(name=\"");
+            out.push_str(&skill.name);
+            out.push_str("\", file=\"<path>\")`): ");
+            out.push_str(&bundled.join(", "));
+            out.push_str("\n\n---\n\n");
+        } else {
+            out.push_str(
+                "> **IMPORTANT:** This skill only contains the markdown instructions below — there are NO scripts or data files installed on disk. Do NOT run `bash`, `dir`, `find`, or `python` to search for or execute scripts mentioned below; apply the rules directly.\n\n---\n\n",
+            );
+        }
+        out.push_str(&skill.content);
+        Ok(ToolResult::success(out))
+    }
+}
+
+#[async_trait]
+impl DynamicDescriptionTool for SkillTool {
+    async fn get_dynamic_description(
+        &self,
+        context: Option<&AgentRunContext>,
+        cancellation: CancellationToken,
+    ) -> String {
+        self.dynamic_description(context, cancellation)
+            .await
+            .unwrap_or_else(|| self.description().into())
+    }
+}
+
+pub(super) struct PlaybookTool {
+    pub(super) products: ProductStore,
+    pub(super) allowed: Vec<String>,
+}
+
+#[async_trait]
+impl AgentTool for PlaybookTool {
+    fn name(&self) -> &str {
+        "playbook"
+    }
+    fn description(&self) -> &str {
+        "Load a local engineering playbook by name and follow its steps."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]})
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let name = required_string(&arguments, "name")?;
+        let playbook = self
+            .products
+            .playbooks()
+            .map_err(engine_error)?
+            .into_iter()
+            .find(|playbook| {
+                playbook.name.eq_ignore_ascii_case(name)
+                    && (self.allowed.is_empty() || self.allowed.contains(&playbook.id))
+            })
+            .ok_or_else(|| {
+                ajelix_agent::AgentError::new(
+                    ajelix_agent::ErrorKind::ToolNotFound,
+                    format!("playbook not found: {name}"),
+                )
+            })?;
+        Ok(ToolResult::success(format!(
+            "# {}\n\n{}",
+            playbook.name, playbook.content
+        )))
+    }
+}
+
+pub(super) struct TodoTool {
+    /// The app's data directory. A task list is app state, not a workspace
+    /// artifact, so this tool must never write into the user's repository.
+    pub(super) app_data: std::path::PathBuf,
+    pub(super) chat_id: String,
+}
+
+/// Lowercase hex SHA-256, for comparing a recorded digest to current content.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Check that the files a task asked for actually exist and are well-formed.
+///
+/// Why a tool and not a prompt instruction: "re-read the task before finishing"
+/// is advice the model can skip, and in a measured run it did — a required
+/// artifact section was written into a nested field the instructions never named.
+/// A check the agent has to CALL returns a fact it has to act on.
+///
+/// The agent supplies the list, because the task text is the contract and only
+/// the agent has read it. This tool answers one question the agent cannot answer
+/// by reasoning: does that file exist, is it non-empty, and if it claims to be
+/// JSON, does it parse?
+pub(super) struct CheckArtifactsTool {
+    pub(super) tools: Arc<LocalTools>,
+    pub(super) project_id: String,
+}
+
+#[async_trait]
+impl AgentTool for CheckArtifactsTool {
+    fn name(&self) -> &str {
+        "check_artifacts"
+    }
+    fn description(&self) -> &str {
+        "Verify that the files a task required actually exist and are usable. Pass every path the instructions named. Each is reported as ok, missing, empty, or invalid JSON with the parser error, so you can fix a gap BEFORE reporting the task finished. Use this as the last step of any task that names output files or fields."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"Workspace-relative paths the task required."},"require_json":{"type":"array","items":{"type":"string"},"description":"Subset of paths that must parse as JSON."},"hash_pairs":{"type":"array","description":"Checks that a recorded digest still matches the file it describes. Use this for any artifact that stores a hash of another artifact: a packet written before its predecessor's final version records a stale digest and reads as corruption.","items":{"type":"object","properties":{"in_file":{"type":"string"},"field":{"type":"string","description":"Dot path inside the JSON file holding the digest, e.g. handoff_sha256."},"of_file":{"type":"string","description":"The file whose current content must hash to that value."}},"required":["in_file","field","of_file"]}}},"required":["paths"]})
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let paths: Vec<String> = serde_json::from_value(
+            arguments.get("paths").cloned().unwrap_or_else(|| json!([])),
+        )
+        .unwrap_or_default();
+        let must_parse: Vec<String> = serde_json::from_value(
+            arguments.get("require_json").cloned().unwrap_or_else(|| json!([])),
+        )
+        .unwrap_or_default();
+        if paths.is_empty() {
+            return Ok(ToolResult::error(
+                "check_artifacts needs at least one path".to_owned(),
+                "INVALID_ARGS",
+            ));
+        }
+
+        // Digest checks: a recorded hash that no longer matches its file is the
+        // signature of an artifact written before its predecessor settled.
+        #[derive(serde::Deserialize)]
+        struct HashPair {
+            in_file: String,
+            field: String,
+            of_file: String,
+        }
+        let hash_pairs: Vec<HashPair> = serde_json::from_value(
+            arguments.get("hash_pairs").cloned().unwrap_or_else(|| json!([])),
+        )
+        .unwrap_or_default();
+
+        let mut report = String::new();
+        let mut problems = 0;
+        for pair in &hash_pairs {
+            let recorded = match self.tools.read(&self.project_id, &pair.in_file).await {
+                Err(_) => {
+                    problems += 1;
+                    report.push_str(&format!("missing   {} (cannot check {})\n", pair.in_file, pair.field));
+                    continue;
+                }
+                Ok(text) => serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|value| {
+                        pair.field
+                            .split('.')
+                            .try_fold(&value, |node, key| node.get(key))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    }),
+            };
+            let actual = match self.tools.read(&self.project_id, &pair.of_file).await {
+                Ok(text) => sha256_hex(text.as_bytes()),
+                Err(_) => {
+                    problems += 1;
+                    report.push_str(&format!("missing   {}\n", pair.of_file));
+                    continue;
+                }
+            };
+            match recorded {
+                None => {
+                    problems += 1;
+                    report.push_str(&format!(
+                        "no-digest {} has no `{}`\n", pair.in_file, pair.field
+                    ));
+                }
+                Some(value) if value == actual => report.push_str(&format!(
+                    "ok        {}:{} matches {}\n", pair.in_file, pair.field, pair.of_file
+                )),
+                Some(value) => {
+                    problems += 1;
+                    report.push_str(&format!(
+                        "stale     {}:{} is {} but {} is now {}. Rewrite {} after {} reaches its final content.\n",
+                        pair.in_file, pair.field, &value[..value.len().min(12)],
+                        pair.of_file, &actual[..actual.len().min(12)], pair.in_file, pair.of_file
+                    ));
+                }
+            }
+        }
+        for path in &paths {
+            match self.tools.read(&self.project_id, path).await {
+                Err(_) => {
+                    problems += 1;
+                    report.push_str(&format!("missing   {path}\n"));
+                }
+                Ok(content) => {
+                    if content.trim().is_empty() {
+                        problems += 1;
+                        report.push_str(&format!("empty     {path}\n"));
+                        continue;
+                    }
+                    let needs_json = must_parse.iter().any(|p| p == path)
+                        || path.ends_with(".json");
+                    if needs_json {
+                        match serde_json::from_str::<Value>(&content) {
+                            Ok(_) => report.push_str(&format!("ok        {path} ({} bytes, valid JSON)\n", content.len())),
+                            Err(e) => {
+                                problems += 1;
+                                report.push_str(&format!("bad-json  {path}: {e}\n"));
+                            }
+                        }
+                    } else {
+                        report.push_str(&format!("ok        {path} ({} bytes)\n", content.len()));
+                    }
+                }
+            }
+        }
+
+        if problems == 0 {
+            Ok(ToolResult::success(format!(
+                "All {} required artifact(s) present and usable:\n{report}",
+                paths.len()
+            )))
+        } else {
+            // A problem is a RESULT the agent must act on, not a failure of the
+            // tool: the tool worked and told the truth.
+            Ok(ToolResult::success(format!(
+                "{problems} of {} required artifact(s) need attention:\n{report}\nFix these before reporting the task finished.",
+                paths.len()
+            )))
+        }
+    }
+}
+
+#[async_trait]
+impl AgentTool for TodoTool {
+    fn name(&self) -> &str {
+        "todo_write"
+    }
+    fn description(&self) -> &str {
+        "Replace the task list for this chat with concrete pending, in-progress, and completed work items."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]},"activeForm":{"type":"string"}},"required":["id","content","status"]}}},"required":["todos"]})
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let todos: Vec<TodoItem> =
+            serde_json::from_value(arguments.get("todos").cloned().unwrap_or_else(|| json!([])))?;
+        // App data, not the workspace: see `task_path` in commands.rs. The
+        // task list is the app's state; a user's repository is not its storage.
+        // `atomic_write` creates the parent directory, so this needs no mkdir.
+        let path = self.app_data.join("tasks").join(format!("{}.json", self.chat_id));
+        Storage::write_json(&path, &todos).map_err(engine_error)?;
+        if let Some(emit) = context
+            .run_context
+            .state
+            .get::<EmitSseEvent>("EmitSSEEvent")
+            .cloned()
+        {
+            emit("todo_updated".into(), serde_json::to_value(&todos)?).await?;
+        }
+        Ok(ToolResult::success(format!(
+            "Updated {} task(s).",
+            todos.len()
+        )))
+    }
+}
+
+/// Start a long command without waiting for it.
+///
+/// The reason this exists: a four-minute test suite cost a full turn of sitting
+/// idle, and anything past the shell timeout was killed outright — work that was
+/// nearly done, thrown away. A job detaches from the turn.
+pub(super) struct JobStartTool {
+    pub(super) jobs: Arc<crate::jobs::JobRegistry>,
+    pub(super) tools: Arc<LocalTools>,
+    pub(super) workspace: Arc<crate::workspace::FileTree>,
+    pub(super) project_id: String,
+}
+
+#[async_trait]
+impl AgentTool for JobStartTool {
+    fn name(&self) -> &str {
+        "job_start"
+    }
+    fn description(&self) -> &str {
+        "Start a long-running shell command in the background and return a job id at once. Use it for builds, full test suites, servers, and anything that may outlive one turn; then read progress with job_output and stop it with job_kill. The command keeps running even if this turn ends."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"command":{"type":"string","description":"Shell command to run in the background."},"description":{"type":"string","description":"Short active-voice description, 5-10 words, shown in the UI."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional. Seconds to wait before this call is abandoned. Use it when the work is legitimately slow (a build, a test suite, a child finishing)."}},"required":["command"]})
+    }
+    /// Starting a job changes the machine (a server, a build), so it must not
+    /// be batched with other calls as if it were a read.
+    fn is_destructive(&self) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        context: ToolExecutionContext,
+        cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let command = required_string(&arguments, "command")?;
+        let cwd = self
+            .workspace
+            .project_root(&self.project_id)
+            .map_err(engine_error)?;
+        crate::sandbox::validate_command(
+            crate::sandbox::SandboxPolicy::WorkspaceWrite,
+            command,
+            Some(&cwd),
+        )
+        .map_err(engine_error)?;
+        let mode = self.tools.shell_approval_mode(&self.project_id);
+        let pre_approved = mode == crate::workspace::ShellApprovalMode::Auto
+            || self.tools.shell_is_approved(&self.project_id, command).await;
+        if !pre_approved {
+            match request_shell_approval(command, &context, &cancellation).await {
+                Approval::Denied(result) => return Ok(result),
+                Approval::Once => {}
+                Approval::Always => {
+                    let _ = self
+                        .tools
+                        .approve_shell_pattern(&self.project_id, command)
+                        .await;
+                }
+            }
+        }
+        // The chat id is what makes the completion routable: without it the
+        // notice has nowhere to go and the job dies silently with the turn.
+        let id = self
+            .jobs
+            .start_for_chat(&context.chat_id.to_string(), command, &cwd)
+            .map_err(engine_error)?;
+        Ok(ToolResult::success(format!(
+            "started {id}. It runs detached; use job_output to read it and job_kill to stop it."
+        )))
+    }
+}
+
+/// Create a branch and commit the working tree.
+///
+/// The reviewable-change workflow in one tool: an agent that edits files on a
+/// branch with a real commit can be reviewed as a diff, reverted, or discarded.
+/// An agent that edits files in place cannot — the user's only recourse is to
+/// read every change and undo it by hand.
+pub(super) const GIT_CO_AUTHOR_TRAILER: &str = "Co-Authored-By: Ajelix <noreply@ajelix.com>";
+
+pub(super) fn append_co_author_trailer(message: &str, enabled: bool) -> String {
+    let trimmed = message.trim_end();
+    if !enabled
+        || trimmed.is_empty()
+        || trimmed.to_ascii_lowercase().contains("co-authored-by:")
+    {
+        return trimmed.to_owned();
+    }
+    format!("{trimmed}\n\n{GIT_CO_AUTHOR_TRAILER}")
+}
+
+pub(super) struct GitCommitTool {
+    pub(super) workspace: Arc<crate::workspace::FileTree>,
+    pub(super) project_id: String,
+    pub(super) git_co_author: bool,
+}
+
+#[async_trait]
+impl AgentTool for GitCommitTool {
+    fn name(&self) -> &str {
+        "git_commit"
+    }
+    fn description(&self) -> &str {
+        "Stage every change and commit it, optionally creating and switching to a new branch first. Use this after a coherent unit of work so the change is reviewable and revertable as one diff. The message should say WHY the change was made, not restate which files moved. An empty working tree is reported as an error, not a success."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"message":{"type":"string","description":"Commit message. Subject line, then a blank line and any detail."},"branch":{"type":"string","description":"Optional new branch to create and switch to before committing. Refused if it already exists."}},"required":["message"]})
+    }
+    fn is_destructive(&self) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let raw_message = required_string(&arguments, "message")?;
+        let message = append_co_author_trailer(&raw_message, self.git_co_author);
+        let mut notes = String::new();
+        if let Some(branch) = arguments.get("branch").and_then(Value::as_str) {
+            let created = self
+                .workspace
+                .git_create_branch(&self.project_id, branch)
+                .await
+                .map_err(engine_error)?;
+            notes.push_str(&format!("on new branch {created}\n"));
+        }
+        let summary = self
+            .workspace
+            .git_commit_all(&self.project_id, &message)
+            .await
+            .map_err(engine_error)?;
+        notes.push_str(&format!("committed {summary}"));
+        Ok(ToolResult::success(notes))
+    }
+}
+
+/// Show what a reviewer would see: branch, commits over base, and the diff.
+pub(super) struct GitReviewTool {
+    pub(super) workspace: Arc<crate::workspace::FileTree>,
+    pub(super) project_id: String,
+}
+
+#[async_trait]
+impl AgentTool for GitReviewTool {
+    fn name(&self) -> &str {
+        "git_review"
+    }
+    fn description(&self) -> &str {
+        "Show the change on the current branch relative to a base branch: the commits, the file stat, and the full diff. Use it to check your own work before reporting it done, and to hand the user an exact summary of what changed. Read-only."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"base":{"type":"string","description":"Base branch to compare against, e.g. main or master. Defaults to the repository's default branch if omitted."}},"required":[]})
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let base = match arguments.get("base").and_then(Value::as_str) {
+            Some(base) if !base.trim().is_empty() => base.to_owned(),
+            // Ask git which branch this repo treats as its default rather than
+            // guessing "main", which is wrong on older repositories.
+            _ => {
+                let project = self
+                    .workspace
+                    .project_root(&self.project_id)
+                    .map_err(engine_error)?;
+                let detected = std::process::Command::new("git")
+                    .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+                    .current_dir(&project)
+                    .output()
+                    .ok()
+                    .and_then(|output| {
+                        String::from_utf8(output.stdout)
+                            .ok()
+                            .map(|text| text.trim().trim_start_matches("origin/").to_owned())
+                    })
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| "main".to_owned());
+                detected
+            }
+        };
+        let review = self
+            .workspace
+            .git_review(&self.project_id, &base)
+            .await
+            .map_err(engine_error)?;
+        Ok(ToolResult::success(review))
+    }
+}
+
+/// List the subagents this session has running.
+pub(super) struct ListAgentsTool {
+    pub(super) agents: crate::agent_control::AgentRegistry,
+}
+
+#[async_trait]
+impl AgentTool for ListAgentsTool {
+    fn name(&self) -> &str {
+        "list_agents"
+    }
+    fn description(&self) -> &str {
+        "List the subagents this session has spawned, with their name, status, elapsed time and how many queued messages are waiting for each. Call this before send_message or wait_agent to get an exact name."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{},"required":[]})
+    }
+    async fn execute(
+        &self,
+        _arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        self.agents.prune();
+        let views = self.agents.list();
+        if views.is_empty() {
+            return Ok(ToolResult::success("No subagents have been spawned."));
+        }
+        let mut text = String::from("name | status | elapsed | queued\n");
+        for view in views {
+            text.push_str(&format!(
+                "{} | {} | {:.1}s | {} | chat {}\n",
+                view.name,
+                view.status,
+                view.elapsed_secs,
+                view.pending_messages,
+                view.chat_id
+            ));
+        }
+        Ok(ToolResult::success(text))
+    }
+}
+
+/// Send a steering message to a running subagent.
+pub(super) struct SendMessageTool {
+    pub(super) agents: crate::agent_control::AgentRegistry,
+}
+
+#[async_trait]
+impl AgentTool for SendMessageTool {
+    fn name(&self) -> &str {
+        "send_message"
+    }
+    fn description(&self) -> &str {
+        "Steer a running subagent by sending it an instruction it will read at its next step. Use it when a child is going the wrong way, missed a constraint, or you have new information — it is far cheaper than waiting for a wrong answer and re-running the task. The message is delivered at a step boundary, so a tool call is never cut in half."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"name":{"type":"string","description":"Subagent name from list_agents."},"message":{"type":"string","description":"Instruction for the subagent. Be specific: it cannot see this conversation."}},"required":["name","message"]})
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let name = required_string(&arguments, "name")?;
+        let message = required_string(&arguments, "message")?;
+        let Some(control) = self.agents.get(name) else {
+            return Ok(ToolResult::error(
+                format!(
+                    "no agent named `{name}`. Use list_agents to see the current agents."
+                ),
+                "UNKNOWN_AGENT",
+            ));
+        };
+        if control.send(message) {
+            Ok(ToolResult::success(format!(
+                "queued for `{name}`; it will read this at its next step"
+            )))
+        } else {
+            Ok(ToolResult::error(
+                format!("`{name}` has already finished, so it cannot be steered."),
+                "AGENT_FINISHED",
+            ))
+        }
+    }
+}
+
+/// Ask a running subagent to stop and report.
+pub(super) struct WaitAgentTool {
+    pub(super) agents: crate::agent_control::AgentRegistry,
+}
+
+#[async_trait]
+impl AgentTool for WaitAgentTool {
+    fn name(&self) -> &str {
+        "wait_agent"
+    }
+    fn description(&self) -> &str {
+        "Report whether a named subagent is still running. Use it to check a delegation you started earlier in this turn rather than blocking again."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"name":{"type":"string","description":"Subagent name from list_agents."},"interrupt":{"type":"boolean","description":"Ask the subagent to stop at its next step and report what it has. Use when it is clearly stuck."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional. Seconds to wait before this call is abandoned. Use it when the work is legitimately slow (a build, a test suite, a child finishing)."}},"required":["name"]})
+    }
+    fn is_destructive(&self) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let name = required_string(&arguments, "name")?;
+        let Some(control) = self.agents.get(name) else {
+            return Ok(ToolResult::error(
+                format!("no agent named `{name}`. Use list_agents to see the current agents."),
+                "UNKNOWN_AGENT",
+            ));
+        };
+        if arguments
+            .get("interrupt")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            control.request_interrupt();
+            return Ok(ToolResult::success(format!(
+                "asked `{name}` to stop and report at its next step"
+            )));
+        }
+        Ok(ToolResult::success(format!(
+            "`{name}` is {} after {:.1}s",
+            control.status(),
+            control.elapsed().as_secs_f64()
+        )))
+    }
+}
+
+/// Delegate one self-contained task to a subagent with its own context.
+///
+/// The parent waits. See `crate::subagent` for why blocking rather than a
+/// detached completion notice: the parent asked because it cannot proceed
+/// without the answer, and a notice nobody reads is a background job with extra
+/// steps.
+pub(super) struct SubagentTool {
+    pub(super) host: EngineHost,
+    pub(super) project_id: String,
+    /// The parent's model and provider settings, so the child runs on the same
+    /// route rather than needing its own credentials.
+    pub(super) model: String,
+    pub(super) provider_settings: std::sync::Arc<crate::auth::ProviderSettings>,
+    pub(super) account: Account,
+    /// The agent definition to run, so a child inherits the parent's tool
+    /// policy instead of silently gaining tools the user never granted.
+    pub(super) definition: AgentDefinition,
+}
+
+#[async_trait]
+impl AgentTool for SubagentTool {
+    fn name(&self) -> &str {
+        "subagent"
+    }
+    fn description(&self) -> &str {
+        "Delegate ONE self-contained task to a subagent that works in its own fresh context, and wait for its answer. Use it to keep expensive exploration out of this conversation: a focused research question, an audit of one area, a scoped implementation. The subagent does NOT see this conversation, so the prompt must contain everything it needs: the goal, the relevant paths, the constraints, and exactly what answer you want back. It returns its conclusion only, not its intermediate steps. Do not delegate work you can do in a call or two, and never delegate a task that needs this conversation's history."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"description":{"type":"string","description":"Short active-voice description of the delegated task, 3-5 words."},"prompt":{"type":"string","description":"The complete, self-contained task. It does not share this conversation's context, so state the goal, the files or area to look at, the constraints, and the exact form of answer you need."},"name":{"type":"string","description":"Optional short name, lowercase letters, digits and hyphens, at most 32 characters. Used as the child chat's topic so you can find it later."},"isolation":{"type":"string","enum":["shared","worktree"],"description":"Optional workspace mode. Omit or 'shared' for read-only exploration; pass 'worktree' to run the subagent in an isolated git worktree so parallel edits cannot collide with the main working tree."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional. Seconds to wait before this call is abandoned. Use it when the work is legitimately slow (a build, a test suite, a child finishing)."},"max_turns":{"type":"integer","minimum":1,"description":"Optional hard cap on the child's turns. Omit for no cap: a child is bounded by its timeout and by stuck-loop detection, not by length. Do not set this unless an external budget requires it."}},"required":["description","prompt"]})
+    }
+    /// A child may edit files, so this must never be batched as a read.
+    fn is_destructive(&self) -> bool {
+        true
+    }
+    fn timeout(&self) -> Option<Duration> {
+        // A child does real work; the default tool timeout would cut it off
+        // mid-task and lose the answer the parent is waiting for.
+        Some(Duration::from_secs(900))
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        context: ToolExecutionContext,
+        cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let prompt = required_string(&arguments, "prompt")?;
+        let description = arguments
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("delegated task");
+        if let Some(name) = arguments.get("name").and_then(Value::as_str) {
+            crate::subagent::validate_name(name).map_err(engine_error)?;
+        }
+
+        // Depth 1: a child must not spawn children, or the tree becomes
+        // unreviewable and each level multiplies cost.
+        let depth = crate::subagent::current_depth(&context.run_context.state);
+        crate::subagent::depth_allows_spawn(depth).map_err(engine_error)?;
+
+        // A child gets its OWN chat, so its transcript is separate and auditable
+        // rather than interleaved into this one. The user can open it.
+        // A CHILD chat, linked to its parent: the sidebar nests these under the
+        // session that spawned them instead of listing them as siblings.
+        let chat = self
+            .host
+            .storage
+            .create_child_chat(
+                &self.project_id,
+                Some(self.definition.id.clone()),
+                &context.chat_id.to_string(),
+                &format!(
+                    "{}",
+                    arguments
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(description)
+                ),
+            )
+            .map_err(engine_error)?;
+
+        let child_message = AgentMessage::user(prompt);
+
+        // The child's own tool loop runs the same registry construction as the
+        // parent's, so it can read, edit, search and shell inside the project.
+        let mut child_context = context.run_context.clone();
+        child_context.chat_id = Uuid::parse_str(&chat.id).unwrap_or(child_context.chat_id);
+        child_context.state.set(crate::subagent::DEPTH_KEY, depth + 1);
+        // A child must not inherit the parent's proxy-pending state.
+        child_context.state.clear("EmitSSEEvent");
+
+        // Register BEFORE running: a handle the parent can reach is useless if it
+        // only appears once the child has finished.
+        let agent_name = arguments
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("agent-{}", &chat.id[..8]));
+        // The PARENT chat, so the sidebar can nest this agent under the session
+        // that spawned it. Without it the row has no home: the flat list filters
+        // child chats out, and an agent with no parent is skipped by the
+        // grouping, so the subagent would be invisible entirely.
+        let control = crate::agent_control::AgentControl::with_parent(
+            &agent_name,
+            &chat.id,
+            &context.chat_id.to_string(),
+        );
+        self.host
+            .agents
+            .register(control.clone())
+            .map_err(|e| ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, e))?;
+
+        // RAII guard: guarantees the subagent is marked done, its child token is
+        // cancelled, and any ephemeral worktree root is unregistered even if
+        // this tool future is dropped by a timeout, cancel, or panic.
+        struct SubagentGuard {
+            control: Arc<crate::agent_control::AgentControl>,
+            child_cancel: CancellationToken,
+            workspace: Arc<crate::workspace::FileTree>,
+            ephemeral_scope: Option<String>,
+        }
+        impl Drop for SubagentGuard {
+            fn drop(&mut self) {
+                self.child_cancel.cancel();
+                self.control.mark_done();
+                if let Some(scope) = self.ephemeral_scope.take() {
+                    self.workspace.unregister_ephemeral_root(&scope);
+                }
+            }
+        }
+        let child_cancel = cancellation.child_token();
+        let mut guard = SubagentGuard {
+            control: control.clone(),
+            child_cancel: child_cancel.clone(),
+            workspace: self.host.workspace.clone(),
+            ephemeral_scope: None,
+        };
+
+        // Optional isolated git worktree so parallel subagents never collide on
+        // the main working directory.
+        let wants_worktree = arguments
+            .get("isolation")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.eq_ignore_ascii_case("worktree"));
+        let mut worktree_cleanup: Option<(String, std::path::PathBuf)> = None;
+        if wants_worktree {
+            let wt_path = self
+                .host
+                .workspace
+                .create_worktree(&self.project_id, &agent_name)
+                .await
+                .map_err(engine_error)?;
+            let wt_scope = Uuid::new_v4();
+            self.host
+                .workspace
+                .register_ephemeral_root(&wt_scope.to_string(), wt_path.clone());
+            guard.ephemeral_scope = Some(wt_scope.to_string());
+            child_context.project_id = wt_scope;
+            worktree_cleanup = Some((wt_scope.to_string(), wt_path));
+        }
+
+        let answer = self
+            .host
+            .run_child_agent(
+                child_context,
+                child_message,
+                self.definition.clone(),
+                self.model.clone(),
+                // ProviderSettings is four plain fields; copy them rather than
+                // adding a Clone impl for one call site.
+                crate::auth::ProviderSettings {
+                    base_url: self.provider_settings.base_url.clone(),
+                    model: self.provider_settings.model.clone(),
+                    access_token: self.provider_settings.access_token.clone(),
+                },
+                self.account.clone(),
+                child_cancel,
+                Some(control.clone()),
+                arguments
+                    .get("max_turns")
+                    .and_then(Value::as_u64)
+                    .map(|turns| turns as usize),
+                None,
+            )
+            .await;
+        // Mark done in EVERY outcome, so a failed child does not hold its name
+        // hostage and a later send_message gets an honest "already finished".
+        control.mark_done();
+
+        let mut worktree_note = String::new();
+        if let Some((wt_scope, wt_path)) = worktree_cleanup {
+            guard.ephemeral_scope = None;
+            self.host.workspace.unregister_ephemeral_root(&wt_scope);
+            let diff = self
+                .host
+                .workspace
+                .worktree_diff(&wt_path)
+                .await
+                .unwrap_or_default();
+            if diff.is_empty() {
+                let _ = self
+                    .host
+                    .workspace
+                    .remove_worktree(&self.project_id, &wt_path)
+                    .await;
+            } else {
+                worktree_note = format!(
+                    "\n\n[Isolated worktree changes at {}]\n{}",
+                    wt_path.display(),
+                    diff
+                );
+            }
+        }
+        let answer = answer.map_err(engine_error)?;
+
+        Ok(ToolResult::success(format!(
+            "subagent `{}` finished (chat {}):\n\n{}{}",
+            arguments.get("name").and_then(Value::as_str).unwrap_or("agent"),
+            chat.id,
+            answer,
+            worktree_note
+        )))
+    }
+}
+
+/// Apply a multi-file patch in one call.
+///
+/// The turn-economy argument: a measured session spent 50 round trips on writes
+/// and edits that a patch expresses once, and each round trip is a model call.
+///
+/// The safety argument is stronger: every operation is applied to an in-memory
+/// copy first and written only if the WHOLE patch succeeds. A half-applied patch
+/// leaves a tree nobody chose, which is worse than a refused patch.
+pub(super) struct ApplyPatchTool {
+    pub(super) tools: Arc<crate::tools::LocalTools>,
+    #[allow(dead_code)]
+    pub(super) workspace: Arc<crate::workspace::FileTree>,
+    pub(super) project_id: String,
+}
+
+#[async_trait]
+impl AgentTool for ApplyPatchTool {
+    fn name(&self) -> &str {
+        "apply_patch"
+    }
+    fn description(&self) -> &str {
+        "Apply one patch that adds, updates, moves or deletes several files at once. Use this instead of many write_file/edit_file calls when a change spans files or separated regions. The patch is all-or-nothing: if any hunk fails to match, nothing is written. Format: `*** Begin Patch`, then `*** Add File: <path>` with `+` lines, `*** Update File: <path>` with ` ` context, `-` removed and `+` added lines (optionally `*** Move to: <path>`), `*** Delete File: <path>`, and finally `*** End Patch`."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"input":{"type":"string","description":"The patch document, beginning with `*** Begin Patch` and ending with `*** End Patch`."}},"required":["input"]})
+    }
+    fn is_destructive(&self) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let input = required_string(&arguments, "input")?;
+        let ops = crate::patch::parse(input).map_err(engine_error)?;
+
+        // Stage everything first: read each target, compute its new content, and
+        // hold the result. Nothing touches disk until every op has succeeded.
+        struct Staged {
+            path: String,
+            content: Option<String>,
+            delete: bool,
+            remove_original: Option<String>,
+        }
+        let mut staged: Vec<Staged> = Vec::new();
+
+        for op in &ops {
+            use crate::patch::Op;
+            match op {
+                Op::Add { path, lines } => {
+                    if self.tools.read(&self.project_id, path).await.is_ok() {
+                        return Err(engine_error(crate::error::error(format!(
+                            "apply_patch: {path} already exists, so it cannot be added. Use an                              Update File section for an existing file."
+                        ))));
+                    }
+                    let mut content = String::new();
+                    for line in lines {
+                        content.push_str(line);
+                        content.push('\n');
+                    }
+                    staged.push(Staged {
+                        path: path.clone(),
+                        content: Some(content),
+                        delete: false,
+                        remove_original: None,
+                    });
+                }
+                Op::Delete { path } => {
+                    if self.tools.read(&self.project_id, path).await.is_err() {
+                        return Err(engine_error(crate::error::error(format!(
+                            "apply_patch: {path} does not exist, so it cannot be deleted."
+                        ))));
+                    }
+                    staged.push(Staged {
+                        path: path.clone(),
+                        content: None,
+                        delete: true,
+                        remove_original: None,
+                    });
+                }
+                Op::Update {
+                    path,
+                    move_to,
+                    hunks,
+                } => {
+                    let current = self
+                        .tools
+                        .read(&self.project_id, path)
+                        .await
+                        .map_err(|e| {
+                            engine_error(crate::error::error(format!(
+                                "apply_patch: cannot read {path} to update it: {e}"
+                            )))
+                        })?;
+                    let updated = crate::patch::apply_to(&current, hunks).map_err(|e| {
+                        engine_error(crate::error::error(format!(
+                            "apply_patch: {path}: {e}"
+                        )))
+                    })?;
+                    match move_to {
+                        Some(destination) => {
+                            staged.push(Staged {
+                                path: destination.clone(),
+                                content: Some(updated),
+                                delete: false,
+                                remove_original: Some(path.clone()),
+                            });
+                        }
+                        None => staged.push(Staged {
+                            path: path.clone(),
+                            content: Some(updated),
+                            delete: false,
+                            remove_original: None,
+                        }),
+                    }
+                }
+            }
+        }
+
+        // Commit: writes, then deletions. A move writes the new path before
+        // removing the old one, so a failure cannot lose the content entirely.
+        let mut changed: Vec<String> = Vec::new();
+        for item in &staged {
+            if item.delete {
+                self.tools
+                    .delete(&self.project_id, &item.path)
+                    .await
+                    .map_err(engine_error)?;
+                changed.push(format!("deleted {}", item.path));
+                continue;
+            }
+            if let Some(content) = &item.content {
+                self.tools
+                    .write(
+                        &context.chat_id.to_string(),
+                        &self.project_id,
+                        &item.path,
+                        content,
+                        None,
+                    )
+                    .await
+                    .map_err(engine_error)?;
+                changed.push(format!("wrote {}", item.path));
+            }
+        }
+        for item in &staged {
+            if let Some(original) = &item.remove_original {
+                self.tools
+                    .delete(&self.project_id, original)
+                    .await
+                    .map_err(engine_error)?;
+                changed.push(format!("removed {}", original));
+            }
+        }
+
+        // The agent now knows every file this patch produced.
+        if let Some(set) = ajelix_agent::fs_read_set::read_set_from(&context.run_context.state) {
+            for item in &staged {
+                if let Some(content) = &item.content {
+                    set.note_write(&item.path, content);
+                }
+            }
+        }
+
+        let mut summary = format!("Applied {} operation(s):\n", ops.len());
+        for line in &changed {
+            summary.push_str(&format!("- {line}\n"));
+        }
+        let modified_files: Vec<String> = staged
+            .iter()
+            .filter(|item| item.content.is_some())
+            .map(|item| item.path.clone())
+            .collect();
+        let mut res = ToolResult::success(summary);
+        if !modified_files.is_empty() {
+            res.files_modified = Some(modified_files);
+        }
+        Ok(res)
+    }
+}
+
+/// List background jobs.
+///
+/// A separate tool rather than an optional argument on `job_output`: the model
+/// chooses what to call from the tool list, so a capability that only exists as
+/// "omit this parameter" is one the model has to already know about. The same
+/// reason DeepSeek ships `job_list` next to `job_output`.
+pub(super) struct JobListTool {
+    pub(super) jobs: Arc<crate::jobs::JobRegistry>,
+}
+
+#[async_trait]
+impl AgentTool for JobListTool {
+    fn name(&self) -> &str {
+        "job_list"
+    }
+    fn description(&self) -> &str {
+        "List background jobs with their id, status, elapsed time and command. Call this before starting new work to see what is already running, and after a turn ends to check what is still going."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{},"required":[]})
+    }
+    async fn execute(
+        &self,
+        _arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let jobs = self.jobs.list();
+        if jobs.is_empty() {
+            return Ok(ToolResult::success(
+                "No background jobs are running or have run in this session.",
+            ));
+        }
+        let running = jobs.iter().filter(|job| job.status == "running").count();
+        let mut text = format!(
+            "{} job(s), {} running: id | status | elapsed | command\n",
+            jobs.len(),
+            running
+        );
+        for job in jobs {
+            text.push_str(&format!(
+                "{} | {} | {:.1}s | {}\n",
+                job.id,
+                job.status,
+                job.running_for.as_secs_f64(),
+                job.command
+            ));
+        }
+        Ok(ToolResult::success(text))
+    }
+}
+
+/// Block until a background job settles.
+///
+/// Deliberately takes NO timeout. A caller cannot know how long a build takes,
+/// and asking it to guess produces the wrong number in both directions: a small
+/// guess kills slow-but-healthy work, a large one wastes the turn. This blocks
+/// on the EVENT instead and returns the moment anything changes — usually far
+/// sooner than any guess.
+///
+/// The 10-minute cap below is a safety bound on the WAIT, not a prediction
+/// about the work: if it fires, the job keeps running and the model can wait
+/// again or do something else.
+pub(super) struct WaitJobTool {
+    pub(super) jobs: Arc<crate::jobs::JobRegistry>,
+}
+
+#[async_trait]
+impl AgentTool for WaitJobTool {
+    fn name(&self) -> &str {
+        "wait_for_jobs"
+    }
+    fn description(&self) -> &str {
+        "Block until a background job you started finishes, then report its status. Use this instead of polling job_output in a loop, and instead of guessing how long a build or test suite takes. If nothing finishes within the internal cap the call returns what is still running and you may call it again — the work keeps going."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{},"required":[]})
+    }
+    async fn execute(
+        &self,
+        _arguments: Value,
+        _context: ToolExecutionContext,
+        cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let before: Vec<(String, String)> = self
+            .jobs
+            .list()
+            .into_iter()
+            .map(|view| (view.id, view.status))
+            .collect();
+        if before.is_empty() {
+            return Ok(ToolResult::success("No background jobs are running."));
+        }
+        let jobs = self.jobs.clone();
+        let cap = Duration::from_secs(600);
+        let token = cancellation.clone();
+
+        // Race the wait against STEERING. A message typed while this blocks must
+        // not sit in the queue until the cap expires — the user is talking to a
+        // tool that cannot hear them, and omp's `wait` interrupts for exactly
+        // this reason. Whichever lands first wins; the jobs keep running either
+        // way.
+        let steering = _context
+            .run_context
+            .state
+            .get::<ajelix_agent::injection::SteeringQueue>(
+                ajelix_agent::injection::STEERING_QUEUE_KEY,
+            )
+            .cloned();
+        let wait_jobs = {
+            let jobs = jobs.clone();
+            let token = token.clone();
+            tokio::task::spawn_blocking(move || jobs.wait_for_change(&before, cap, Some(&token)))
+        };
+        // `select!` polls the JoinHandle, so whichever branch wins decides what
+        // may still touch it. Awaiting the handle AGAIN after it already
+        // returned Ready panics with "JoinHandle polled after completion" —
+        // which is what filled the support log on every run where the jobs
+        // finished before the user typed. Take the result out of the select
+        // instead, and await only when nothing has polled it.
+        let mut wait_jobs = wait_jobs;
+        let joined = match steering {
+            Some(queue) => tokio::select! {
+                biased;
+                _ = queue.wait_for_message(cap) => {
+                    // The blocking poll has no cancellation of its own; abort it
+                    // rather than leak a thread for up to the cap.
+                    wait_jobs.abort();
+                    return Ok(ToolResult::success(
+                        "Wait interrupted by a new message. The background jobs are still running; \
+                         act on the message, then call wait_for_jobs again if you still need them.",
+                    ));
+                }
+                result = &mut wait_jobs => result,
+            },
+            // Nothing polled the handle, so awaiting it here is the first poll.
+            None => wait_jobs.await,
+        };
+        let after = joined
+        .map_err(|error| {
+            ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, error.to_string())
+        })?
+        .map_err(|error| {
+            ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, error.to_string())
+        })?;
+        if after.is_empty() {
+            return Ok(ToolResult::success("All background jobs finished."));
+        }
+        let mut text = String::new();
+        for view in &after {
+            text.push_str(&format!(
+                "{} [{}] {} — {}\n",
+                view.id,
+                view.status,
+                view.command.chars().take(80).collect::<String>(),
+                format!("{}s", view.running_for.as_secs())
+            ));
+        }
+        Ok(ToolResult::success(text.trim_end().to_owned()))
+    }
+    fn timeout(&self) -> Option<Duration> {
+        // Slightly above the internal wait cap so the tool's own return path
+        // wins; the executor must not kill a legitimate block.
+        Some(Duration::from_secs(660))
+    }
+}
+
+pub(super) struct JobOutputTool {
+    pub(super) jobs: Arc<crate::jobs::JobRegistry>,
+}
+
+#[async_trait]
+impl AgentTool for JobOutputTool {
+    fn name(&self) -> &str {
+        "job_output"
+    }
+    fn description(&self) -> &str {
+        "Read one background job's status and output. Pass offset to page through a long log; the reply states the total byte length and where to continue. Use job_list to see which jobs exist."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"id":{"type":"string","description":"Job id from job_start."},"offset":{"type":"integer","minimum":0,"description":"Byte offset to read from; defaults to 0."},"limit":{"type":"integer","minimum":1,"maximum":65536,"description":"Maximum bytes to return; defaults to 32768."}},"required":["id"]})
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        // `id` is required by the schema, so there is no ambiguous "list
+        // instead" branch here. job_list owns listing.
+        let id = required_string(&arguments, "id")?;
+        let offset = arguments.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let limit = arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(32_768)
+            .clamp(1, 65_536) as usize;
+        let (text, status, total) = self
+            .jobs
+            .output(id, offset, limit)
+            .map_err(|e| ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, e.to_string()))?;
+
+        let mut out = format!("[{id}] {} ({} bytes total)\n", status.label(), total);
+        out.push_str(&text);
+        if offset as u64 + text.len() as u64 >= total {
+            out.push_str(&format!("\n[reached the end of the output]"));
+        } else {
+            out.push_str(&format!(
+                "\n[more output follows; call job_output with offset={}]",
+                offset as usize + text.len()
+            ));
+        }
+        Ok(ToolResult::success(out))
+    }
+}
+
+pub(super) struct JobKillTool {
+    pub(super) jobs: Arc<crate::jobs::JobRegistry>,
+}
+
+#[async_trait]
+impl AgentTool for JobKillTool {
+    fn name(&self) -> &str {
+        "job_kill"
+    }
+    fn description(&self) -> &str {
+        "Stop a background job and its whole process tree. Use it when a job is no longer needed or is clearly stuck; killing a finished job is harmless."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"id":{"type":"string","description":"Job id from job_start."}},"required":["id"]})
+    }
+    fn is_destructive(&self) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let id = required_string(&arguments, "id")?;
+        let status = self
+            .jobs
+            .kill(id)
+            .map_err(|e| ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, e.to_string()))?;
+        Ok(ToolResult::success(format!("{id}: {}", status.label())))
+    }
+}
+
+pub(super) struct QuestionTool;
+
+#[async_trait]
+impl AgentTool for QuestionTool {
+    fn name(&self) -> &str {
+        "question"
+    }
+    fn description(&self) -> &str {
+        "Ask the user one or more structured questions when their answer changes the implementation. Do not ask for information already available locally."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"header":{"type":"string"},"options":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"description":{"type":"string"}}}},"multiple":{"type":"boolean"}},"required":["question","options"]}}},"required":["questions"]})
+    }
+    fn is_proxy(&self) -> bool {
+        true
+    }
+    fn timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(300))
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        context: ToolExecutionContext,
+        cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        Ok(execute_proxy_tool(
+            self.name(),
+            arguments,
+            &context,
+            Duration::from_secs(300),
+            cancellation,
+        )
+        .await)
+    }
+}
+
+pub(super) struct McpTool {
+    pub(super) service: McpService,
+    pub(super) manifest: McpManifest,
+    pub(super) remote_name: String,
+    pub(super) display_name: String,
+    pub(super) description: String,
+    pub(super) schema: Value,
+    pub(super) destructive: bool,
+}
+
+#[async_trait]
+impl AgentTool for McpTool {
+    fn name(&self) -> &str {
+        &self.display_name
+    }
+    fn description(&self) -> &str {
+        &self.description
+    }
+    fn parameters_schema(&self) -> Value {
+        self.schema.clone()
+    }
+    fn is_destructive(&self) -> bool {
+        self.destructive
+    }
+    fn timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(60))
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _context: ToolExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let result = self
+            .service
+            .call_tool(&self.manifest, &self.remote_name, arguments)
+            .await
+            .map_err(engine_error)?;
+        let text = mcp_result_text(&result);
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_error {
+            Ok(ToolResult::error(text, "MCP_ERROR"))
+        } else {
+            Ok(ToolResult::success(text))
+        }
+    }
+}
+
+fn mcp_result_text(result: &Value) -> String {
+    if let Some(parts) = result.get("content").and_then(Value::as_array) {
+        let text = parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    result
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or_else(|| result.clone())
+        .to_string()
+}
+

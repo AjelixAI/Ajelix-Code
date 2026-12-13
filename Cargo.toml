@@ -1,0 +1,34 @@
+[workspace]
+members = ["crates/ajelix-agent", "src-tauri"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85.0"
+license = "Apache-2.0"
+repository = "https://github.com/AjelixAI/ajelix-code"
+homepage = "https://github.com/AjelixAI/ajelix-code"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+panic = "abort"
+
+# Inner-loop build profile.
+#
+# `release` is tuned for what users run: opt-level=3, codegen-units=1, thin LTO.
+# That is the right trade for a shipped binary and the wrong one for iteration —
+# a one-line change recompiles this crate as a SINGLE codegen unit and re-runs
+# LTO over ~590 dependencies, which is where the four-minute rebuilds go.
+#
+# Keeps optimisation high enough that behaviour and timing stay realistic while
+# restoring parallel codegen and dropping LTO. Iterate with `--profile dev-fast`;
+# keep `--release` for installers.
+[profile.dev-fast]
+inherits = "release"
+opt-level = 1
+codegen-units = 16
+lto = false
+incremental = true

@@ -1,0 +1,56 @@
+/* Switzer — self-hosted (no third-party CDN, deterministic render, GDPR-clean).
+   Downloaded from Fontshare as woff2. Declared per-weight so the variable-axis
+   font-weight values 400–800 resolve to real faces. */
+
+@font-face {
+  font-family: 'Switzer';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('./fonts/switzer-400.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Switzer';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('./fonts/switzer-500.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Switzer';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('./fonts/switzer-600.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Switzer';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('./fonts/switzer-700.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Switzer';
+  font-style: normal;
+  font-weight: 800;
+  font-display: swap;
+  src: url('./fonts/switzer-800.woff2') format('woff2');
+}
+
+/* Iosevka Italic — the wordmark face for "Code" in the landing hero.
+   Self-hosted like Switzer (no CDN). SUBSET to the glyphs the wordmark uses:
+   the full face is ~1 MB per weight, which is absurd for one word; the
+   subset is 3.6 KB. If the wordmark text ever changes, re-subset with:
+     python -m fontTools.subset <full>.woff2 --text="Code" --flavor=woff2 */
+@font-face {
+  font-family: 'Iosevka Code';
+  font-style: italic;
+  font-weight: 500;
+  font-display: swap;
+  src: url('./fonts/iosevka-code-italic.woff2') format('woff2');
+}

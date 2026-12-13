@@ -1,0 +1,2184 @@
+//! Desktop engine host: authenticated provider, local tools and run dispatch.
+
+mod events;
+mod prompt;
+mod tools;
+#[cfg(test)]
+mod run_tests;
+
+pub use tools::RecallTool;
+use events::{fail_run, forward_updates, RunEventSink};
+use prompt::{
+    agent_tool_policy, apply_plan_mode_policy, build_skills_prompt_section,
+    build_system_prompt, compact_one_line, sanitize_tool_name, GuardedTool,
+};
+use tools::{
+    ApplyPatchTool, CheckArtifactsTool, FsTool, GitCommitTool, GitReviewTool, JobKillTool,
+    JobListTool, JobOutputTool, JobStartTool, ListAgentsTool, McpTool, PlaybookTool,
+    QuestionTool, SendMessageTool, SkillTool, SubagentTool, TodoTool, WaitAgentTool,
+    WaitJobTool,
+};
+
+use crate::auth::{Account, AuthManager};
+use crate::error::{error, Result};
+use crate::mcp::McpService;
+use crate::models::{
+    AgentDefinition, ChatHistory, ChatMessage, ChatSummary, McpManifest, RunDone, RunEvent,
+    RunState, Settings, TodoItem,
+};
+use crate::products::ProductStore;
+use crate::storage::Storage;
+use crate::tools::LocalTools;
+use crate::workspace::FileTree;
+use ajelix_agent::agent::{Agent, AgentConfig, AgentRunner};
+use ajelix_agent::agent_loop::AgentLoop;
+use ajelix_agent::context::AgentRunContext;
+use ajelix_agent::memory::{MessageStore, SummarizingContextCompactor};
+use ajelix_agent::message::{AgentContent, AgentContentPart, AgentMessage};
+use ajelix_agent::middleware::AgentMiddlewarePipeline;
+use ajelix_agent::provider::{OpenAiCompatibleProvider, ProviderConfig};
+use ajelix_agent::resilience::{
+    DefaultResiliencePipeline, ProviderCircuitBreakerRegistry, ResilienceOptions,
+};
+use ajelix_agent::response::{AgentResponseUpdate, UpdateType};
+use ajelix_agent::steering::SteeringStop;
+use ajelix_agent::tools::{
+    execute_proxy_tool, AgentTool, DynamicDescriptionTool, EmitSseEvent, ToolExecutionContext,
+    ToolExecutor, ToolRegistry, ToolRequestRegistry, ToolResult,
+};
+use ajelix_agent::CancellationToken;
+use async_trait::async_trait;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+#[cfg(feature = "desktop")]
+use tauri::{AppHandle, Emitter};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedFile {
+    #[serde(default, alias = "filename")]
+    pub name: Option<String>,
+    #[serde(default, alias = "storagePath")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessageRequest {
+    pub chat_id: String,
+    pub content: String,
+    pub agent_id: Option<String>,
+    pub model: Option<String>,
+    pub parent_message_id: Option<String>,
+    pub client_request_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub version: Option<i32>,
+    #[serde(default)]
+    pub steer_after: bool,
+    #[serde(default)]
+    pub files: Vec<AttachedFile>,
+    /// Execution mode: `"code"` (default, full tools) or `"plan"` (read-only
+    /// exploration + structured plan approval before mutating files).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Set when the SYSTEM started this turn (a job completion woke it), not
+    /// the user. The transcript renders it as a notice instead of a bubble
+    /// with text nobody typed.
+    #[serde(default)]
+    pub notice: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessageAccepted {
+    pub run_id: String,
+    pub chat_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolResultRequest {
+    pub request_id: String,
+    pub result: Option<String>,
+    pub error: Option<String>,
+}
+
+
+struct RunControl {
+    cancellation: Mutex<CancellationToken>,
+    /// The legacy stop-request flag. Kept because the UI's `steer_sync` toggles
+    /// it to show/hide "steering…" state independently of delivery.
+    steering: Arc<SteeringStop>,
+    /// Where a steer's TEXT goes. The flag above carries no payload, so before
+    /// this existed `steer_run` accepted the user's message and discarded it.
+    steering_queue: Mutex<Option<ajelix_agent::injection::SteeringQueue>>,
+    /// The live run's result channel. Present only while a run is executing,
+    /// which is exactly how the supervisor tells "deliver into the run" from
+    /// "start a new turn".
+    async_results: Mutex<Option<ajelix_agent::injection::AsyncResults>>,
+}
+
+#[derive(Clone)]
+struct RunHandle {
+    run_id: String,
+    client_request_id: Option<String>,
+    control: Arc<RunControl>,
+}
+
+async fn sync_steering(
+    runs: &Mutex<HashMap<String, RunHandle>>,
+    chat_id: &str,
+    pending: bool,
+) -> Result<()> {
+    let handle = runs.lock().await.get(chat_id).cloned();
+    match (handle, pending) {
+        (Some(handle), true) => {
+            if handle.control.cancellation.lock().await.is_cancelled() {
+                return Err(error("the task is stopping and cannot be steered"));
+            }
+            handle.control.steering.request();
+        }
+        (Some(handle), false) => handle.control.steering.clear(),
+        (None, true) => return Err(error("no running task for this chat")),
+        (None, false) => {}
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct EngineHost {
+    storage: Arc<Storage>,
+    products: ProductStore,
+    workspace: Arc<FileTree>,
+    mcp: McpService,
+    auth: Arc<AuthManager>,
+    requests: ToolRequestRegistry,
+    runs: Arc<Mutex<HashMap<String, RunHandle>>>,
+    /// Live subagents, addressed by name so a parent can steer them later.
+    agents: crate::agent_control::AgentRegistry,
+    /// ONE job registry for the whole app.
+    ///
+    /// It used to be constructed inside `build_tools`, which runs per call — so
+    /// the registry the `bash` tool auto-backgrounded into, the one `job_start`
+    /// wrote to, and the one `wait_for_jobs` read were three DIFFERENT
+    /// registries. A backgrounded build was invisible to the wait that followed
+    /// it. Jobs outlive the turn that starts them, so the registry must outlive
+    /// it too.
+    jobs: Option<Arc<crate::jobs::JobRegistry>>,
+    /// Shared lazy LSP diagnostics manager (auto-detects installed servers on
+    /// PATH; zero overhead when no server is installed).
+    lsp: crate::lsp::LspManager,
+}
+
+impl EngineHost {
+    pub fn new(
+        storage: Arc<Storage>,
+        products: ProductStore,
+        workspace: Arc<FileTree>,
+        mcp: McpService,
+        auth: Arc<AuthManager>,
+    ) -> Self {
+        // Captured before `storage` is moved into the struct.
+        let storage_root = storage.root().to_path_buf();
+        let jobs = crate::jobs::JobRegistry::new(storage_root.join("jobs"))
+            .ok()
+            .map(Arc::new);
+        let engine = Self {
+            storage,
+            products,
+            workspace,
+            mcp,
+            auth,
+            requests: ToolRequestRegistry::new(),
+            runs: Arc::new(Mutex::new(HashMap::new())),
+            agents: crate::agent_control::AgentRegistry::new(),
+            jobs: jobs.clone(),
+            lsp: crate::lsp::LspManager::new(),
+        };
+        engine
+    }
+
+    /// Start the supervisor that consumes job completions.
+    ///
+    /// Called once at startup with an `AppHandle`, because waking a turn needs
+    /// one and the host is built before Tauri is ready. The supervisor owns a
+    /// host clone and decides per completion:
+    ///
+    ///   * a run is live  -> push into its result channel (delivered between
+    ///                       tool calls, which is the cheaper path)
+    ///   * otherwise      -> START A NEW TURN, so a job that finishes after the
+    ///                       model ended its turn is still reported
+    ///
+    /// The second case is the one this whole change exists for: without it,
+    /// delivery only worked while the model happened to still be working.
+    #[cfg(feature = "desktop")]
+    pub fn start_job_supervisor(&self, app: AppHandle) {
+        let Some(jobs) = self.jobs.clone() else { return };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+        jobs.on_completion(tx);
+        // Reaper: `list()` announces on the pull path, and nothing pulls once a
+        // turn has ended. Without this tick a job finishing in that window is
+        // never noticed, so the supervisor below is never even asked.
+        let reaper = jobs.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                reaper.tick();
+            }
+        });
+        let host = self.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some((chat_id, summary)) = rx.recv().await {
+                if host.push_to_live_run(&chat_id, &summary).await {
+                    continue;
+                }
+                // A wake can legitimately lose a race: two jobs settling in
+                // the same tick, and the first wake already started a turn.
+                // Retrying shortly finds either a live run (push into it) or a
+                // free chat. Without the retry the second notice is dropped —
+                // the job is already marked notified, so nothing re-sends it.
+                let mut attempt = 0;
+                loop {
+                    match host.wake_turn(&app, &chat_id, &summary).await {
+                        Ok(()) => break,
+                        Err(_) if attempt < 10 => {
+                            attempt += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                            if host.push_to_live_run(&chat_id, &summary).await {
+                                break;
+                            }
+                        }
+                        // Give up quietly: the chat may have been deleted, or a
+                        // long turn may still be running. The user can still
+                        // read the job with job_output.
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+    }
+
+    /// Push a completion into the live run, if there is one.
+    ///
+    /// Returns false when no run is reading, and the caller must wake a turn.
+    /// The push happens while the `runs` lock is held, which is the same lock
+    /// `finish_run` takes to clear the channel and drop the handle. That makes
+    /// "is a run live?" and "put it in its inbox" one step: a completion can
+    /// no longer land in a channel whose reader has just gone away, where the
+    /// notice would sit in an orphaned buffer and never be seen.
+    async fn push_to_live_run(&self, chat_id: &str, summary: &str) -> bool {
+        let runs = self.runs.lock().await;
+        let Some(handle) = runs.get(chat_id) else {
+            return false;
+        };
+        let slot = handle.control.async_results.lock().await;
+        match slot.as_ref() {
+            Some(channel) => {
+                channel.push(summary);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Start a fresh turn whose purpose is to report a completed job.
+    #[cfg(feature = "desktop")]
+    async fn wake_turn(&self, app: &AppHandle, chat_id: &str, summary: &str) -> Result<()> {
+        self.send_message(
+            app,
+            SendMessageRequest {
+                chat_id: chat_id.to_owned(),
+                content: format!(
+                    "{summary}\n\nThis arrived while you were not running. Read the job output and tell the user what it produced."
+                ),
+                agent_id: None,
+                model: None,
+                parent_message_id: None,
+                client_request_id: None,
+                reasoning_effort: None,
+                version: None,
+                steer_after: false,
+                notice: true,
+                files: Vec::new(),
+                mode: None,
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[cfg(feature = "desktop")]
+    pub async fn send_message(
+        &self,
+        app: &AppHandle,
+        request: SendMessageRequest,
+    ) -> Result<SendMessageAccepted> {
+        ensure_message_admission(&request.content, !request.files.is_empty())?;
+        let client_request_id = request
+            .client_request_id
+            .as_deref()
+            .map(|id| {
+                Uuid::parse_str(id)
+                    .map(|id| id.to_string())
+                    .map_err(|_| error("clientRequestId must be a UUID"))
+            })
+            .transpose()?;
+        if let Some(key) = client_request_id.as_deref() {
+            if let Some(run_id) = self.storage.accepted_run(&request.chat_id, key)? {
+                return Ok(SendMessageAccepted {
+                    run_id,
+                    chat_id: request.chat_id,
+                });
+            }
+        }
+        if let Some(handle) = self.runs.lock().await.get(&request.chat_id).cloned() {
+            if client_request_id.is_some() && handle.client_request_id == client_request_id {
+                return Ok(SendMessageAccepted {
+                    run_id: handle.run_id,
+                    chat_id: request.chat_id,
+                });
+            }
+            let cancelling = handle.control.cancellation.lock().await.is_cancelled();
+            if !cancelling {
+                return Err(error("this chat already has a running task"));
+            }
+            self.wait_for_run_removal(&request.chat_id, &handle.run_id)
+                .await?;
+        }
+        let chat = self.storage.find_chat(&request.chat_id)?;
+        let settings = self.storage.load_settings()?;
+        let model = self.resolve_model(request.model.clone(), &settings).await?;
+        let (provider_settings, is_byok) =
+            crate::provider_config::resolve_provider_settings(&self.storage, &self.auth, &model)
+                .await?;
+        let account = crate::provider_config::resolve_auth_status(&self.storage, &self.auth)
+            .await?
+            .account
+            .unwrap_or(Account {
+                subject: "local-user".into(),
+                email: None,
+                name: None,
+                org: None,
+                tenant_id: None,
+            });
+        let history = self.storage.load_chat(&chat.id)?;
+        let parent = valid_parent_message(&history, request.parent_message_id.as_deref());
+        let mut user = build_user_message(
+            request.content.trim(),
+            client_request_id.as_deref(),
+            parent,
+            request.version,
+        )?;
+        if request.notice {
+            // The model sees a normal user turn; only the UI distinguishes it.
+            user.name = Some("JobNotice".into());
+        }
+        if !request.files.is_empty() {
+            let mut parts = initial_content_parts(request.content.trim());
+            let mut image_count = 0_usize;
+            let mut aggregate_bytes = 0_usize;
+            for file in &request.files {
+                // Fast path for workspace files: never read huge/binary files (videos, PDFs, archives)
+                // into RAM or inline raw bytes into chat history.
+                if file.data.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    if let Some(rel_path) = file.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                        let inferred = crate::image_attachments::normalize_media_type(
+                            file.media_type
+                                .as_deref()
+                                .or(file.content_type.as_deref())
+                                .or_else(|| infer_media_type_from_name(rel_path))
+                                .unwrap_or("application/octet-stream"),
+                        );
+                        if !inferred.starts_with("image/") {
+                            if let Ok(resolved) = self.workspace.resolve(&chat.project_id, rel_path) {
+                                if let Ok(meta) = std::fs::metadata(&resolved) {
+                                    let len = meta.len();
+                                    let is_binary_mime = inferred.starts_with("video/")
+                                        || inferred.starts_with("audio/")
+                                        || matches!(
+                                            inferred.as_str(),
+                                            "application/pdf"
+                                                | "application/zip"
+                                                | "application/gzip"
+                                                | "application/x-tar"
+                                                | "application/octet-stream"
+                                        );
+                                    if is_binary_mime || len > 256 * 1024 {
+                                        parts.push(AgentContentPart::text(format!(
+                                            "Attached file in workspace: `{rel_path}` ({len} bytes, {inferred}). Use workspace tools (`read_file`, `bash`, etc.) to inspect it."
+                                        )));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let (bytes, media_type, label) =
+                    resolve_attached_file_bytes(&self.workspace, &chat.project_id, file)?;
+                if media_type.starts_with("image/") {
+                    image_count += 1;
+                    if image_count > crate::image_attachments::MAX_IMAGES_PER_MESSAGE {
+                        return Err(error(
+                            "TOO_MANY_IMAGES: a message may carry at most 10 images",
+                        ));
+                    }
+                    aggregate_bytes += bytes.len();
+                    crate::image_attachments::admit_image(
+                        &media_type,
+                        bytes.len(),
+                        aggregate_bytes,
+                    )?;
+                    let _stored = crate::image_attachments::store_image(
+                        &self.workspace,
+                        &chat.project_id,
+                        &media_type,
+                        &bytes,
+                    )?;
+                    // Keep the LIVE user message hydrated as `data:<mime>;base64,...`
+                    // so the current turn sends a valid inline image to the LLM provider.
+                    // `agent_to_chat` projects it back to the compact `ajelix-attachment://`
+                    // reference when persisting to JSONL on disk.
+                    let encoded = {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    };
+                    parts.push(AgentContentPart::image_base64(&encoded, &media_type, None));
+                } else {
+                    const MAX_INLINE_TEXT_ATTACHMENT_BYTES: usize = 256 * 1024;
+                    let is_binary_mime = media_type.starts_with("video/")
+                        || media_type.starts_with("audio/")
+                        || matches!(
+                            media_type.as_str(),
+                            "application/pdf"
+                                | "application/zip"
+                                | "application/gzip"
+                                | "application/x-tar"
+                                | "application/octet-stream"
+                        );
+                    let sample_len = bytes.len().min(8192);
+                    let has_nul = bytes[..sample_len].contains(&0);
+                    if is_binary_mime || has_nul || bytes.len() > MAX_INLINE_TEXT_ATTACHMENT_BYTES {
+                        parts.push(AgentContentPart::text(format!(
+                            "Attached file in workspace: `{label}` ({} bytes, {media_type}). Use workspace tools (`read_file`, `bash`, etc.) to inspect it.",
+                            bytes.len()
+                        )));
+                    } else {
+                        let text = String::from_utf8_lossy(&bytes);
+                        parts.push(AgentContentPart::text(format!(
+                            "File: {}\n```\n{}\n```",
+                            label, text
+                        )));
+                    }
+                }
+            }
+            user.content = Some(AgentContent::Parts(parts));
+        }
+        let agent_definition = self.resolve_agent(request.agent_id, &chat, &settings)?;
+        let run_id = Uuid::new_v4().to_string();
+        let cancellation = CancellationToken::new();
+        let control = Arc::new(RunControl {
+            cancellation: Mutex::new(cancellation),
+            steering: Arc::new(SteeringStop::new()),
+            steering_queue: Mutex::new(None),
+            async_results: Mutex::new(None),
+        });
+        control.steering.clear();
+        let sink = RunEventSink::new(
+            app.clone(),
+            self.storage.clone(),
+            run_id.clone(),
+            chat.id.clone(),
+        );
+        let mut runs = self.runs.lock().await;
+        if let Some(handle) = runs.get(&request.chat_id) {
+            if client_request_id.is_some() && handle.client_request_id == client_request_id {
+                return Ok(SendMessageAccepted {
+                    run_id: handle.run_id.clone(),
+                    chat_id: request.chat_id,
+                });
+            }
+            return Err(error("the previous run is still stopping; try again"));
+        }
+        if let Some(existing) =
+            self.storage
+                .register_run(&chat.id, &run_id, client_request_id.as_deref())?
+        {
+            return Ok(SendMessageAccepted {
+                run_id: existing,
+                chat_id: request.chat_id,
+            });
+        }
+        runs.insert(
+            chat.id.clone(),
+            RunHandle {
+                run_id: run_id.clone(),
+                client_request_id,
+                control: control.clone(),
+            },
+        );
+        drop(runs);
+        let host = self.clone();
+        let chat_id = chat.id.clone();
+        let run_id_for_task = run_id.clone();
+        let control_for_task = control.clone();
+        let mode = request.mode.clone();
+        let reasoning_effort = request
+            .reasoning_effort
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        apply_steer_after(&control, request.steer_after);
+        tokio::spawn(async move {
+            host.execute_run(
+                sink,
+                run_id_for_task,
+                chat,
+                user,
+                agent_definition,
+                model,
+                provider_settings,
+                is_byok,
+                account,
+                control_for_task,
+                mode,
+                reasoning_effort,
+            )
+            .await;
+        });
+        Ok(SendMessageAccepted { run_id, chat_id })
+    }
+
+    /// Live subagents for the sidebar. Finished ones and any subagent whose
+    /// parent chat no longer has a live run are excluded so a dead child can
+    /// never show a stuck "running" spinner.
+    pub fn list_live_agents(&self) -> Vec<crate::agent_control::AgentView> {
+        if let Ok(runs) = self.runs.try_lock() {
+            self.agents
+                .prune_orphans(|parent_id| runs.contains_key(parent_id));
+        } else {
+            self.agents.prune();
+        }
+        self.agents.list()
+    }
+
+    /// Non-blocking check for whether any chat currently has a live agent run.
+    /// Returns `true` if the lock is currently held so shutdown never skips a flush.
+    pub fn has_active_runs(&self) -> bool {
+        match self.runs.try_lock() {
+            Ok(runs) => !runs.is_empty(),
+            Err(_) => true,
+        }
+    }
+
+    /// Gracefully cancel every active run and wait up to `timeout` for them to
+    /// flush their final partial turns and terminal run events to disk before exit.
+    pub async fn shutdown_and_flush(&self, timeout: std::time::Duration) {
+        let handles: Vec<RunHandle> = {
+            let runs = self.runs.lock().await;
+            runs.values().cloned().collect()
+        };
+        if handles.is_empty() {
+            return;
+        }
+        for handle in handles {
+            handle.control.steering.clear();
+            if let Some(queue) = handle.control.steering_queue.lock().await.as_ref() {
+                queue.drain();
+            }
+            handle.control.cancellation.lock().await.cancel();
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if self.runs.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        self.agents.mark_all_done();
+    }
+
+    pub async fn cancel_run(&self, chat_id: &str) -> Result<()> {
+        let handle = self
+            .runs
+            .lock()
+            .await
+            .get(chat_id)
+            .cloned()
+            .ok_or_else(|| error("no running task for this chat"))?;
+        handle.control.steering.clear();
+        handle.control.cancellation.lock().await.cancel();
+        self.wait_for_run_removal(chat_id, &handle.run_id).await
+    }
+
+    pub async fn steer_run(&self, chat_id: &str, content: &str) -> Result<()> {
+        if content.trim().is_empty() {
+            return Err(error("steering content cannot be empty"));
+        }
+        let handle = self
+            .runs
+            .lock()
+            .await
+            .get(chat_id)
+            .cloned()
+            .ok_or_else(|| error("no running task for this chat"))?;
+        if handle.control.cancellation.lock().await.is_cancelled() {
+            return Err(error("the task is stopping and cannot be steered"));
+        }
+        // Deliver the TEXT. This used to set a boolean and drop the message on
+        // the floor, so steering a running chat did nothing at all — and the
+        // same gap meant a `wait_for_jobs` could not be interrupted by a
+        // message, because no queue existed to be woken.
+        let queue = handle.control.steering_queue.lock().await.clone();
+        match queue {
+            Some(queue) => queue.push(content),
+            None => return Err(error("this run was started without a steering queue")),
+        }
+        handle.control.steering.request();
+        Ok(())
+    }
+
+    pub async fn steer_sync(&self, chat_id: &str, pending: bool) -> Result<()> {
+        sync_steering(&self.runs, chat_id, pending).await
+    }
+
+    pub fn submit_tool_result(&self, request: ToolResultRequest) -> Result<()> {
+        let registry = &self.requests;
+        let (success, _) = if let Some(result) = request.result {
+            registry.set_result(&request.request_id, &result)
+        } else {
+            registry.set_error(
+                &request.request_id,
+                request.error.as_deref().unwrap_or("Tool request dismissed"),
+            )
+        };
+        if success {
+            Ok(())
+        } else {
+            Err(error("tool request not found or already completed"))
+        }
+    }
+
+    pub fn request_registry(&self) -> ToolRequestRegistry {
+        self.requests.clone()
+    }
+
+    async fn resolve_model(
+        &self,
+        requested: Option<String>,
+        settings: &Settings,
+    ) -> Result<String> {
+        if let Some(model) = requested
+            .or_else(|| settings.default_model.clone())
+            .filter(|model| !model.trim().is_empty())
+        {
+            return Ok(model);
+        }
+        let models = crate::provider_config::resolve_models_list(&self.storage, &self.auth).await?;
+        if let Some(model) = models.into_iter().next() {
+            return Ok(model.id);
+        }
+        let cloud_signed_in = self.auth.status().await.is_ok_and(|s| s.signed_in);
+        if cloud_signed_in {
+            Err(error(
+                "No models are available. Check your Ajelix Cloud account in Console or add a local model in Settings → Providers.",
+            ))
+        } else {
+            Err(error(
+                "No model configured. Add or pull a model in Settings → Providers.",
+            ))
+        }
+    }
+
+    fn resolve_agent(
+        &self,
+        requested: Option<String>,
+        chat: &ChatSummary,
+        settings: &Settings,
+    ) -> Result<AgentDefinition> {
+        let id = requested
+            .or_else(|| chat.agent_id.clone())
+            .or_else(|| settings.default_agent_id.clone());
+        let agents = self.products.agents()?;
+        if let Some(id) = id {
+            if id == "general-agent" || id == "ajelix" {
+                return Ok(AgentDefinition {
+                    id: "general-agent".into(),
+                    name: "General agent".into(),
+                    description: "Local software engineering agent".into(),
+                    instructions: String::new(),
+                    model: None,
+                    skill_ids: Vec::new(),
+                    plugin_ids: Vec::new(),
+                    mcp_ids: Vec::new(),
+                    playbook_ids: Vec::new(),
+                    tools: None,
+                    disabled_tools: Vec::new(),
+                    enabled: true,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                    extra: Default::default(),
+                });
+            }
+            return agents
+                .into_iter()
+                .find(|agent| agent.id == id)
+                .ok_or_else(|| error("selected agent was not found"));
+        }
+        Ok(AgentDefinition {
+            id: "ajelix".into(),
+            name: "Ajelix".into(),
+            description: "Local software engineering agent".into(),
+            instructions: String::new(),
+            model: None,
+            skill_ids: Vec::new(),
+            plugin_ids: Vec::new(),
+            mcp_ids: Vec::new(),
+            playbook_ids: Vec::new(),
+            tools: None,
+            disabled_tools: Vec::new(),
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+            extra: Default::default(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Run one child agent to completion and return its final text.
+    ///
+    /// Separate from `execute_run` because a child has no UI sink: nothing about
+    /// it should appear in the parent's transcript, and there is no AppHandle in
+    /// a tool call. It builds the same tool registry, so a child can do real
+    /// work in the project rather than only talking.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_child_agent(
+        &self,
+        mut context: AgentRunContext,
+        first_message: AgentMessage,
+        definition: AgentDefinition,
+        model: String,
+        provider_settings: crate::auth::ProviderSettings,
+        _account: Account,
+        cancellation: CancellationToken,
+        control: Option<Arc<crate::agent_control::AgentControl>>,
+        max_turns: Option<usize>,
+        events: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+    ) -> Result<String> {
+        use futures_util::StreamExt;
+
+        let root = self.workspace.project_root(&context.project_id.to_string())?;
+        let store = Arc::new(LocalMessageStore {
+            storage: self.storage.clone(),
+            workspace: self.workspace.clone(),
+        });
+        let registry = ToolRegistry::new();
+        let project_id = context.project_id.to_string();
+        // The SAME tool set the desktop app uses. A headless run offering fewer
+        // tools measured a different product — which is exactly how a benchmark
+        // reports 8/9 on a harness nobody runs.
+        self.build_tools(
+            &registry,
+            &project_id,
+            &context.chat_id.to_string(),
+            &definition,
+            &model,
+            &provider_settings,
+            &_account,
+        );
+
+        // No X-Ajelix-Tenant-Id. The access token already identifies the
+        // tenant, and the platform rejects a header that disagrees with the
+        // token's claim (403). This was the difference between an account that
+        // could run anything and one that could not.
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("User-Agent".into(), crate::auth::USER_AGENT.into());
+        // Renew ONCE on 401 and retry, instead of dying mid-run.
+        //
+        // The token below is stamped now, so a run that outlives it used to
+        // fail with "Provider authentication failed" and force the user
+        // through reauthentication — losing the turn. `access_token_for_retry`
+        // is the auth manager's serialized rotating refresh, so two concurrent
+        // 401s cannot race the refresh token. A healthy run never calls it.
+        let auth = self.auth.clone();
+        let rejected = provider_settings.access_token.clone();
+        let on_unauthorized: ajelix_agent::provider::UnauthorizedHandler =
+            std::sync::Arc::new(move || {
+                let auth = auth.clone();
+                let rejected = rejected.clone();
+                Box::pin(async move {
+                    auth.access_token_for_retry(&rejected)
+                        .await
+                        .map_err(|error| {
+                            ajelix_agent::AgentError::new(
+                                ajelix_agent::ErrorKind::Provider,
+                                error.to_string(),
+                            )
+                        })
+                })
+            });
+
+        let upstream_model = if provider_settings.model.trim().is_empty() {
+            model.clone()
+        } else {
+            provider_settings.model.clone()
+        };
+        let is_byok = crate::provider_config::parse_scoped_model(&model).is_some()
+            || !provider_settings.base_url.contains("ajelix.com");
+        let request_transform: ajelix_agent::provider::RequestTransform = if is_byok {
+            Arc::new(apply_byok_request_transform)
+        } else {
+            Arc::new(ajelix_agent::provider::apply_prompt_cache_hints)
+        };
+        let config = ProviderConfig {
+            base_url: provider_settings.base_url,
+            api_key: provider_settings.access_token,
+            default_model: upstream_model.clone(),
+            vision_model: upstream_model.clone(),
+            custom_headers: headers,
+            supports_reasoning: true,
+            on_unauthorized: if is_byok { None } else { Some(on_unauthorized) },
+            request_transform: Some(request_transform),
+            ..ProviderConfig::default()
+        };
+        let provider = Arc::new(OpenAiCompatibleProvider::new(
+            config,
+            registry.clone(),
+        ));
+        let executor = Arc::new(ToolExecutor::new(registry.clone()));
+        // A turn cap is only applied when a caller EXPLICITLY supplies one
+        // (the benchmark does; it needs a reproducible budget). Interactive
+        // runs are bounded by the wall clock and the pathology guards instead.
+        let mut loop_options = ajelix_agent::agent_loop::AgentLoopOptions::default();
+        if let Some(turns) = max_turns {
+            loop_options.max_depth = Some(turns.max(1));
+        }
+        let agent_loop = AgentLoop::new(provider.clone(), registry.clone(), executor)
+            .with_options(loop_options);
+        let compactor = Arc::new(
+            SummarizingContextCompactor::new(store.clone())
+                .with_protected_recent_tokens(48_000)
+                .with_summarizer(provider),
+        );
+        let resilience = Arc::new(pipeline_with_circuit(ProviderCircuitBreakerRegistry::new(
+            ResilienceOptions::default(),
+        )));
+
+        let workspace_instructions = self.products.workspace().instructions;
+        let mut prompt = build_system_prompt(&root, &definition, &workspace_instructions);
+        let skills_section = build_skills_prompt_section(&self.products, &definition);
+        if !skills_section.is_empty() {
+            prompt.push('\n');
+            prompt.push_str(&skills_section);
+        }
+        // The subagent framing belongs to DELEGATED runs only. A top-level
+        // headless run was being told it could not ask the user, which changed
+        // its behaviour for no reason.
+        let as_subagent = control.is_some();
+        if as_subagent {
+            prompt.push_str(
+                "\nYou are a SUBAGENT. You cannot see the parent conversation and must not ask \
+                 the user anything. Work with the tools you have and finish with your \
+                 conclusion: state what you found or changed, with the concrete evidence. \
+                 Do not delegate to another subagent.",
+            );
+        }
+
+        let agent = Agent::new(
+            AgentConfig {
+                id: Some(if as_subagent { format!("{}-child", definition.id) } else { definition.id.clone() }),
+                name: if as_subagent { format!("{} (subagent)", definition.name) } else { definition.name.clone() },
+                description: Some(definition.description.clone()),
+                default_model: Some(upstream_model.clone()),
+                system_prompt: prompt,
+                allowed_tools: agent_tool_policy(&definition, &registry),
+                on_loop_complete: None,
+            },
+            agent_loop,
+            store,
+            Vec::new(),
+            registry.clone(),
+            Some(compactor),
+            Some(resilience),
+            AgentMiddlewarePipeline::default(),
+        );
+        context.model = upstream_model;
+        context.current_agent_id = Some(definition.id);
+
+        // The queue lives in the run state so the loop can reach it, and is
+        // shared with the control handle the parent holds.
+        let steering_queue = ajelix_agent::injection::SteeringQueue::new();
+        context.state.set(
+            ajelix_agent::injection::STEERING_QUEUE_KEY,
+            steering_queue.clone(),
+        );
+        let mut updates = agent.run_streaming_from_store(first_message, context, cancellation);
+        let mut content = String::new();
+        let mut failure: Option<String> = None;
+        // The loop's own verdict when it did not finish normally.
+        let mut incomplete: Option<String> = None;
+        while let Some(update) = updates.next().await {
+            // Steering check: the child publishes an update at each iteration
+            // boundary, so this is where a queued message can be honoured
+            // without cutting a tool call in half.
+            if let Some(control) = &control {
+                // Drain into the RUN's steering queue. The loop reads that queue
+                // at its next turn boundary and appends the text as a real user
+                // message — the only place the model will actually answer it.
+                // Appending to `content` here would have put the parent's words
+                // into the child's OUTPUT, which is a bug I shipped.
+                for message in control.drain() {
+                    steering_queue.push(message);
+                }
+                if control.interrupt_requested() {
+                    break;
+                }
+            }
+            // Emit every tool event to the trace. Without this a benchmark run is
+            // a black box: "Maximum iteration depth reached" after 80 turns said
+            // nothing about what those turns did, so the failure could not be
+            // diagnosed without re-running it.
+            if matches!(
+                update.kind,
+                UpdateType::ToolCallStart
+                    | UpdateType::ToolCallExecuting
+                    | UpdateType::ToolCallComplete
+                    | UpdateType::TurnComplete
+                    | UpdateType::RetryingAfterError
+                    | UpdateType::StreamReset
+            ) {
+                if let Some(emit) = events.as_ref() {
+                    let call = update.tool_call.as_ref();
+                    let result = call.and_then(|c| c.result.clone());
+                    let usage = update.metadata.as_ref().and_then(|m| {
+                        let prompt = m.get("promptTokens").or_else(|| m.get("prompt_tokens")).and_then(Value::as_u64)?;
+                        let cached = m.get("cachedTokens").or_else(|| m.get("cached_tokens")).and_then(Value::as_u64).unwrap_or(0);
+                        let completion = m.get("completionTokens").or_else(|| m.get("completion_tokens")).and_then(Value::as_u64).unwrap_or(0);
+                        let cache_hit_ratio = if prompt > 0 { cached as f64 / prompt as f64 } else { 0.0 };
+                        Some(serde_json::json!({
+                            "promptTokens": prompt,
+                            "completionTokens": completion,
+                            "cachedTokens": cached,
+                            "cacheHitRatio": (cache_hit_ratio * 1000.0).round() / 1000.0,
+                        }))
+                    });
+                    emit(serde_json::json!({
+                        "type": format!("{:?}", update.kind),
+                        "tool": call.and_then(|c| c.tool_name.clone()),
+                        "toolCallId": call.and_then(|c| c.tool_call_id.clone()),
+                        "isError": call.map(|c| c.is_error).unwrap_or(false),
+                        "usage": usage,
+                        // The result body is the evidence; cap it so one huge
+                        // file read cannot fill the trace.
+                        "result": result.as_deref().map(|r| {
+                            let cut: String = r.chars().take(600).collect();
+                            cut
+                        }),
+                    }));
+                }
+            }
+            match update.kind {
+                UpdateType::LoopComplete => {
+                    // `metadata.status` is the loop's own verdict. Without it a
+                    // capped run is indistinguishable from a finished one — the
+                    // defect that let a 40-turn child look "done".
+                    if let Some(status) = update
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("status"))
+                        .and_then(Value::as_str)
+                    {
+                        if status != "Completed" {
+                            incomplete = Some(status.to_owned());
+                        }
+                    }
+                }
+                UpdateType::Content => {
+                    if let Some(text) = update.content {
+                        content.push_str(&text);
+                    }
+                }
+                UpdateType::Error => {
+                    // Keep the CODE and the provider message. "child run failed"
+                    // told a benchmark nothing about why, and a harness that
+                    // hides its own failure is untestable.
+                    let detail = update.error.as_ref().and_then(|e| {
+                        let code = e.code.clone().unwrap_or_default();
+                        let message = e.message.clone();
+                        if message.is_empty() && code.is_empty() {
+                            None
+                        } else if code.is_empty() {
+                            Some(message)
+                        } else {
+                            Some(format!("{code}: {message}"))
+                        }
+                    });
+                    failure = Some(
+                        detail
+                            .or_else(|| update.content.clone())
+                            .unwrap_or_else(|| "child run failed".into()),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let Some(status) = incomplete {
+            // Use the child's own words when it has any, but never present a
+            // budget stop as a completed answer.
+            let said = content.trim();
+            return Err(error(format!(
+                "subagent stopped early ({status}) and its work is INCOMPLETE.{} Re-delegate a                  narrower task, or raise `max_turns` if an external budget set one.",
+                if said.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Its last words: {said}")
+                }
+            )));
+        }
+        if let Some(message) = failure {
+            return Err(error(format!("subagent failed: {message}")));
+        }
+        if content.trim().is_empty() {
+            return Err(error(
+                "subagent finished without producing an answer. Its transcript is in the child \
+                 chat; rephrase the task to be more specific.",
+            ));
+        }
+        Ok(content)
+    }
+
+    /// The tool set BOTH entry points use.
+    ///
+    /// This existed twice and drifted: the desktop app registered twenty tools
+    /// and the headless CLI seven, so a benchmark reported 8/9 on a harness the
+    /// user never runs. One function cannot drift from itself.
+    #[allow(clippy::too_many_arguments)]
+    fn build_tools(
+        &self,
+        registry: &ToolRegistry,
+        project_id: &str,
+        chat_id: &str,
+        definition: &AgentDefinition,
+        model: &str,
+        provider_settings: &crate::auth::ProviderSettings,
+        account: &Account,
+    ) {
+        // The HOST's registry — not a fresh one. See the field comment.
+        let shared_jobs = self.jobs.clone();
+
+        let local_tools = Arc::new(LocalTools::new(self.workspace.clone()));
+        // Auto-backgrounding lives in `bash`, which needs the registry. Without
+        // it, a long command still holds the whole turn.
+        if let Some(jobs) = shared_jobs.as_ref() {
+            local_tools.with_jobs(jobs.clone());
+        }
+        let project_root = self.workspace.project_root(project_id).ok();
+        let hooks = project_root
+            .as_deref()
+            .map(|root| Arc::new(crate::hooks::HooksConfig::load(root)))
+            .unwrap_or_else(|| Arc::new(crate::hooks::HooksConfig::default()));
+        let checkpoint_taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let turn_id = Uuid::new_v4().simple().to_string()[..12].to_owned();
+        let wrap = |tool: Arc<dyn AgentTool>| -> Arc<dyn AgentTool> {
+            match project_root.clone() {
+                Some(root) => Arc::new(GuardedTool {
+                    inner: tool,
+                    project_root: root,
+                    chat_id: chat_id.to_owned(),
+                    turn_id: turn_id.clone(),
+                    checkpoint_taken: checkpoint_taken.clone(),
+                    hooks: hooks.clone(),
+                    lsp: self.lsp.clone(),
+                }),
+                None => tool,
+            }
+        };
+
+        for kind in [
+            FsKind::Read,
+            FsKind::Write,
+            FsKind::Edit,
+            FsKind::Glob,
+            FsKind::Grep,
+            FsKind::Bash,
+        ] {
+            registry.register(wrap(Arc::new(FsTool {
+                kind,
+                tools: local_tools.clone(),
+                project_id: project_id.to_owned(),
+            })));
+        }
+        registry.register(Arc::new(RecallTool::new(self.storage.clone())));
+        registry.register(Arc::new(SkillTool {
+            products: self.products.clone(),
+            allowed: definition.skill_ids.clone(),
+            allowed_plugins: definition.plugin_ids.clone(),
+            disabled_plugins: self.products.disabled_plugin_names(),
+        }));
+        registry.register(Arc::new(PlaybookTool {
+            products: self.products.clone(),
+            allowed: definition.playbook_ids.clone(),
+        }));
+        registry.register(Arc::new(TodoTool {
+            app_data: self.storage.root().to_path_buf(),
+            chat_id: chat_id.to_owned(),
+        }));
+        registry.register(Arc::new(QuestionTool));
+        registry.register(Arc::new(CheckArtifactsTool {
+            tools: local_tools.clone(),
+            project_id: project_id.to_owned(),
+        }));
+        registry.register(wrap(Arc::new(ApplyPatchTool {
+            tools: local_tools.clone(),
+            workspace: self.workspace.clone(),
+            project_id: project_id.to_owned(),
+        })));
+        // The subagent tool holds a clone of the host (EngineHost is Clone and
+        // every field inside it is an Arc), so the registry can contain a tool
+        // that builds another registry. That is a reference COUNT, not a cycle
+        // of ownership: the child's registry is constructed fresh per run.
+        let git_co_author = self
+            .storage
+            .load_settings()
+            .map(|s| s.git_co_author_enabled())
+            .unwrap_or(true);
+        registry.register(Arc::new(GitCommitTool {
+            workspace: self.workspace.clone(),
+            project_id: project_id.to_owned(),
+            git_co_author,
+        }));
+        registry.register(Arc::new(GitReviewTool {
+            workspace: self.workspace.clone(),
+            project_id: project_id.to_owned(),
+        }));
+        registry.register(Arc::new(ListAgentsTool {
+            agents: self.agents.clone(),
+        }));
+        registry.register(Arc::new(SendMessageTool {
+            agents: self.agents.clone(),
+        }));
+        registry.register(Arc::new(WaitAgentTool {
+            agents: self.agents.clone(),
+        }));
+        registry.register(Arc::new(SubagentTool {
+            host: self.clone(),
+            project_id: project_id.to_owned(),
+            model: model.to_owned(),
+            provider_settings: Arc::new(crate::auth::ProviderSettings {
+                base_url: provider_settings.base_url.clone(),
+                model: provider_settings.model.clone(),
+                access_token: provider_settings.access_token.clone(),
+            }),
+            account: account.clone(),
+            definition: definition.clone(),
+        }));
+        // Same registry the bash tool hands off to, so a backgrounded command
+        // is visible to job_list/job_output/wait_for_jobs.
+        if let Some(jobs) = shared_jobs.clone() {
+            registry.register(Arc::new(JobStartTool {
+                jobs: jobs.clone(),
+                tools: local_tools.clone(),
+                workspace: self.workspace.clone(),
+                project_id: project_id.to_owned(),
+            }));
+            registry.register(Arc::new(JobListTool { jobs: jobs.clone() }));
+            registry.register(Arc::new(JobOutputTool { jobs: jobs.clone() }));
+            registry.register(Arc::new(WaitJobTool { jobs: jobs.clone() }));
+            registry.register(Arc::new(JobKillTool { jobs }));
+        }
+        let is_byok = crate::provider_config::parse_scoped_model(model).is_some()
+            || !provider_settings.base_url.contains("ajelix.com");
+        if !is_byok {
+            let hosted_capabilities =
+                crate::capabilities::HostedCapabilityConfig::from_provider_settings(
+                    &provider_settings,
+                );
+            if let Ok(tool) = crate::capabilities::GenerateImageTool::new(
+                hosted_capabilities.clone(),
+                self.workspace.clone(),
+            ) {
+                registry.register(Arc::new(tool));
+            }
+            if let Ok(tool) = crate::capabilities::OcrTool::new(
+                hosted_capabilities.clone(),
+                self.workspace.clone(),
+            ) {
+                registry.register(Arc::new(tool));
+            }
+            if let Ok(tool) = crate::capabilities::TranscribeTool::new(
+                hosted_capabilities.clone(),
+                self.workspace.clone(),
+            ) {
+                registry.register(Arc::new(tool));
+            }
+            if let Ok(tool) = crate::capabilities::WebSearchTool::new(hosted_capabilities) {
+                registry.register(Arc::new(tool));
+            }
+        }
+        registry.register(Arc::new(crate::capabilities::MemoryTool::new(
+            self.storage.clone(),
+        )));
+    }
+
+    async fn execute_run(
+        self,
+        sink: RunEventSink,
+        run_id: String,
+        chat: ChatSummary,
+        first_message: AgentMessage,
+        definition: AgentDefinition,
+        model: String,
+        provider_settings: crate::auth::ProviderSettings,
+        is_byok: bool,
+        account: Account,
+        control: Arc<RunControl>,
+        mode: Option<String>,
+        reasoning_effort: Option<String>,
+    ) {
+        let project_id = Uuid::parse_str(&chat.project_id).unwrap_or_else(|_| Uuid::new_v4());
+        let chat_id = Uuid::parse_str(&chat.id).unwrap_or_else(|_| Uuid::new_v4());
+        let root = match self.workspace.project_root(&chat.project_id) {
+            Ok(root) => root,
+            Err(error) => {
+                fail_run(&sink, error.to_string()).await;
+                self.finish_run(&run_id, &chat.id).await;
+                return;
+            }
+        };
+        let store = Arc::new(LocalMessageStore {
+            storage: self.storage.clone(),
+            workspace: self.workspace.clone(),
+        });
+        let registry = ToolRegistry::new();
+        self.build_tools(
+            &registry,
+            &chat.project_id,
+            &chat.id,
+            &definition,
+            &model,
+            &provider_settings,
+            &account,
+        );
+        if let Err(error) = self.register_mcp_tools(&registry, &definition).await {
+            fail_run(&sink, error.to_string()).await;
+            self.finish_run(&run_id, &chat.id).await;
+            return;
+        }
+        // No X-Ajelix-Tenant-Id: see the sibling site above.
+        let mut headers = std::collections::HashMap::new();
+        // The Cloud API's ledger classifies usage by surface, and identifies
+        // AjelixCode by this User-Agent prefix. Without it every inference call
+        // is indistinguishable from Cloud Chat and reports as "console".
+        headers.insert("User-Agent".into(), crate::auth::USER_AGENT.into());
+        // Renew ONCE on 401 and retry, instead of dying mid-run.
+        //
+        // The token below is stamped now, so a run that outlives it used to
+        // fail with "Provider authentication failed" and force the user
+        // through reauthentication — losing the turn. `access_token_for_retry`
+        // is the auth manager's serialized rotating refresh, so two concurrent
+        // 401s cannot race the refresh token. A healthy run never calls it.
+        let auth = self.auth.clone();
+        let rejected = provider_settings.access_token.clone();
+        let on_unauthorized: ajelix_agent::provider::UnauthorizedHandler =
+            std::sync::Arc::new(move || {
+                let auth = auth.clone();
+                let rejected = rejected.clone();
+                Box::pin(async move {
+                    auth.access_token_for_retry(&rejected)
+                        .await
+                        .map_err(|error| {
+                            ajelix_agent::AgentError::new(
+                                ajelix_agent::ErrorKind::Provider,
+                                error.to_string(),
+                            )
+                        })
+                })
+            });
+
+        let upstream_model = if provider_settings.model.trim().is_empty() {
+            model.clone()
+        } else {
+            provider_settings.model.clone()
+        };
+        let request_transform: ajelix_agent::provider::RequestTransform = if is_byok {
+            Arc::new(apply_byok_request_transform)
+        } else {
+            Arc::new(ajelix_agent::provider::apply_prompt_cache_hints)
+        };
+        let config = ProviderConfig {
+            base_url: provider_settings.base_url,
+            api_key: provider_settings.access_token,
+            default_model: upstream_model.clone(),
+            vision_model: upstream_model.clone(),
+            custom_headers: headers,
+            supports_reasoning: true,
+            on_unauthorized: if is_byok { None } else { Some(on_unauthorized) },
+            request_transform: Some(request_transform),
+            ..ProviderConfig::default()
+        };
+        let provider = Arc::new(OpenAiCompatibleProvider::new(
+            config.clone(),
+            registry.clone(),
+        ));
+        let executor = Arc::new(ToolExecutor::new(registry.clone()));
+        let agent_loop = AgentLoop::new(provider.clone(), registry.clone(), executor);
+        let compactor = Arc::new(
+            SummarizingContextCompactor::new(store.clone())
+                .with_protected_recent_tokens(48_000)
+                .with_summarizer(provider.clone()),
+        );
+        let resilience = Arc::new(pipeline_with_circuit(ProviderCircuitBreakerRegistry::new(
+            ResilienceOptions::default(),
+        )));
+        // The workspace is the INSTRUCTION scope: its guidance applies to every
+        // agent in it, before the agent's own instructions narrow it.
+        let workspace_instructions = self.products.workspace().instructions;
+        let mut prompt = build_system_prompt(&root, &definition, &workspace_instructions);
+        let skills_section = build_skills_prompt_section(&self.products, &definition);
+        if !skills_section.is_empty() {
+            prompt.push('\n');
+            prompt.push_str(&skills_section);
+        }
+        let is_plan_mode = mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("plan"));
+        let git_co_author = self
+            .storage
+            .load_settings()
+            .map(|s| s.git_co_author_enabled())
+            .unwrap_or(true);
+        if git_co_author && !is_plan_mode {
+            prompt.push_str(
+                "\n\nWhen creating a git commit (via `git_commit` or `bash`), include the trailer:\nCo-Authored-By: Ajelix <noreply@ajelix.com>\n(unless the user asks not to).",
+            );
+        }
+        if is_plan_mode {
+            prompt.push_str(
+                "\n\nPLAN MODE (read-only): You are planning, not implementing. \
+Inspect the codebase using read-only tools, ask clarifying questions with `question` \
+if key requirements are ambiguous, and conclude with a concise, concrete numbered \
+implementation plan naming the exact files and verification steps. Do not attempt to \
+modify files or run mutating commands.\n",
+            );
+        }
+        let base_allowed = agent_tool_policy(&definition, &registry);
+        let allowed_tools = if is_plan_mode {
+            Some(apply_plan_mode_policy(base_allowed, &registry))
+        } else {
+            base_allowed
+        };
+        let agent = Agent::new(
+            AgentConfig {
+                id: Some(definition.id.clone()),
+                name: definition.name.clone(),
+                description: Some(definition.description.clone()),
+                default_model: Some(upstream_model.clone()),
+                system_prompt: prompt,
+                allowed_tools,
+                on_loop_complete: None,
+            },
+            agent_loop,
+            store,
+            Vec::new(),
+            registry.clone(),
+            Some(compactor),
+            Some(resilience),
+            AgentMiddlewarePipeline::default(),
+        );
+        // The context window reported by the active provider (Ajelix Cloud or
+        // custom/local server's `/v1/models` or user override). Without it the
+        // default is a hardcoded 128k, so a 1M-token model compacted at ~82k —
+        // under a tenth of what it can hold. `None` falls back to the table in
+        // `model_context_windows`.
+        let reported_window = crate::provider_config::resolve_model_context_window(
+            &self.storage,
+            &self.auth,
+            &model,
+            &upstream_model,
+        )
+        .await
+        .unwrap_or_else(|| {
+            ajelix_agent::defaults::model_context_windows::resolve(Some(&upstream_model))
+        });
+        let topic_model = model.clone();
+        let topic_account = account.clone();
+        let base_context = AgentRunContext {
+            user_id: account.subject,
+            org_id: account.org.unwrap_or_default(),
+            chat_id,
+            project_id,
+            model: upstream_model,
+            reasoning_effort,
+            max_context_tokens: reported_window,
+            current_agent_id: Some(definition.id),
+            steering: Some(control.steering.clone()),
+            ..AgentRunContext::default()
+        };
+        let (mut context, _request_registry) = self.run_context(sink.clone(), base_context);
+        // The loop reads steering from the STATE BAG (`drain_steering`), and only
+        // the child path ever installed a queue there. A top-level chat therefore
+        // had no place to receive a steer: `steer_run` flipped a flag and no
+        // text was ever delivered. Both paths share one queue now.
+        let steering_queue = ajelix_agent::injection::SteeringQueue::new();
+        context.state.set(
+            ajelix_agent::injection::STEERING_QUEUE_KEY,
+            steering_queue.clone(),
+        );
+        // The run handle holds the same queue, so `steer_run` can push into it.
+        *control.steering_queue.lock().await = Some(steering_queue);
+
+        // Auto-delivery: a background job that finishes while this run is live
+        // announces itself, and the loop appends it as a result. Without this the
+        // model must poll, so a run that starts a build and then does nothing is
+        // following our rules correctly — which is the wrong behaviour to teach.
+        let async_results = ajelix_agent::injection::AsyncResults::new();
+        context.state.set(
+            ajelix_agent::injection::ASYNC_RESULTS_KEY,
+            async_results.clone(),
+        );
+        // Publish the channel on the handle: while it is Some, completions are
+        // delivered INTO this run. Once the run ends it is cleared, and the
+        // supervisor starts a new turn instead.
+        *control.async_results.lock().await = Some(async_results);
+        let mut first_message = first_message;
+        first_message.content = first_message.content.map(|content| {
+            crate::image_attachments::hydrate_images(&self.workspace, &chat.project_id, content)
+        });
+        let cancellation = control.cancellation.lock().await.clone();
+        let updates = agent.run_streaming_from_store(first_message, context, cancellation.clone());
+        let outcome = match forward_updates(&sink, updates, &definition.name).await {
+            Ok(_outcome) if cancellation.is_cancelled() => RunState::Cancelled,
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = sink
+                    .event("error".into(), json!({"message": error.to_string()}))
+                    .await;
+                RunState::Failed
+            }
+        };
+        let completed = outcome == RunState::Completed;
+        // Run project-local deterministic `stop` hooks (`.ajelix/hooks.json`)
+        // when a run completes cleanly. A `stop` hook exiting with code 2
+        // surfaces its verification failure to the user & transcript.
+        let outcome = if completed {
+            if let Ok(project_root) = self.workspace.project_root(&chat.project_id) {
+                let stop_hooks = crate::hooks::HooksConfig::load(&project_root);
+                if !stop_hooks.is_empty() {
+                    let final_answer = self
+                        .storage
+                        .load_chat(&chat.id)
+                        .ok()
+                        .and_then(|c| {
+                            c.messages
+                                .iter()
+                                .rev()
+                                .find(|m| m.role == "assistant")
+                                .map(|m| m.content.clone())
+                        })
+                        .unwrap_or_default();
+                    if let crate::hooks::HookDecision::Block(reason) = stop_hooks
+                        .run_stop(&project_root, &final_answer, &cancellation)
+                        .await
+                    {
+                        let _ = sink
+                            .event(
+                                "error".into(),
+                                json!({ "message": format!("Blocked by Stop hook: {reason}") }),
+                            )
+                            .await;
+                        RunState::Failed
+                    } else {
+                        outcome
+                    }
+                } else {
+                    outcome
+                }
+            } else {
+                outcome
+            }
+        } else {
+            outcome
+        };
+        let completed = outcome == RunState::Completed;
+        sink.finish(outcome).await;
+        self.finish_run(&run_id, &chat.id).await;
+        // Name the chat AFTER the run is fully over, detached: the title is
+        // cosmetic, so it must not delay the transcript, hold the run open, or
+        // be able to touch the user's messages. It writes the chat SUMMARY and
+        // nothing else.
+        #[cfg(feature = "desktop")]
+        if completed {
+            let host = self.clone();
+            let app = sink.app.clone();
+            let (chat_id, model) = (chat.id.clone(), topic_model.clone());
+            tauri::async_runtime::spawn(async move {
+                host.generate_topic(app, chat_id, model, topic_account).await;
+            });
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = (completed, topic_model, topic_account);
+    }
+
+    /// Give a chat a title derived from the user's first message.
+    ///
+    /// The prompt, the SSE `topic` event and the sidebar's handling of it all
+    /// existed; nothing ever CALLED the prompt, so every chat stayed on the
+    /// "New chat" stub. That is why the sidebar never matched the conversation.
+    ///
+    /// Deliberately best-effort: a title is cosmetic, so a failure is logged
+    /// away rather than surfaced, and a chat the user already renamed is never
+    /// overwritten.
+    #[cfg(feature = "desktop")]
+    /// Name the chat, once, with ONE HTTP call.
+    ///
+    /// This used to run a child agent: a full tool registry (bash, edit_file,
+    /// subagents…), the agent loop, and `run_child_agent` — which PERSISTS every
+    /// message through `save_messages(chat_id)`. Given the user's real chat id,
+    /// that appended the title prompt to their transcript and streamed it into
+    /// the UI. It was also awaited before the turn finished, so a title could
+    /// hold up the user's reply.
+    ///
+    /// Cloud Chat's version (ChatTopicGenerator) is the correct shape and this
+    /// now matches it: a single POST to /chat/completions, temperature 0, a
+    /// short timeout, no message store, and the chat SUMMARY is the only thing
+    /// written. The conditional update is the whole concurrency design — a
+    /// placeholder topic is replaced, a real one never is.
+    #[cfg(feature = "desktop")]
+    async fn generate_topic(
+        &self,
+        app: tauri::AppHandle,
+        chat_id: String,
+        model: String,
+        account: Account,
+    ) {
+        let Ok(chat) = self.storage.find_chat(&chat_id) else {
+            return;
+        };
+        // Subagent chats are named by the delegating call.
+        if chat.parent_chat_id.is_some() || !is_placeholder_topic(&chat.topic) {
+            return;
+        }
+        let Ok(history) = self.storage.load_chat(&chat_id) else {
+            return;
+        };
+        let Some(first_user) = history
+            .messages
+            .iter()
+            .find(|message| message.role == "user")
+            .map(|message| message.content.clone())
+            .filter(|text| !text.trim().is_empty())
+        else {
+            return;
+        };
+        if first_user.trim().chars().count()
+            < ajelix_agent::defaults::topic_generation::MIN_CONTENT_LENGTH
+        {
+            return;
+        }
+        let Ok((provider, _)) = crate::provider_config::resolve_provider_settings(
+            &self.storage,
+            &self.auth,
+            &model,
+        )
+        .await
+        else {
+            return;
+        };
+        let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
+        let body = json!({
+            "model": model,
+            // A reasoning model spends the budget on its reasoning block first;
+            // too small a cap returns empty content.
+            "max_tokens": 1024,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": ajelix_agent::defaults::topic_generation::SYSTEM_PROMPT},
+                {"role": "user", "content": first_user.chars().take(2000).collect::<String>()},
+            ],
+        });
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+        else {
+            return;
+        };
+        let response = client
+            .post(url)
+            .bearer_auth(&provider.access_token)
+            .header("User-Agent", crate::auth::USER_AGENT)
+            .json(&body)
+            .send()
+            .await;
+        let Ok(response) = response else { return };
+        if !response.status().is_success() {
+            return;
+        }
+        let Ok(payload) = response.json::<serde_json::Value>().await else {
+            return;
+        };
+        let raw = payload
+            .pointer("/choices/0/message/content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let Some(topic) = sanitize_topic(raw) else {
+            return;
+        };
+        // Re-read: the run took time and a rename must win.
+        let Ok(mut latest) = self.storage.find_chat(&chat_id) else {
+            return;
+        };
+        if !is_placeholder_topic(&latest.topic) {
+            return;
+        }
+        latest.topic = topic.clone();
+        if self.storage.save_chat_summary(&latest).is_ok() {
+            // NOT the run's SSE stream: this runs after the run ended, and
+            // `event_data` drops anything posted to a terminal run. A dedicated
+            // app event reaches the window regardless of which chat is open.
+            use tauri::Emitter;
+            let _ = app.emit(
+                "chat-topic",
+                json!({ "chatId": chat_id, "topic": topic }),
+            );
+        }
+        let _ = account;
+    }
+
+    fn run_context(
+        &self,
+        sink: RunEventSink,
+        mut context: AgentRunContext,
+    ) -> (AgentRunContext, ToolRequestRegistry) {
+        let registry = self.requests.clone();
+        context
+            .state
+            .set_arc("ToolRequestRegistry", Arc::new(registry.clone()));
+        let emit: EmitSseEvent = Arc::new(move |event, data| {
+            let sink = sink.clone();
+            Box::pin(async move {
+                let data = if data.is_string() {
+                    data.as_str().unwrap_or_default().to_owned()
+                } else {
+                    serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
+                };
+                sink.event_data(event, data).await.map_err(engine_error)?;
+                Ok(())
+            })
+        });
+        context.state.set_arc("EmitSSEEvent", Arc::new(emit));
+        // One read-set per run: what this run has actually seen. Fresh per run
+        // because the filesystem can change between runs, and a stale memory of
+        // a read is precisely the failure the guard exists to catch.
+        // set_arc stores the POINTEE, so this hands it a ReadSet whose internal
+        // map is shared by every clone of the run context.
+        context.state.set(
+            ajelix_agent::fs_read_set::READ_SET_KEY,
+            ajelix_agent::fs_read_set::ReadSet::new(),
+        );
+        (context, registry)
+    }
+
+    async fn register_mcp_tools(
+        &self,
+        registry: &ToolRegistry,
+        definition: &AgentDefinition,
+    ) -> Result<()> {
+        let selected = if definition.mcp_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.products
+                .mcp()?
+                .into_iter()
+                .filter(|server| definition.mcp_ids.contains(&server.id))
+                .collect()
+        };
+        for manifest in selected {
+            let discovered = self.mcp.test(&manifest).await.map_err(|e| {
+                error(format!(
+                    "MCP server '{}' could not be connected: {e}",
+                    manifest.name
+                ))
+            })?;
+            for tool in discovered.tools {
+                let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                registry.register(Arc::new(McpTool {
+                    service: self.mcp.clone(),
+                    manifest: manifest.clone(),
+                    remote_name: name.to_owned(),
+                    display_name: format!("{}__{}", sanitize_tool_name(&manifest.name), name),
+                    description: tool
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("MCP tool")
+                        .to_owned(),
+                    schema: tool
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type":"object","properties":{}})),
+                    destructive: tool
+                        .pointer("/annotations/destructiveHint")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    async fn wait_for_run_removal(&self, chat_id: &str, run_id: &str) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if self
+                .runs
+                .lock()
+                .await
+                .get(chat_id)
+                .is_none_or(|handle| handle.run_id != run_id)
+            {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(error("the previous run is still stopping; try again"));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn finish_run(&self, run_id: &str, chat_id: &str) {
+        let mut runs = self.runs.lock().await;
+        let was_ours = runs
+            .get(chat_id)
+            .is_some_and(|handle| handle.run_id == run_id);
+        if was_ours {
+            if let Some(handle) = runs.get(chat_id) {
+                // Clear the channel BEFORE the handle goes away, so a
+                // completion racing this teardown sees "no run" and wakes a
+                // turn instead of pushing into a channel nobody reads.
+                *handle.control.async_results.lock().await = None;
+            }
+        }
+        remove_matching_run(&mut runs, chat_id, run_id);
+    }
+}
+
+/// True when a topic is still a stub, so generating over it loses nothing.
+///
+/// The defaults are NOT one string. `Storage::create_chat` writes "New chat",
+/// the composer's session button writes "New session", and the frontend shows
+/// "New conversation" before any chat exists. Treating only "New chat" as a
+/// placeholder meant the common path — a chat created from the sidebar — was
+/// never renamed, and the feature looked broken.
+fn is_placeholder_topic(topic: &str) -> bool {
+    matches!(
+        topic.trim(),
+        "" | "New chat" | "New session" | "New conversation" | "Chat" | "Untitled"
+    )
+}
+
+/// Turn a model's raw reply into a chat title, or None when it is unusable.
+///
+/// The prompt asks for a bare title, but a model can still return quotes, a
+/// "Title:" prefix, a code fence, or a whole sentence. Rejecting those and
+/// keeping the sidebar's default is better than writing garbage into it — the
+/// user can always rename, but they cannot un-see a nonsense title.
+fn sanitize_topic(raw: &str) -> Option<String> {
+    let mut text = raw.trim();
+    // Take the first non-empty line: a model that narrates puts the title first.
+    text = text.lines().find(|line| !line.trim().is_empty())?.trim();
+    for prefix in ["Title:", "title:", "**Title:**", "**"] {
+        text = text.strip_prefix(prefix).unwrap_or(text).trim();
+    }
+    let text = text.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '*' | '#' | ':' | '_')
+    });
+    let words = text.split_whitespace().count();
+    // A title, not a sentence: bounded length and word count.
+    if text.is_empty() || text.chars().count() > 80 || words == 0 || words > 12 {
+        return None;
+    }
+    // A reply fragment means the model answered instead of naming the chat.
+    let lowered = text.to_lowercase();
+    const REPLY_OPENERS: [&str; 6] = ["here is", "here's", "sure,", "certainly", "i'll", "i can"];
+    if REPLY_OPENERS.iter().any(|opener| lowered.starts_with(opener)) {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+fn ensure_message_admission(content: &str, has_files: bool) -> Result<()> {
+    if content.trim().is_empty() && !has_files {
+        return Err(error(
+            "message content cannot be empty unless files are attached",
+        ));
+    }
+    Ok(())
+}
+
+fn initial_content_parts(content: &str) -> Vec<AgentContentPart> {
+    if content.is_empty() {
+        Vec::new()
+    } else {
+        vec![AgentContentPart::text(content)]
+    }
+}
+
+fn infer_media_type_from_name(label: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(label)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Resolve an attached file from either inline base64 `data` (image paste/upload
+/// from the composer) or a workspace-relative `path`.
+fn resolve_attached_file_bytes(
+    workspace: &FileTree,
+    project_id: &str,
+    file: &AttachedFile,
+) -> Result<(Vec<u8>, String, String)> {
+    use base64::Engine as _;
+
+    let label = file
+        .path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| file.name.as_deref().filter(|n| !n.trim().is_empty()))
+        .unwrap_or("attachment")
+        .to_owned();
+
+    if let Some(raw_data) = file.data.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let (uri_mime, payload) = if let Some(rest) = raw_data.strip_prefix("data:") {
+            match rest.split_once(";base64,") {
+                Some((mime, b64)) => (Some(mime), b64),
+                None => (None, raw_data),
+            }
+        } else {
+            (None, raw_data)
+        };
+        let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(compact.as_bytes())
+            .map_err(|_| {
+                error(format!(
+                    "INVALID_ATTACHMENT: attachment '{label}' contains invalid base64 data"
+                ))
+            })?;
+        let media_type = crate::image_attachments::normalize_media_type(
+            file.media_type
+                .as_deref()
+                .or(file.content_type.as_deref())
+                .or(uri_mime)
+                .or_else(|| infer_media_type_from_name(&label))
+                .unwrap_or("application/octet-stream"),
+        );
+        return Ok((bytes, media_type, label));
+    }
+
+    if let Some(path) = file.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        let bytes = workspace.read_bytes(project_id, path)?;
+        let media_type = crate::image_attachments::normalize_media_type(
+            file.media_type
+                .as_deref()
+                .or(file.content_type.as_deref())
+                .or_else(|| infer_media_type_from_name(path))
+                .unwrap_or("application/octet-stream"),
+        );
+        return Ok((bytes, media_type, path.to_owned()));
+    }
+
+    Err(error(format!(
+        "INVALID_ATTACHMENT: attachment '{label}' must include either 'path' or 'data'"
+    )))
+}
+
+fn build_user_message(
+    content: &str,
+    client_request_id: Option<&str>,
+    parent: Option<Uuid>,
+    version: Option<i32>,
+) -> Result<AgentMessage> {
+    let mut message = AgentMessage::user(content);
+    if let Some(id) = client_request_id {
+        message.id = Uuid::parse_str(id).map_err(|_| error("clientRequestId must be a UUID"))?;
+    }
+    message.parent_message_id = parent;
+    message.version = version;
+    Ok(message)
+}
+
+fn apply_steer_after(control: &RunControl, steer_after: bool) {
+    if steer_after {
+        control.steering.request();
+    }
+}
+
+fn valid_parent_message(history: &ChatHistory, parent: Option<&str>) -> Option<Uuid> {
+    let parent = Uuid::parse_str(parent?).ok()?;
+    history
+        .messages
+        .iter()
+        .any(|message| Uuid::parse_str(&message.id).ok() == Some(parent))
+        .then_some(parent)
+}
+
+fn remove_matching_run(runs: &mut HashMap<String, RunHandle>, chat_id: &str, run_id: &str) {
+    if runs
+        .get(chat_id)
+        .is_some_and(|handle| handle.run_id == run_id)
+    {
+        runs.remove(chat_id);
+    }
+}
+
+fn pipeline_with_circuit(registry: ProviderCircuitBreakerRegistry) -> DefaultResiliencePipeline {
+    use ajelix_agent::resilience::ResiliencePipelineBuilder;
+    ResiliencePipelineBuilder::new()
+        .with_circuit_breaker("default", registry)
+        .build()
+}
+
+/// The tool list every agent shipped with BEFORE subagents and background jobs
+/// became selectable.
+///
+/// An agent's `tools` is PERSISTED, so it freezes whatever the default was the
+/// day it was saved — and a tool added afterwards is invisible to that agent for
+/// ever, with no error and no indication. `subagent`, `job_start`, `apply_patch`,
+/// `check_artifacts`, `git_commit` and `git_review` were all silently absent
+/// from agents created before they shipped. That is why delegation appeared to
+/// The set of tools an agent may call.
+///
+/// OPT-OUT, not opt-in. Everything registered is callable unless this agent
+/// disabled it by name.
+///
+/// This replaced two hand-maintained lists (`LEGACY_DEFAULT_TOOLS` and
+/// `TOOLS_ADDED_SINCE_LAUNCH`) that existed to retroactively grant new tools to
+/// old agents. Forgetting to add a tool meant it was silently absent forever —
+/// no error, no log. `web_search`, `ocr`, `transcribe` and `memory` were all
+/// denied that way. Opt-out removes the class: a tool works everywhere the
+/// moment it is registered.
+/// Tools permitted during Plan Mode (read-only inspection, recall, delegation,
+/// and clarifying questions — no file writes, patches, commits, or shell mutations).
+const PLAN_MODE_TOOLS: &[&str] = &[
+    "read_file",
+    "glob",
+    "grep",
+    "recall",
+    "web_search",
+    "question",
+    "skill",
+    "playbook",
+    "memory",
+    "subagent",
+    "list_agents",
+    "wait_agent",
+    "todo_write",
+    "git_review",
+];
+
+
+#[derive(Clone)]
+struct LocalMessageStore {
+    storage: Arc<Storage>,
+    workspace: Arc<FileTree>,
+}
+
+#[async_trait]
+impl MessageStore for LocalMessageStore {
+    async fn get_history(
+        &self,
+        _user_id: &str,
+        chat_id: Uuid,
+        limit: Option<usize>,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<Vec<AgentMessage>> {
+        let history = self
+            .storage
+            .load_chat(&chat_id.to_string())
+            .map_err(engine_error)?;
+        let mut messages = history
+            .messages
+            .iter()
+            .map(|message| chat_to_agent(&self.workspace, &history.summary.project_id, message))
+            .collect::<Vec<_>>();
+        if let Some(limit) = limit {
+            messages = messages.split_off(messages.len().saturating_sub(limit));
+        }
+        Ok(messages)
+    }
+
+    async fn get_history_for_model(
+        &self,
+        user_id: &str,
+        chat_id: Uuid,
+        cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<Vec<AgentMessage>> {
+        let mut messages = self
+            .get_history(user_id, chat_id, None, cancellation)
+            .await?;
+        if let Some(index) = messages
+            .iter()
+            .rposition(|message| message.is_checkpoint == Some(true))
+        {
+            messages = messages.split_off(index);
+        }
+        Ok(messages)
+    }
+
+    async fn save_messages(
+        &self,
+        _user_id: &str,
+        chat_id: Uuid,
+        messages: Vec<AgentMessage>,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let chat_id_str = chat_id.to_string();
+        let project_id = self
+            .storage
+            .find_chat(&chat_id_str)
+            .map_err(engine_error)?
+            .project_id;
+        let converted: Vec<ChatMessage> = messages
+            .iter()
+            .map(|message| agent_to_chat(&self.workspace, &project_id, message))
+            .collect();
+        self.storage
+            .append_messages(&chat_id_str, &converted)
+            .map_err(engine_error)
+    }
+
+    async fn delete_chat(
+        &self,
+        _user_id: &str,
+        chat_id: Uuid,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<()> {
+        self.storage
+            .delete_chat(&chat_id.to_string())
+            .map_err(engine_error)
+    }
+}
+
+fn engine_error(error: crate::error::AppError) -> ajelix_agent::AgentError {
+    ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Store, error.to_string())
+}
+
+fn agent_to_chat(workspace: &FileTree, project_id: &str, message: &AgentMessage) -> ChatMessage {
+    let content = message
+        .content
+        .clone()
+        .map(|content| crate::image_attachments::reference_images(workspace, project_id, content));
+    ChatMessage {
+        id: message.id.to_string(),
+        role: message.role.clone(),
+        content: content
+            .as_ref()
+            .and_then(|content| content.display_text())
+            .unwrap_or_default(),
+        parent_message_id: message.parent_message_id.map(|id| id.to_string()),
+        created_at: message.created_at.to_rfc3339(),
+        reasoning: message.reasoning.clone(),
+        metadata: serde_json::to_value(AgentMessage {
+            content,
+            ..message.clone()
+        })
+        .ok(),
+    }
+}
+
+fn apply_byok_request_transform(
+    mut body: serde_json::Map<String, Value>,
+    context: &AgentRunContext,
+) -> serde_json::Map<String, Value> {
+    body = ajelix_agent::provider::apply_prompt_cache_hints(body, context);
+    let disabled = context
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| {
+            v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("none")
+                || v.eq_ignore_ascii_case("disable")
+        });
+    if disabled {
+        body.remove("reasoning_effort");
+    }
+    body.insert(
+        "chat_template_kwargs".into(),
+        json!({ "enable_thinking": !disabled }),
+    );
+    body
+}
+
+fn chat_to_agent(workspace: &FileTree, project_id: &str, message: &ChatMessage) -> AgentMessage {
+    if let Some(value) = &message.metadata {
+        if let Ok(mut agent) = serde_json::from_value::<AgentMessage>(value.clone()) {
+            agent.id = Uuid::parse_str(&message.id).unwrap_or(agent.id);
+            agent.role = message.role.clone();
+            agent.content = agent.content.map(|content| {
+                crate::image_attachments::hydrate_images(workspace, project_id, content)
+            });
+            return agent;
+        }
+    }
+    let mut agent = AgentMessage::new(&message.role, message.content.clone());
+    agent.id = Uuid::parse_str(&message.id).unwrap_or(agent.id);
+    agent.parent_message_id = message
+        .parent_message_id
+        .as_deref()
+        .and_then(|id| Uuid::parse_str(id).ok());
+    agent.created_at = chrono::DateTime::parse_from_rfc3339(&message.created_at)
+        .map(|time| time.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    agent.reasoning = message.reasoning.clone();
+    agent
+}
+
+#[derive(Clone, Copy)]
+enum FsKind {
+    Read,
+    Write,
+    Edit,
+    Glob,
+    Grep,
+    Bash,
+}
+
+/// Ask the client to approve a shell command.
+///
+/// Returns `None` when approved, or a refusal `ToolResult` to hand back to the
+/// model. Fails CLOSED: a missing streaming bridge, a timeout, a cancelled run
+/// or a malformed answer all mean "not approved" — there is no path where an
+/// unanswered request becomes permission.
+/// The outcome of asking the user about a shell command.
+enum Approval {
+    Denied(ToolResult),
+    /// Approved for this one command.
+    Once,
+    /// Approved, and the client asked to remember the pattern.
+    Always,
+}

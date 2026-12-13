@@ -1,0 +1,81 @@
+[package]
+name = "ajelix-code"
+version = "0.15.1"
+description = "AjelixCode local-first agent desktop host"
+# Two binaries now ship: the Tauri desktop app and the headless `ajelix-run`
+# console mode. Without this Tauri cannot tell which is the app and the
+# release build fails outright.
+default-run = "ajelix-code"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+build = "build.rs"
+
+[lib]
+name = "ajelix_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# The desktop shell (Tauri commands, preview protocol, updater). Disabled for
+# the headless `ajelix-run` build used by the benchmark container: without this
+# the console binary still links the whole desktop stack, which needs GTK and
+# WebKit and therefore cannot be built in a slim Linux task image.
+default = ["desktop"]
+desktop = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-updater", "dep:tauri-build"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [], optional = true }
+
+[dependencies]
+tauri = { version = "2", features = ["unstable"], optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-updater = { version = "2", optional = true }
+ajelix-agent = { path = "../crates/ajelix-agent" }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+async-trait = "0.1"
+base64 = "0.22"
+jsonwebtoken = "9.3"
+percent-encoding = "2"
+sha2 = "0.10"
+webbrowser = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["charset", "json", "multipart", "rustls-tls", "stream"] }
+# Realtime dictation. The API accepts a Bearer header on the WebSocket upgrade,
+# which a browser cannot set — so the socket lives in Rust and this crate is the
+# only reason it can exist at all.
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+keyring = "2.3"
+tempfile = "3"
+walkdir = "2"
+ignore = "0.4"
+memchr = "2"
+# Plugin catalog downloads. GitHub serves repository archives as .tar.gz, and
+# the plugin format is a directory tree, so the archive is the transport.
+flate2 = "1"
+tar = "0.4"
+
+# Only the Win32 bindings are genuinely Windows-specific. Everything below them
+# was ALSO gated to Windows, which made the crate impossible to build on Linux —
+# and therefore impossible to benchmark in a Linux task container, which is what
+# every harness board uses. A dependency is not platform-specific just because
+# the only build that has been tried is.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]

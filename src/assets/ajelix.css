@@ -1,0 +1,398 @@
+/* ── Ajelix chat design language ─────────────────────────────────────────
+   Shared chat surfaces, composer, thinking block, and message animations.
+   `main` Tailwind ramp in _Layout.Agent.cshtml. Components keep their Tailwind
+   utilities; these utilities/classes ONLY cover what utilities can't express:
+   the shimmer text, the glow focus ring, and the row enter animation. */
+
+  /* Glass composer */
+  .glass-input {
+    background: rgba(255, 255, 255, 0.95);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--ws-border);
+    transition: border-color 0.15s, box-shadow 0.18s;
+  }
+  .glass-input:focus-within {
+    border-color: #ddd6fe;                    /* main-200 */
+    box-shadow: 0 0 0 3px rgba(113, 92, 247, 0.08);  /* brand glow */
+  }
+
+  /* Empty-state logo entrance. The tile's :key=emptyStateKey
+     re-trigger replays the ring pop on click. */
+  @keyframes emptyRingIn {
+    0% { opacity: 0; transform: scale(.6); }
+    60% { opacity: 1; transform: scale(1.08); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+  .empty-logo > div:first-child { animation: emptyRingIn .4s ease-out both; }
+  .empty-logo > div:nth-child(2) { animation: emptyRingIn .5s ease-out .1s both; }
+  .empty-logo > img { animation: emptyRingIn .4s ease-out .15s both; }
+
+  /* User bubble (gray-100 fill, morph-glow when editing) */
+  .user-bubble {
+    background: var(--ws-surface-100);
+    padding: 10px 16px;
+    transition:
+      background-color 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* Playbook action chip — the user-facing face of a tagged AI directive
+     (save-as-playbook / panel Play). Same soft-chip language as source-chip:
+     white card, brand-tinted glyph, one title + one meta line. */
+  .playbook-chip {
+    display: inline-flex; align-items: center; gap: .55rem;
+    max-width: 22rem; padding: .5rem .75rem;
+    background: var(--ws-surface); border: 1px solid var(--ws-border); border-radius: .875rem;
+    border-top-right-radius: .25rem;
+    box-shadow: 0 1px 2px rgba(0,0,0,.04);
+    cursor: default;
+  }
+  .playbook-chip .pb-glyph {
+    width: 2rem; height: 2rem; flex-shrink: 0; padding: .4rem;
+    background: var(--ws-primary-light); color: var(--ws-primary); border-radius: .5rem;
+    box-sizing: border-box; display: block;
+  }
+  .playbook-chip .pb-body { display: flex; flex-direction: column; gap: .05rem; min-width: 0; }
+  .playbook-chip .pb-title { font-size: var(--ws-fs-13); font-weight: 600; color: var(--ws-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+  .playbook-chip .pb-meta { font-size: var(--ws-fs-12); color: var(--ws-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+
+  /* Message row enter */
+  .message-enter { animation: riseIn 0.24s cubic-bezier(0.22, 1, 0.36, 1); }
+  @keyframes riseIn {
+    from { opacity: 0; transform: translateY(3px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* Fluid spin: cubic-bezier(0.4,0,0.2,1), 1s loop. The status
+     header / tool-card loaders use this; no font icons anywhere. */
+  @keyframes spinEase { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  .anim-spin-ease { animation: spinEase 1s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
+
+/* ══ Loading hairline — the app's ONE loading micro-signal ══
+   Pinned 2px slot with an indeterminate violet sweep. Used by the chats
+   list, the workspace tree, CsvGrid, and the conversation column; zero
+   layout participation (absolute in an h-px slot). */
+.aj-hairline-slot { position: relative; height: 1px; }
+.aj-hairline {
+  position: absolute; top: -1px; left: 0; right: 0; height: 2px; border-radius: 2px;
+  overflow: hidden; pointer-events: none;
+}
+.aj-hairline.indeterminate::before {
+  content: ''; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, #a78bfa, transparent);
+  animation: ajHairlineSweep 1.2s cubic-bezier(.25,.8,.25,1) infinite;
+}
+@keyframes ajHairlineSweep { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+@keyframes ghostPulse { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .aj-hairline.indeterminate::before { animation: none; opacity: .5; } }
+/* Reduced motion: stop ALL persistence animations globally. Spinners
+   (anim-spin-ease × UiSpinner), label-shimmer, ambient-pulse, ghostPulse
+   skeleton shimmers, the hairline bar — for a motion-sensitive user a
+   static ring / static gray still communicates 'busy'; what must stop is
+   the continuous motion itself (vestibular triggers). Blanket + !important
+   is deliberate: it also covers INLINE animation styles (FilePreview's
+   ghost dots) and any animation added later — the existing per-component
+   guards stay as belt-and-braces. Transitions are untouched (separate
+   property): dialogs/docks still animate their one-shot entrances. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; }
+}
+  .ico { width: 16px; height: 16px; display: inline-block; flex-shrink: 0; vertical-align: middle; }
+  .ico-xs { width: 12px; height: 12px; }
+  .ico-sm { width: 14px; height: 14px; }
+
+  /* Purple shimmer label (status: "Writing response…" / "Thinking…") */
+  
+  /* Press feedback — single table for every pressable control (chips, tabs,
+     buttons). Scale dip only; drives from the panel curve. No per-component
+     re-declarations. */
+  .press-dip { transition: transform .12s cubic-bezier(.25,.8,.25,1); }
+  .press-dip:active { transform: scale(.985); }
+.label-shimmer {
+    background: linear-gradient(90deg, var(--ws-muted) 0%, #d1d5db 50%, var(--ws-muted) 100%);
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    color: transparent;
+    animation: labelShimmer 2s linear infinite;
+  }
+  @keyframes labelShimmer {
+    0% { background-position: 200% center; }
+    100% { background-position: -200% center; }
+  }
+
+  /* Ambient pulse on the live tool card */
+  .ambient-pulse { animation: ambientPulse 3.2s ease-in-out infinite; }
+  @keyframes ambientPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(113, 92, 247, 0.06); }
+    50% { box-shadow: 0 0 0 6px rgba(113, 92, 247, 0.11); }
+  }
+
+  /* Thinking block (bordered-left reasoning surface) */
+  .thinking-block { border-left: 1.5px solid var(--ws-border); padding: 0.1rem 0 0.1rem 0.9rem; }
+  .thinking-text p { margin-block: 0.25rem; }
+
+  /* Model label: fades in on row hover */
+  .model-label { opacity: 0; transition: opacity 0.2s ease; }
+  .message-container:hover .model-label { opacity: 0.8; }
+
+  /* Message action icon buttons */
+  .msg-action { padding: 4px; border-radius: 6px; color: var(--ws-muted); transition: background 0.15s, color 0.15s; }
+  .msg-action:hover { background: #f3f4f6; color: var(--ws-muted); }
+
+  /* Card standard */
+  .aj-card { background: var(--ws-surface); border: 1px solid var(--ws-border); border-radius: var(--ws-radius-xl); }
+  .aj-card-raised { background: var(--ws-surface); border: 1px solid var(--ws-border); border-radius: var(--ws-radius-xl); box-shadow: var(--ws-shadow-1); }
+
+/* Markdown prose: lists + inline code */
+.prose ul { list-style: disc; padding-left: 1.4rem; }
+.prose ol { list-style: decimal; padding-left: 1.4rem; }
+.prose li { margin-block: 0.25rem; }
+.prose code { font-family: 'SF Mono', Consolas, monospace; font-size: .92em; background: var(--ws-surface-100); padding: .1em .35em; border-radius: 4px; color: var(--ws-ink); }
+
+/* ── Code card (short fenced blocks in prose) ──
+   Same card anatomy the FILE PREVIEW uses: white .aj-card body, header
+   bar with language chip + Copy affordance, syntax tint from the shared
+   highlighter. The old dark .prose pre slab is gone (foreign to the
+   design system). Copy wired through delegated handlers in ChatMessageRow. */
+.prose .code-card {
+  background: var(--ws-surface); border: 1px solid var(--ws-border); border-radius: var(--ws-radius-xl);
+  margin-block: .5rem; overflow: hidden;
+  box-shadow: var(--ws-shadow-1);
+}
+.prose .code-card-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: .375rem .75rem .375rem 1rem;
+  background: var(--ws-surface-50); border-bottom: 1px solid var(--ws-border);
+}
+.prose .code-card-lang {
+  font-size: var(--ws-fs-12); font-weight: 600; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--ws-muted);
+}
+.prose .code-copy {
+  display: inline-flex; align-items: center; gap: .3rem;
+  font-size: var(--ws-fs-12); font-weight: 500; color: var(--ws-muted);
+  background: transparent; border: 0; padding: .2rem .45rem; border-radius: 6px;
+  cursor: pointer; user-select: none;
+  transition: color .12s ease, background-color .12s ease;
+}
+.prose .code-copy:hover { color: var(--ws-muted); background: var(--ws-surface-100); }
+.prose .code-copy:focus-visible { outline: 2px solid #715cf7; outline-offset: 2px; }
+.prose .code-copy-ico { width: .75rem; height: .75rem; flex-shrink: 0; }
+.prose .code-card-body {
+  margin: 0; padding: .625rem 1rem; overflow-x: auto;
+  background: var(--ws-surface-50); color: var(--ws-ink);
+  font-family: 'SF Mono', Consolas, monospace; font-size: var(--ws-fs-13); line-height: 1.55;
+}
+.prose .code-card-body code { background: transparent; padding: 0; border-radius: 0; color: inherit; font-size: inherit; }
+.prose h1, .prose h2, .prose h3 { font-weight: 600; margin-top: 1em; }
+.prose h1 { font-size: 1.3em; }
+.prose h2 { font-size: 1.15em; }
+.prose h3 { font-size: 1.03em; }
+.prose p { margin-block: .4rem; }
+.prose a { color: #715cf7; text-decoration: underline; }
+/* Tables (and any wide block) must respect the message bubble width:
+   wrap in a horizontal scroll inside the bubble instead of bleeding past it. */
+.prose table { border-collapse: collapse; margin-block: .5rem; display: block; max-width: 100%; overflow-x: auto; }
+.prose th, .prose td { border: 1px solid var(--ws-border); padding: .35rem .6rem; }
+.prose blockquote { border-left: 3px solid #ddd6fe; padding-left: .8rem; color: var(--ws-muted); }
+
+/* Message content stays INSIDE the message column: wide tables/pre get a
+   horizontal scrollbar at the column edge instead of bleeding under the
+   file panel (max-w-none removed the prose width ceiling on purpose, but
+   the column itself must clamp). */
+.message-content { max-width: 100%; overflow-x: auto; overflow-y: hidden; }
+.message-content table { display: block; max-width: 100%; overflow-x: auto; }
+
+/* Collapsed-sidebar affordance button: reveal timing (.28s, --ease),
+   width-driven so the header "slides" left as the panel disappears.
+   Branding lives in the sidebar rail; this is the open-glyph button only. */
+.mini-logo {
+  position: relative;
+  opacity: 0;
+  max-width: 0;
+  margin-inline-end: 0;
+  padding-inline: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  pointer-events: none;
+  transition: opacity .28s cubic-bezier(.22,1,.36,1), max-width .28s cubic-bezier(.22,1,.36,1), margin-end .28s cubic-bezier(.22,1,.36,1);
+}
+.mini-logo.is-visible {
+  opacity: 1;
+  max-width: 48px;
+  margin-inline-end: 24px;
+  padding-inline: 6px;
+  pointer-events: auto;
+}
+/* (the icon→glyph crossfade retired: the rail owns branding; this button
+   is a single static glyph — see ChatHeader) */
+.mini-logo svg { transition: opacity .15s ease; }
+
+  /* Selected value row in native Menu popups —
+     tinted row + semibold label beside the ✓ from the #item slot */
+  .aj-menu-item-selected { background: var(--main-50, #f5f3ff); color: inherit; }   /* PrimeVue Select-style: tint row only, label weight untouched */
+
+  /* ════════ RESPONSIVE LAYER (single source of truth) ════════
+     Tokens per scientific mobile guidelines:
+     - touch target ≥ 44×44px (Apple HIG) / ≥ 48dp (Material)
+     - 8pt spacing grid (multiples of 4px)
+     - 16px side gutters on phones (Material list density)
+     - sheet radius 16px, panel radius 12px
+     - thumb zone: primary actions lower third */
+  @media (max-width: 1023px) {
+    /* text buttons get height floor only (no shape warping) */
+    button { min-height: 40px; }
+    /* icon tiles: uniform 44×44 chrome tiles */
+    button.w-7, button.w-8 { width: 44px !important; height: 44px !important; min-width: 44px !important; }
+    .msg-action { width: 40px !important; height: 40px !important; }
+    /* composer circles: exact 36px, exempt from button min-* stretching
+       (perfect circles, no ellipses); 44px target delivered by 4px gap grid */
+    .composer-lift button.rounded-full,
+    .composer-lift label.rounded-full { width: 36px !important; height: 36px !important; min-height: 0 !important; }
+    /* native press feedback on touch: scale dip, no gray flash */
+    @media (hover: none) {
+      .composer-lift button:active:not(:disabled),
+      .composer-lift label:active { transform: scale(.92); transition: transform .12s cubic-bezier(.2,0,.38,.9); }
+    }
+    .flex.h-screen header { padding-top: env(safe-area-inset-top, 0px); }
+    /* Tasks + Skills (right drawer — ONE presentation for every right-side
+       panel on mobile, same as the workspace drawer: full-height, 85vw cap
+       380px, slides from the right). The mixed bottom-sheet/drawer family
+       read as inconsistent on phones. */
+    .tasks-col, .skills-col {
+      position: fixed !important; top: 0 !important; bottom: 0 !important;
+      left: auto !important; right: 0 !important;
+      width: 85vw !important; min-width: 85vw !important; max-width: 380px !important;
+      height: 100dvh !important;
+      border-radius: 0 !important; border-left: 1px solid var(--ws-border) !important;
+      box-shadow: -12px 0 40px rgba(18,10,48,.16) !important; z-index: 70;
+      overflow: hidden !important;
+      animation: slideInRight .28s cubic-bezier(.25,.8,.25,1) both !important;
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    /* drawer must win over the scoped in-flow animation (tasksIn/skillsIn) */
+    /* Workspace (FilePanel) = RIGHT drawer: full-height, 92vw cap 380px,
+       slides from the right (mirrors its desktop side-dock semantics) */
+    .panel-col {
+      position: fixed !important; top: 0 !important; bottom: 0 !important;
+      left: auto !important; right: 0 !important;
+      width: 85vw !important; min-width: 85vw !important; max-width: 380px !important;
+      height: 100dvh !important;
+      border-radius: 0 !important; border-left: 1px solid var(--ws-border) !important;
+      box-shadow: -12px 0 40px rgba(18,10,48,.16) !important; z-index: 70;
+      overflow: hidden !important; animation: slideInRight .28s cubic-bezier(.25,.8,.25,1) both;
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    @keyframes slideInRight { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+    .tasks-col::before, .skills-col::before, .panel-col::before { content: none !important; }
+    /* File preview: phones have no side-by-side space — docked preview is
+       presented full-viewport (a phone "page", not a squeezed column) */
+  
+  /* Phone page-entry: the full sheet slides from the right edge (translateX
+     100% → 0). The 24px nudge used on desktop is invisible at structural
+     width — full-width translate reads at a glance. */
+  @keyframes pageSlideIn {
+    from { transform: translateX(100%); opacity: .6; }
+    to   { transform: translateX(0); opacity: 1; }
+  }
+  @keyframes pageSlideOut {
+    from { transform: translateX(0); opacity: 1; }
+    to   { transform: translateX(100%); opacity: .4; }
+  }
+  .preview-dock-slot:not(.preview-full) { will-change: transform; }
+  .preview-dock-slot:not(.preview-full) {
+      position: fixed !important; inset: 0 !important;
+      width: 100vw !important; min-width: 100vw !important; max-width: none !important;
+      height: 100dvh !important; z-index: 85;
+      border-radius: 0 !important;
+    }
+    .preview-dock-slot:not(.preview-full) .preview-aside { border-left-color: transparent !important; box-shadow: none !important; }
+    .preview-dock-slot:not(.preview-full) + .preview-dock-ghost { width: 0 !important; min-width: 0 !important; }
+    .files-reopen-tab { display: none !important; }
+
+  .preview-dock-enter-active:not(.preview-full) { animation: pageSlideIn .28s cubic-bezier(.25,.8,.25,1) both; }
+  .preview-dock-leave-active:not(.preview-full) { animation: pageSlideOut .22s cubic-bezier(.25,.8,.25,1) both; }
+        #chats.p-sidebar, .p-sidebar { position: fixed !important; inset-block: 0 !important; left: 0 !important; z-index: 80 !important; }
+  }
+  .mobile-backdrop { display: none; }
+  @media (max-width: 1023px) {
+    .mobile-backdrop { display: block; position: fixed; inset: 0; background: rgba(18,10,48,.32); z-index: 75; animation: backdropIn .2s ease-out both; }
+  }
+  @keyframes backdropIn { from { opacity: 0; } to { opacity: 1; } }
+  /* File preview on phones: SAME entrance as the workspace drawer — slide
+     from right + fade (.28s, same curve/state family) */
+  /* File-panel animation family (single motion system):
+     enter  = slideInRight (the exact keyframes the workspace drawer uses)
+     leave  = the same curve, mirrored timing (.22s ease-in feel via reversed
+              playback) — SO both right-anchored surfaces read as siblings */
+  .preview-dock-enter-active { animation: slideInRight .28s cubic-bezier(.25,.8,.25,1) both; }
+  .preview-dock-leave-active { animation: slideInRight .24s cubic-bezier(.25,.8,.25,1) reverse both; }
+  .preview-dock-enter-from, .preview-dock-leave-to { opacity: 0; }
+  /* the workspace panel and the preview page leave/enter identically so
+     panels never 'compete' during swap */
+  .panel-col { animation-duration: .28s; animation-timing-function: cubic-bezier(.25,.8,.25,1); }
+  html, body, #app { height: 100%; }
+  .flex.h-screen { height: 100dvh; }
+  .overflow-y-auto { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+  .composer-safe { padding-bottom: calc(1rem + env(safe-area-inset-bottom, 0px)); }
+  /* iPhone notch: header content clears the status bar */
+  header { padding-top: env(safe-area-inset-top, 0px); }
+  /* hero block: true vertical centering (reference anatomy) */
+  .hero-center { padding-block-start: 0; }
+    @media (prefers-reduced-motion: reduce) {
+    .panel-col, .tasks-col, .preview-dock-slot, .preview-dock-ghost, .preview-full-backdrop { animation: none; transition: none; }
+  }
+
+/* ════════════ Global UX fallbacks (production) ════════════
+   One shotgun for anything a component misses: keyboard focus is visible
+   (brand violet, matches every local :focus-visible rule) and motion is off
+   for users who asked for it. Local rules stay — they win where defined. */
+:focus-visible {
+  outline: 2px solid #715cf7;
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ════════ Popup menu rows ════════ */
+.aj-menu.p-menu,
+.aj-menu.p-contextmenu {
+  border-radius: var(--ws-radius-xl);
+  border: 1px solid var(--ws-border);
+  box-shadow: var(--ws-shadow);
+  padding: 5px;
+  background: var(--ws-surface);
+  min-width: 190px;
+}
+.aj-menu.p-menu .p-menuitem-link,
+.aj-menu.p-menu .p-menuitem-content,
+.aj-menu.p-contextmenu .p-contextmenu-item-link,
+.aj-menu.p-contextmenu .p-contextmenu-item-content { border-radius: var(--ws-radius-lg); }
+.aj-menu.p-menu .p-menuitem-link { padding: 0.55rem 0.65rem; font-size: var(--ws-fs-14); gap: 0.5rem; }
+.aj-menu.p-contextmenu .p-contextmenu-item-content { padding: 0.45rem 0.65rem; }
+.aj-menu.p-contextmenu .p-contextmenu-item-link { display: flex; align-items: center; width: 100%; text-decoration: none; color: inherit; }
+.aj-menu.p-contextmenu .p-contextmenu-separator { border-top: 1px solid var(--ws-border); margin: 4px 6px; }
+
+@media (max-width: 1023px) {
+  .aj-menu.p-menu,
+  .aj-menu.p-contextmenu {
+    min-width: 230px;
+    padding: 6px;
+    border-radius: var(--ws-radius-2xl);
+    box-shadow: 0 18px 60px rgba(16, 24, 40, 0.22), 0 3px 10px rgba(16, 24, 40, 0.08);
+  }
+  .aj-menu.p-menu .p-menuitem-link { padding: 0.8rem 0.85rem; font-size: var(--ws-fs-15); }
+  .aj-menu.p-menu .p-menuitem-link,
+  .aj-menu.p-menu .p-menuitem-content,
+  .aj-menu.p-contextmenu .p-contextmenu-item-content { border-radius: 10px; }
+}

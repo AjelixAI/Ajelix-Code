@@ -1,0 +1,125 @@
+/* ── Workspace design tokens v2 ─────────────────────────────────────────────
+   Source of truth: the approved interactive_workspace_dashboard mockup.
+   Every token maps 1:1 to the mockup's CSS variables (its --p-* names →
+   --ws-*) so a visual audit can diff token-for-token. Colors mirror the
+   dashboard's zinc scale exactly; --ws-primary is the ONE deliberate
+   deviation: the dashboard's teal brand → Ajelix violet (same tailwind
+   ramp position, 700/900 in light, 400/100 in dark).
+
+   Consumer rule: components read ONLY these tokens — never raw hex.
+
+   Dark mode rides PrimeVue's darkModeSelector: .app-dark (main.js).        */
+
+:root {
+  /* surfaces */
+  --ws-bg: #fafafa;                     /* page backdrop            */
+  --ws-surface: #ffffff;                /* cards, sidebar, topnav   */
+  --ws-surface-50: #f4f4f5;             /* hover wash               */
+  --ws-surface-100: #f0f0f2;            /* active tint, chips       */
+  --ws-surface-150: #eceded;            /* deep hover               */
+  --ws-surface-200: #e4e4e7;            /* borders (alias below)    */
+  --ws-code-bg: #f6f6f7;                /* terminal / code bodies   */
+  --ws-code-key: #3f3f46;               /* syntax: keywords         */
+
+  /* hairlines & text */
+  --ws-border: #e4e4e7;                 /* hairline everywhere      */
+  --ws-ink: #18181b;                    /* primary text             */
+  --ws-muted: #6b6b75;                  /* secondary text           */
+  --ws-faint: #9ca3af;                  /* tertiary / icons idle    */
+
+  /* brand — Ajelix violet (dashboard's teal slot) */
+  --ws-primary: #6d28d9;
+  --ws-primary-hover: #5b21b6;
+  --ws-primary-light: #ede9fe;
+  --ws-on-primary: #ffffff;
+
+  /* state — the only other colors in the system */
+  --ws-error: #dc2626;
+
+  /* radius scale: sm 4 · md 6 · lg 10 · xl 12 (cards) · 2xl 16 (modals/sheets) */
+  --ws-radius-sm: 4px;
+  --ws-radius-md: 6px;
+  --ws-radius-lg: 10px;
+  --ws-radius-xl: 12px;   /* cards            */
+  --ws-radius-2xl: 16px;  /* modals, sheets   */
+
+  /* elevation */
+  --ws-shadow: 0 10px 25px -5px rgba(0, 0, 0, .05), 0 8px 10px -6px rgba(0, 0, 0, .05);
+  --ws-shadow-1: 0 1px 2px rgba(0, 0, 0, .05);   /* micro lift */
+  --ws-shadow-menu: 0 10px 30px rgba(0, 0, 0, .12);
+  --ws-shadow-modal: 0 20px 40px rgba(0, 0, 0, .2);
+
+  /* motion */
+  --ws-ease-out: cubic-bezier(.16, 1, .3, 1);
+  --ws-ease-press: cubic-bezier(.25, .8, .25, 1);
+  --ws-dur-fast: 100ms;   /* hovers, bg fades            */
+  --ws-dur-base: 150ms;   /* dropdowns, presses          */
+  --ws-dur-collapse: 200ms; /* grid-rows collapses       */
+  --ws-dur-slow: 300ms;   /* sidebar drawer, progress    */
+
+  /* type ramp — 12/13/15/17/22/28 (≈×1.15 modular steps), base 13px/1.5.
+     FLOOR = 12px (ISO 9241-303 legibility ≈ 2.3° at 55cm). --ws-fs-11 kept
+     as the micro-label token NAME but raised to the floor: uppercase
+     12px/600 labels keep their hierarchy without sub-floor text. */
+  --ws-fs-11: 12px;  --ws-fs-12: 12px;  --ws-fs-13: 13px;
+  --ws-fs-14: 14px;  --ws-fs-code: 14px;  /* code = reading content (ISO 9241-303); VS Code/GitHub default */  --ws-fs-15: 15px;  --ws-fs-16: 16px;  --ws-fs-17: 17px;  --ws-fs-28: 28px;  --ws-fs-22: 22px;
+  --ws-font-ui: 'Switzer', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --ws-font-mono: 'Geist Mono Variable', 'Geist Mono', ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* z-layers */
+  --ws-z-sidebar: 40;
+  --ws-z-dock: 45;
+  --ws-z-topnav: 50;
+  --ws-z-dropdown: 100;
+  --ws-z-modal: 200;
+  --ws-z-toast: 300;
+
+  /* layout metrics (the mockup's exact numbers) */
+  --ws-sidebar-w: 260px;
+  --ws-rail-w: 160px;
+  --ws-topnav-h: 48px;
+  --ws-row-h: 38px;
+  --ws-row-h-head: 40px;
+  --ws-canvas-max: 720px;
+  --ws-input-max: 720px;
+}
+
+.app-dark {
+  --ws-bg: #0c0d0f;
+  --ws-surface: #17181c;
+  --ws-surface-50: #121316;
+  --ws-surface-100: #1f2024;
+  --ws-surface-150: #26272b;
+  --ws-surface-200: #27282d;
+  --ws-code-bg: #0f1013;
+  --ws-code-key: #b9bac2;
+
+  --ws-border: #27282d;
+  --ws-ink: #ececee;
+  --ws-muted: #9a9ba4;
+  --ws-faint: #6e7480;   /* ≥3:1 on --ws-surface (1.4.11) */
+
+  --ws-primary: #a78bfa;
+  --ws-primary-hover: #c4b5fd;
+  --ws-primary-light: #2e1065;
+  --ws-on-primary: #17181c;
+
+  --ws-error: #f87171;
+
+  --ws-shadow: 0 10px 25px -5px rgba(0, 0, 0, .3), 0 8px 10px -6px rgba(0, 0, 0, .3);
+  --ws-shadow-1: 0 1px 2px rgba(0, 0, 0, .4);
+  --ws-shadow-menu: 0 10px 30px rgba(0, 0, 0, .5);
+  --ws-shadow-modal: 0 20px 40px rgba(0, 0, 0, .55);
+}
+
+/* ── Legacy aliases ──────────────────────────────────────────────────────
+   Pre-redesign components (the tcg tool group, composer/sidebars pilots)
+   reference the phase-1 token names. They are all scheduled for rebuild
+   onto this system; the aliases keep them rendering until then. New code
+   must use the canonical names only. */
+:root {
+  --ws-hairline: var(--ws-border);
+  --ws-accent: var(--ws-primary);
+  --ws-accent-hover: var(--ws-primary-hover);
+  --ws-accent-tint: var(--ws-primary-light);
+}

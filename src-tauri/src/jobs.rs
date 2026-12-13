@@ -1,0 +1,606 @@
+//! Background jobs: start a command, come back for its output later.
+//!
+//! Why this exists: a four-minute test suite forced the agent to sit and wait,
+//! burning a full turn on nothing, and a command that outlived the shell timeout
+//! was killed outright — losing work that was almost done. A job detaches the
+//! process, writes its output where it can be read in pieces, and lets the model
+//! carry on with something else.
+//!
+//! Design constraints, all learned from what breaks in practice:
+//!
+//! * Output goes to a FILE, not memory. A job may run longer than the app and
+//!   may produce more than we would ever hold; the file is also what makes
+//!   `job_output` able to page from an offset instead of re-reading everything.
+//! * The registry is BOUNDED. An agent that starts job after job would otherwise
+//!   accumulate processes and files until the machine dies. Oldest finished jobs
+//!   are reaped first.
+//! * A job never blocks the caller. `start` returns as soon as the process is
+//!   spawned.
+
+use crate::error::{error, Result};
+use tokio_util::sync::CancellationToken;
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+
+/// How many jobs may exist at once. Beyond this, finished jobs are reaped
+/// oldest-first; if none are finished, the call is refused rather than silently
+/// leaving the process running untracked.
+const MAX_JOBS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobStatus {
+    Running,
+    Exited(i32),
+    Failed,
+    Killed,
+}
+
+impl JobStatus {
+    pub fn is_running(self) -> bool {
+        matches!(self, JobStatus::Running)
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            JobStatus::Running => "running".into(),
+            JobStatus::Exited(0) => "exited 0".into(),
+            JobStatus::Exited(code) => format!("exited {code}"),
+            JobStatus::Failed => "failed to start".into(),
+            JobStatus::Killed => "killed".into(),
+        }
+    }
+}
+
+struct Job {
+    id: String,
+    command: String,
+    output: PathBuf,
+    /// Which chat started this job. A completion is delivered to THAT chat:
+    /// into its live run if one exists, otherwise as a new turn.
+    chat_id: String,
+    notified: bool,
+    started: Instant,
+    status: JobStatus,
+    child: Option<std::process::Child>,
+    pid: Option<u32>,
+}
+
+/// One job as reported to the model.
+pub struct JobView {
+    pub id: String,
+    pub command: String,
+    pub status: String,
+    pub running_for: Duration,
+}
+
+/// Where a settled job's `(chat_id, summary)` is sent.
+pub type CompletionHandler = tokio::sync::mpsc::UnboundedSender<(String, String)>;
+
+pub struct JobRegistry {
+    jobs: Mutex<Vec<Job>>,
+    dir: PathBuf,
+    counter: Mutex<u64>,
+    /// Called when a job settles: `(chat_id, summary)`. The HOST decides what
+    /// that means — deliver into the live run, or start a new turn. The
+    /// registry must not know about runs.
+    completion: Mutex<Option<CompletionHandler>>,
+}
+
+impl JobRegistry {
+    pub fn new(dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| error(format!("creating job directory {}: {e}", dir.display())))?;
+        Ok(Self {
+            jobs: Mutex::new(Vec::new()),
+            dir,
+            counter: Mutex::new(0),
+            completion: Mutex::new(None),
+        })
+    }
+
+    /// Start a command in the background, returning its id immediately.
+    pub fn start(&self, command: &str, cwd: &Path) -> Result<String> {
+        self.start_for_chat("", command, cwd)
+    }
+
+    /// Start a job owned by @chat_id, so its completion can be routed back.
+    pub fn start_for_chat(&self, chat_id: &str, command: &str, cwd: &Path) -> Result<String> {
+        let id = {
+            let mut counter = self
+                .counter
+                .lock()
+                .map_err(|_| error("job counter poisoned"))?;
+            *counter += 1;
+            format!("job-{}", *counter)
+        };
+        let output = self.dir.join(format!("{id}.log"));
+
+        {
+            let mut jobs = self.jobs.lock().map_err(|_| error("job registry poisoned"))?;
+            Self::make_room(&mut jobs)?;
+        }
+
+        let file = std::fs::File::create(&output)
+            .map_err(|e| error(format!("creating job log {}: {e}", output.display())))?;
+        let file_err = file
+            .try_clone()
+            .map_err(|e| error(format!("duplicating job log handle: {e}")))?;
+
+        // The shell is per platform: `cmd.exe` does not exist on Linux, and a
+        // benchmark container is Linux. Hardcoding it made the whole crate
+        // Windows-only without anyone noticing, because the only build ever
+        // tried was on Windows.
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("cmd");
+            cmd.raw_arg("/C").raw_arg(command);
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(command);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.as_std_mut().process_group(0);
+            }
+            cmd
+        };
+        crate::sandbox::scrub_environment(
+            &mut cmd,
+            crate::sandbox::SandboxPolicy::WorkspaceWrite,
+        );
+        cmd.current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::from(file_err))
+            .kill_on_drop(false);
+
+        let child = cmd
+            .as_std_mut()
+            .spawn()
+            .map_err(|e| error(format!("starting background job: {e}")))?;
+        let pid = Some(child.id());
+
+        let mut jobs = self.jobs.lock().map_err(|_| error("job registry poisoned"))?;
+        jobs.push(Job {
+            id: id.clone(),
+            command: command.to_owned(),
+            output,
+            started: Instant::now(),
+            status: JobStatus::Running,
+            child: Some(child),
+            chat_id: chat_id.to_owned(),
+            notified: false,
+            pid,
+        });
+        Ok(id)
+    }
+
+    /// Install the host's completion handler. Idempotent.
+    pub fn on_completion(&self, handler: CompletionHandler) {
+        if let Ok(mut slot) = self.completion.lock() {
+            *slot = Some(handler);
+        }
+    }
+
+    /// Hand back the installed sender so a supervisor can be restarted.
+    pub fn completion_sender(&self) -> Option<CompletionHandler> {
+        self.completion.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// A one-line completion notice, for any job that just settled.
+    ///
+    /// Called from `list()` after polling, so every path that observes a job —
+    /// a wait, a snapshot, job_list — also delivers the notification. The
+    /// `notified` flag stops the same completion being announced twice.
+    fn announce_settled(&self, jobs: &mut [Job]) {
+        let handler = match self.completion.lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => None,
+        };
+        let Some(handler) = handler else { return };
+        for job in jobs.iter_mut() {
+            if job.notified || job.status.is_running() {
+                continue;
+            }
+            job.notified = true;
+            // A closed receiver means no supervisor is running (headless bench);
+            // the completion is still marked notified so it is not re-sent.
+            let _ = handler.send((
+                job.chat_id.clone(),
+                format!(
+                    "Background job {} finished: [{}] `{}`. Read it with job_output (use an offset for more).",
+                    job.id,
+                    job.status.label(),
+                    job.command.chars().take(120).collect::<String>()
+                ),
+            ));
+        }
+    }
+
+    /// Reap finished jobs only when we are at capacity, oldest first.
+    fn make_room(jobs: &mut Vec<Job>) -> Result<()> {
+        if jobs.len() < MAX_JOBS {
+            return Ok(());
+        }
+        // Refresh status so a finished job is recognised as finished.
+        for job in jobs.iter_mut() {
+            job.poll();
+        }
+        while jobs.len() >= MAX_JOBS {
+            let finished = jobs.iter().position(|job| !job.status.is_running());
+            match finished {
+                Some(index) => {
+                    jobs.remove(index);
+                }
+                None => {
+                    return Err(error(format!(
+                        "all {MAX_JOBS} job slots are occupied by running processes; \
+                         stop one with job_kill before starting another"
+                    )))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Block until any running job settles, or the cap elapses.
+    ///
+    /// This is the omp-style wait: it does NOT take a timeout the MODEL supplies,
+    /// because a caller cannot know how long a build takes. It polls the
+    /// registry and returns as soon as something finishes — usually far sooner
+    /// than any guess — and reports what is still running if nothing has.
+    ///
+    /// `cap` is a safety bound, not a prediction. Polling at 250 ms costs
+    /// nothing measurable and keeps the implementation free of per-job watcher
+    /// tasks.
+    pub fn wait_for_change(
+        &self,
+        since: &[(String, String)],
+        cap: Duration,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Vec<JobView>> {
+        let deadline = Instant::now() + cap;
+        loop {
+            let current = self.list();
+            // A job that changed state, or disappeared, is worth returning for.
+            let changed = current.iter().any(|view| {
+                let before = since.iter().find(|(id, _)| *id == view.id);
+                match before {
+                    Some((_, status)) => *status != view.status,
+                    None => true,
+                }
+            });
+            if changed || Instant::now() >= deadline {
+                return Ok(current);
+            }
+            if cancellation.is_some_and(|token| token.is_cancelled()) {
+                return Ok(current);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Poll every job and announce the ones that settled.
+    ///
+    /// `list()` does this on the pull path, but a *pull* path cannot detect a
+    /// completion when nobody is pulling — which is exactly the case once a
+    /// turn ends. The job supervisor calls this on a timer so a finish is
+    /// noticed with no observer present.
+    pub fn tick(&self) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            for job in jobs.iter_mut() {
+                job.poll();
+            }
+            self.announce_settled(&mut jobs);
+        }
+    }
+
+    pub fn list(&self) -> Vec<JobView> {
+        // Poll + announce before building the view. `list` is the chokepoint
+        // every observer passes through (wait, job_list, wait_for_change), so
+        // announcing here means a completion is never missed.
+        {
+            if let Ok(mut jobs) = self.jobs.lock() {
+                for job in jobs.iter_mut() {
+                    job.poll();
+                }
+                self.announce_settled(&mut jobs);
+            }
+        }
+        self.view()
+    }
+
+    fn view(&self) -> Vec<JobView> {
+        let Ok(mut jobs) = self.jobs.lock() else {
+            return Vec::new();
+        };
+        for job in jobs.iter_mut() {
+            job.poll();
+        }
+        jobs.iter()
+            .map(|job| JobView {
+                id: job.id.clone(),
+                command: job.command.clone(),
+                status: job.status.label(),
+                running_for: job.started.elapsed(),
+            })
+            .collect()
+    }
+
+    /// Read a slice of a job's output, so a long log is readable in pieces.
+    pub fn output(&self, id: &str, offset: u64, limit: usize) -> Result<(String, JobStatus, u64)> {
+        let mut jobs = self.jobs.lock().map_err(|_| error("job registry poisoned"))?;
+        let job = jobs
+            .iter_mut()
+            .find(|job| job.id == id)
+            .ok_or_else(|| error(format!("unknown job: {id}. Use job_list to see active jobs.")))?;
+        job.poll();
+        let text = job.read_slice(offset, limit)?;
+        let total = std::fs::metadata(&job.output).map(|m| m.len()).unwrap_or(0);
+        Ok((text, job.status, total))
+    }
+
+    pub fn kill(&self, id: &str) -> Result<JobStatus> {
+        let mut jobs = self.jobs.lock().map_err(|_| error("job registry poisoned"))?;
+        let job = jobs
+            .iter_mut()
+            .find(|job| job.id == id)
+            .ok_or_else(|| error(format!("unknown job: {id}")))?;
+        job.poll();
+        if job.status.is_running() {
+            if let Some(pid) = job.pid {
+                // Kill the tree: a shell job usually has children, and killing
+                // only the parent leaves an orphaned compiler running.
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                #[cfg(not(windows))]
+                {
+                    let pgid = format!("-{pid}");
+                    let group_killed = std::process::Command::new("kill")
+                        .args(["-9", "--", &pgid])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if !group_killed {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-9", "--", &pid.to_string()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+            job.status = JobStatus::Killed;
+        }
+        Ok(job.status)
+    }
+
+    /// Every log this registry owns, for cleanup at shutdown.
+    pub fn log_paths(&self) -> Vec<PathBuf> {
+        self.jobs
+            .lock()
+            .map(|jobs| jobs.iter().map(|job| job.output.clone()).collect())
+            .unwrap_or_default()
+    }
+}
+
+impl Job {
+    /// Refresh status from the OS. Cheap: `try_wait` does not block.
+    fn poll(&mut self) {
+        if !self.status.is_running() {
+            return;
+        }
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        match child.try_wait() {
+            Ok(Some(exit)) => {
+                self.status = match exit.code() {
+                    Some(code) => JobStatus::Exited(code),
+                    // No code means it died on a signal.
+                    None => JobStatus::Killed,
+                };
+                self.child = None;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.status = JobStatus::Failed;
+                self.child = None;
+            }
+        }
+    }
+
+    fn read_slice(&self, offset: u64, limit: usize) -> Result<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&self.output)
+            .map_err(|e| error(format!("reading job output: {e}")))?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if offset >= len {
+            return Ok(String::new());
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| error(format!("seeking job output: {e}")))?;
+        let take = limit.min((len - offset) as usize);
+        let mut buffer = vec![0u8; take];
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| error(format!("reading job output: {e}")))?;
+        buffer.truncate(read);
+        Ok(String::from_utf8_lossy(&buffer).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry() -> (JobRegistry, tempfile::TempDir) {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = JobRegistry::new(temp.path().join("jobs")).unwrap();
+        (registry, temp)
+    }
+
+    fn wait_for_exit(registry: &JobRegistry, id: &str) -> JobStatus {
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(25));
+            let (_, status, _) = registry.output(id, 0, 10).unwrap();
+            if !status.is_running() {
+                return status;
+            }
+        }
+        panic!("job {id} did not finish");
+    }
+
+    /// A finished job's output is readable, and the exit code is reported.
+    #[test]
+    fn a_job_runs_and_reports_its_output() {
+        let (registry, _temp) = registry();
+        let cwd = std::env::temp_dir();
+        let id = registry.start("echo job-says-hello", &cwd).unwrap();
+        let status = wait_for_exit(&registry, &id);
+        assert_eq!(status, JobStatus::Exited(0));
+
+        let (text, _, total) = registry.output(&id, 0, 4096).unwrap();
+        assert!(text.contains("job-says-hello"), "{text:?}");
+        assert!(total > 0);
+    }
+
+    /// A non-zero exit is reported as that code, not as a failure to start.
+    #[test]
+    fn a_failing_job_reports_its_code() {
+        let (registry, _temp) = registry();
+        let id = registry.start("exit 7", &std::env::temp_dir()).unwrap();
+        assert_eq!(wait_for_exit(&registry, &id), JobStatus::Exited(7));
+    }
+
+    /// Output is readable in slices, so a huge log can be paged.
+    #[test]
+    fn output_can_be_read_from_an_offset() {
+        let (registry, _temp) = registry();
+        let id = registry
+            .start("echo aaaaaaaaaa && echo bbbbbbbbbb", &std::env::temp_dir())
+            .unwrap();
+        wait_for_exit(&registry, &id);
+
+        let (head, _, _) = registry.output(&id, 0, 5).unwrap();
+        assert_eq!(head.len(), 5, "{head:?}");
+        let (tail, _, _) = registry.output(&id, 5, 100).unwrap();
+        assert!(!tail.is_empty());
+        assert_ne!(head, tail);
+    }
+
+    /// Starting beyond capacity is refused rather than silently dropping a job.
+    #[test]
+    fn the_registry_refuses_to_exceed_its_slots() {
+        let (registry, _temp) = registry();
+        let cwd = std::env::temp_dir();
+        let mut ids = Vec::new();
+        #[cfg(windows)]
+        let sleep_cmd = "ping -n 30 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let sleep_cmd = "sleep 30";
+        for _ in 0..MAX_JOBS {
+            ids.push(registry.start(sleep_cmd, &cwd).unwrap());
+        }
+        let refused = registry.start("echo one-too-many", &cwd);
+        assert!(
+            refused.is_err(),
+            "a full registry must refuse instead of leaking a process"
+        );
+        for id in ids {
+            let _ = registry.kill(&id);
+        }
+    }
+
+    /// A completion reaches the handler even when NOBODY polls.
+    ///
+    /// The bug this covers: `list()` was the only place that detected a
+    /// settled job, so once a turn ended and stopped calling into the
+    /// registry, a job finishing afterwards was never noticed at all — no
+    /// notification, no wake, nothing.
+    #[test]
+    fn a_completion_is_announced_without_an_observer() {
+        let (registry, _temp) = registry();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        registry.on_completion(tx);
+        registry
+            .start_for_chat("chat-7", "echo auto-notify", &std::env::temp_dir())
+            .unwrap();
+
+        // Exactly what the supervisor's reaper does, with no `list()` anywhere.
+        let mut received = None;
+        for _ in 0..100 {
+            registry.tick();
+            if let Ok((chat_id, summary)) = rx.try_recv() {
+                received = Some((chat_id, summary));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (chat_id, summary) = received.expect("a settled job must announce itself unpolled");
+        assert_eq!(chat_id, "chat-7", "the notice belongs to the chat that started it");
+        assert!(summary.contains("finished"), "{summary}");
+    }
+
+    /// One completion is announced once, however often the registry ticks.
+    #[test]
+    fn a_completion_is_announced_only_once() {
+        let (registry, _temp) = registry();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        registry.on_completion(tx);
+        registry
+            .start_for_chat("chat-1", "echo once", &std::env::temp_dir())
+            .unwrap();
+
+        let mut count = 0;
+        for _ in 0..60 {
+            registry.tick();
+            while rx.try_recv().is_ok() {
+                count += 1;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(count, 1, "a re-notified job would wake the chat repeatedly");
+    }
+
+    /// Killing stops the job and says so.
+    #[test]
+    fn kill_stops_a_running_job() {
+        let (registry, _temp) = registry();
+        #[cfg(windows)]
+        let sleep_cmd = "ping -n 30 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let sleep_cmd = "sleep 30";
+        let id = registry
+            .start(sleep_cmd, &std::env::temp_dir())
+            .unwrap();
+        assert_eq!(registry.kill(&id).unwrap(), JobStatus::Killed);
+        let (_, status, _) = registry.output(&id, 0, 10).unwrap();
+        assert!(!status.is_running());
+    }
+
+    /// An unknown id is a clear error, not a panic or an empty string.
+    #[test]
+    fn an_unknown_job_is_an_error() {
+        let (registry, _temp) = registry();
+        assert!(registry.output("job-999", 0, 10).is_err());
+        assert!(registry.kill("job-999").is_err());
+    }
+}

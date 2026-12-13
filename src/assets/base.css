@@ -1,0 +1,139 @@
+/* ── Workspace base: the one entry for the design system's global layer ──
+   Order matters: tokens → fonts → base → primitives' own scoped styles. */
+@import './tokens.css';
+@import '@fontsource-variable/geist-mono';
+@import './switzer.css';
+
+/* ── Element defaults (the mockup's body + focus discipline) ── */
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--ws-bg);
+  color: var(--ws-ink);
+  font-family: var(--ws-font-ui);
+  font-size: var(--ws-fs-13);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+b, strong { font-weight: 600; }
+
+:focus-visible {
+  outline: 2px solid var(--ws-primary);
+  outline-offset: 2px;
+}
+
+/* ── Motion utilities (the mockup's exact curves) ── */
+.ws-press { transition: transform var(--ws-dur-fast) var(--ws-ease-press); }
+.ws-press:active { transform: scale(.985); }
+.ws-lift:hover { transform: scale(1.05); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .ws-spin { animation-duration: 2s !important; }
+}
+
+/* ── Spinner (the single loading glyph; UiSpinner supersedes) ── */
+.ws-spin { animation: wsSpin .8s linear infinite; }
+@keyframes wsSpin { to { transform: rotate(360deg); } }
+
+/* ── Shared micro-label (11px/500/uppercase/05em — .sec-title, .label) ── */
+.ws-microlabel {
+  font-size: var(--ws-fs-11);
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  color: var(--ws-muted);
+}
+
+/* ── Collapse primitive (grid-rows trick; the demo's exact 200ms) ── */
+.ws-collapse { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--ws-dur-collapse) var(--ws-ease-out); }
+.ws-collapse[data-open='true'] { grid-template-rows: 1fr; }
+.ws-collapse > .ws-collapse-inner { min-height: 0; overflow: hidden; }
+
+/* Chevron that rotates 90° when its row opens (mockup: right-pointing) */
+.ws-chev { transition: transform var(--ws-dur-base) ease; }
+.ws-chev[data-open='true'], .ws-chev.open { transform: rotate(90deg); }
+
+/* ── Native title tooltip is the system tooltip (mockup: title attr) ── */
+
+/* ── Scrollbars: hidden by default (chat product call), thin in code/data ── */
+/* Scrollbar affordance: the thumb is a GHOST, not a text element — it must
+   read quieter than the content. --ws-muted (#6b6b75, 4.9:1) drew a dark
+   pill on light surfaces. --ws-faint is the designed
+   non-text tone (~3:1, 1.4.11-legal for UI parts). */
+.ws-scroll-thin { scrollbar-width: thin; scrollbar-color: var(--ws-faint) transparent; }
+.ws-scroll-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+.ws-scroll-thin::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--ws-faint) 55%, transparent); border-radius: 4px; }
+.ws-scroll-thin::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--ws-faint) 80%, transparent); }
+
+/* ── Syntax classes shared by every code surface (mockup's pre span set) ── */
+.ws-tok-k { color: var(--ws-code-key); font-weight: 500; }
+.ws-tok-s { color: var(--ws-primary); }
+.ws-tok-c { color: var(--ws-muted); font-style: italic; }
+.ws-tok-e { color: var(--ws-error); }
+.ws-tok-m { color: var(--ws-muted); }
+
+/* ── Truncation helper ── */
+.ws-truncate { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ════════ Tree rows (shared) ════════════════════════════════════════════
+   ONE tree anatomy for every tree in the app: the Workspace file tree and the
+   project/session tree in the sidebar. They were written separately and drifted
+   (34px rows here, 22px-there-but-40px-when-narrow); a single definition means
+   a new tree cannot invent its own rhythm.
+
+   Depth is expressed by the caller via paddingLeft (8 + depth*16), matching
+   what FilePanel has always done. */
+.aj-tree-row {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 34px; padding: 4px 8px; border-radius: var(--ws-radius-md);
+  cursor: pointer; user-select: none;
+  font-size: var(--ws-fs-13); color: var(--ws-muted);
+  transition: background var(--ws-dur-fast) ease;
+}
+.aj-tree-row:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
+.aj-tree-row.aj-tree-row--active { background: var(--ws-surface-100); color: var(--ws-ink); font-weight: 500; }
+/* Adjacent active rows (a folder AND its open session) would fuse into one
+   block; a 2px gap keeps them legible as two. */
+.aj-tree-row + .aj-tree-row.aj-tree-row--active { margin-top: 2px; }
+.aj-tree-row:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: -2px; }
+
+/* Chevron: rotates in place, no icon swap, so the row never reflows. */
+.aj-tree-chev {
+  flex: none; color: var(--ws-muted);
+  transition: transform var(--ws-dur-fast) ease;
+  transform-origin: 50% 50%;
+}
+/* Closed by default (points right); open rotates to point down. */
+.aj-tree-chev { transform: rotate(0deg); }
+.aj-tree-chev[data-open="true"] { transform: rotate(90deg); }
+.aj-tree-slot { width: 10px; flex: none; }
+.aj-tree-name {
+  flex: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.aj-tree-row .aj-tree-kebab {
+  flex: none; width: 22px; height: 22px; min-height: 0;
+  display: grid; place-items: center;
+  border: 0; border-radius: var(--ws-radius-sm); background: none;
+  color: var(--ws-muted); cursor: pointer;
+  opacity: 0; transition: opacity .12s ease, background var(--ws-dur-fast) ease;
+}
+.aj-tree-row:hover .aj-tree-kebab,
+.aj-tree-row:focus-within .aj-tree-kebab,
+.aj-tree-row.aj-tree-row--active .aj-tree-kebab { opacity: 1; }
+.aj-tree-row .aj-tree-kebab:hover { background: var(--ws-surface-150); color: var(--ws-ink); }

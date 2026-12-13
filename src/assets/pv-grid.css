@@ -1,0 +1,126 @@
+/* ════════ CsvGrid — native-PrimeVue table look (Aura semantics) ════════
+   Styled to match what a v5-styled DataTable renders with our AjelixPreset:
+   surface tokens for chrome, content border color for hairlines, primary
+   color for sort affordances. Values reference the preset's actual surface
+   ramp (0/100/200) + primary-500 (#715cf7) so light/dark theme switches
+   keep working when a dark selector lands.
+
+   Native DataTable (Aura) anatomy:
+     header cell:  background surface-100-e (gray-50), text surface-600,
+                   border-bottom surface-200, 12px semibold
+     body cell:    surface-0 bg, text surface-700, border-bottom surface-200
+     row hover:    surface-100 (light gray wash)
+     sorted icon:  primary-500; sorted column text: primary-600
+     radius:       8px (p-component radius-md), focus ringprimary-300
+     paddings:     .5rem .75rem rows, .5rem .75rem headers (compact table)
+*/
+.pv-grid {
+  border: 1px solid var(--p-content-border-color, rgba(17, 24, 39, 0.10));
+  border-radius: var(--p-content-border-radius, 8px);
+  overflow: hidden;                      /* clip cells to the radius */
+  font-size: var(--ws-fs-13);
+  background: var(--p-content-background, #fff);
+  color: var(--p-text-color, var(--ws-ink));
+}
+.pv-grid table, .pv-grid .pv-grid-table { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: auto; }
+
+.pv-grid table thead th, .pv-grid .pv-grid-table thead th {
+  position: sticky; top: 0; z-index: 1;
+  background: var(--p-surface-100, #f4f4f5);
+  color: var(--p-text-muted-color, var(--ws-muted));
+  font-size: var(--ws-fs-12); font-weight: 600; text-align: left;
+  padding: .5rem .75rem;
+  border-bottom: 1px solid var(--p-content-border-color, #e5e7eb);
+  white-space: nowrap; max-width: 280px;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.pv-grid thead th:hover { color: var(--p-text-color, var(--ws-ink)); }
+.pv-grid th.pv-th-sorted {
+  color: var(--p-primary-color, #715cf7);
+}
+.pv-grid th.pv-th-sorted .sort-glyph { color: var(--p-primary-color, #715cf7); }
+
+.pv-grid td {
+  padding: .5rem .75rem; color: var(--p-text-color, var(--ws-ink));
+  background: var(--p-content-background, #fff);
+  border-bottom: 1px solid var(--p-surface-200, #e4e4e7);
+  max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pv-grid tbody tr:last-child td { border-bottom: 0; }   /* panel footer seam */
+.pv-grid tbody tr:hover td { background: var(--p-surface-100, #f4f4f5); }
+
+/* focus-visible for keyboard sort activation (native DataTable a11y parity) */
+.pv-grid th:focus-visible {
+  outline: none; box-shadow: inset 0 0 0 1.5px var(--p-primary-300, #c4b5fd);
+  border-radius: 2px;
+}
+
+.pv-grid-th-btn {
+  all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: .35rem;
+  width: 100%; height: 100%;
+  font: inherit; color: inherit; box-sizing: border-box;
+}
+.pv-grid-th-btn .sort-glyph { width: 12px; height: 12px; opacity: 0; transition: opacity .12s; }
+.pv-grid th:hover .sort-glyph { opacity: .75; }
+.pv-grid th.pv-th-sorted .sort-glyph, .pv-grid th.pv-th-sorted:hover .sort-glyph { opacity: 1; }
+
+/* pager — PrimeVue Paginator v5 anatomy (rounded chips, selected = primary) */
+.pv-pager {
+  display: flex; align-items: center; justify-content: flex-end; gap: .25rem;
+  padding: .5rem .75rem; border-top: 1px solid var(--p-content-border-color, #e5e7eb);
+  background: var(--p-content-background, #fff);
+  font-size: var(--ws-fs-12); color: var(--p-text-muted-color, var(--ws-muted));
+}
+.pv-pager-btn {
+  min-width: 1.85rem; height: 1.85rem; border-radius: var(--p-content-border-radius, 8px);
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--p-text-muted-color, var(--ws-muted));
+  background: transparent; border: 0; cursor: pointer;
+  transition: background-color .12s, color .12s;
+}
+.pv-pager-btn:hover:not(:disabled) { background: var(--p-surface-100, #f4f4f5); color: var(--p-text-color); }
+.pv-pager-btn:disabled { opacity: .4; cursor: default; }
+.pv-pager-btn.pv-page-active {
+  background: var(--p-highlight-bg, rgba(113, 92, 247, 0.08));
+  color: var(--p-primary-color, #715cf7);
+  font-weight: 600;
+}
+.pv-pager-info { margin-right: auto; font-variant-numeric: tabular-nums; }
+.pv-page-size {
+  height: 1.85rem; font-size: var(--ws-fs-12); color: var(--p-text-color);
+  border: 1px solid var(--p-content-border-color, #e5e7eb);
+  border-radius: var(--p-content-border-radius, 8px); background: var(--p-content-background, #fff);
+  padding: 0 .4rem; cursor: pointer;
+}
+
+/* page-size trigger styled like PrimeVue's Select (native look) */
+.pv-size-btn {
+  width: auto; height: 1.85rem; padding-inline: .55rem; gap: .35rem;
+  border: 1px solid var(--p-content-border-color, #e5e7eb);
+  border-radius: var(--p-content-border-radius, 8px);
+  background: var(--p-content-background, #fff);
+  font-size: var(--ws-fs-12); color: var(--p-text-color, var(--ws-ink));
+}
+.pv-size-btn.pv-size-open { border-color: var(--p-primary-300, #c4b5fd); box-shadow: 0 0 0 3px rgba(113, 92, 247, 0.08); }
+.pv-size-menu {
+  min-width: 132px;
+  padding: 5px;
+  border-radius: var(--ws-radius-xl);
+  border: 1px solid var(--ws-border);
+  box-shadow: var(--ws-shadow);
+  background: var(--ws-surface);
+}
+.pv-size-menu .aj-menu-item {
+  padding: .5rem .6rem;
+  border-radius: var(--ws-radius-lg);
+  color: var(--ws-ink);
+  background: transparent;
+  border: 0;
+  width: 100%;
+  text-align: left;
+}
+.pv-size-menu .aj-menu-item { padding: .45rem .6rem; border-radius: var(--ws-radius-lg); }
+.pv-size-menu .aj-menu-item:hover { background: var(--ws-surface-50); }
+.pv-pop-enter-active { transition: opacity .12s, transform .12s cubic-bezier(.25,.8,.25,1); }
+.pv-pop-leave-active { transition: opacity .1s; }
+.pv-pop-enter-from, .pv-pop-leave-to { opacity: 0; transform: translateY(-4px) scale(.98); }
