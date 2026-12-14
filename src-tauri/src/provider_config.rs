@@ -172,7 +172,7 @@ pub fn normalize_base_url(raw: &str) -> Result<String> {
     }
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
         error(
-            "provider base URL must be a valid URL (e.g. http://localhost:11434/v1 or https://openrouter.ai/api/v1)",
+            "provider base URL must be a valid URL (e.g. http://localhost:11434/v1 or https://api.example.com/v1)",
         )
     })?;
     match parsed.scheme() {

@@ -19,7 +19,7 @@ What you expected to happen.
 ## Environment
 - **OS:** Windows / macOS / Linux (version)
 - **AjelixCode version:**
-- **Model backend:** Ajelix Cloud / Ollama / LM Studio / vLLM / llama.cpp / OpenRouter / Custom
+- **Model backend:** Ajelix Cloud / Ollama / LM Studio / vLLM / llama.cpp / Custom
 - **Model ID:**
 
 ## Logs / Screenshots

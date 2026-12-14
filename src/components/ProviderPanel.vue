@@ -29,7 +29,6 @@ const PRESETS = [
   { id: 'lmstudio', label: 'LM Studio', baseUrl: 'http://localhost:1234/v1', defaultModel: '', needsKey: false },
   { id: 'vllm', label: 'vLLM', baseUrl: 'http://localhost:8000/v1', defaultModel: '', needsKey: false },
   { id: 'llamacpp', label: 'llama.cpp', baseUrl: 'http://localhost:8080/v1', defaultModel: '', needsKey: false },
-  { id: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', defaultModel: '', needsKey: true },
   { id: 'custom', label: 'Custom', baseUrl: '', defaultModel: '', needsKey: true },
 ];
 
@@ -406,7 +405,7 @@ async function signOutCloud() {
         </div>
       </div>
       <p v-else-if="!editorOpen" class="prov-empty">
-        No custom providers yet. Add Ollama, LM Studio, vLLM, llama.cpp, OpenRouter, or any OpenAI-compatible endpoint to use its models in chats and agents.
+        No custom providers yet. Add Ollama, LM Studio, vLLM, llama.cpp, or any OpenAI-compatible endpoint to use its models in chats and agents.
       </p>
     </div>
   </component>

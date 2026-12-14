@@ -13,7 +13,7 @@ npm install
 npm run ajelix dev
 ```
 
-You can test with an **Ajelix account**, **OpenRouter**, or a local server (**Ollama**, **LM Studio**, **vLLM**, **llama.cpp**) in **Settings → Models** (`Ctrl+,`).
+You can test with an **Ajelix account**, a local server (**Ollama**, **LM Studio**, **vLLM**, **llama.cpp**), or any OpenAI-compatible API in **Settings → Models** (`Ctrl+,`).
 
 ## Running checks before opening a PR
 ```bash

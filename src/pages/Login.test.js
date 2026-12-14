@@ -109,15 +109,16 @@ describe('Login onboarding', () => {
     const localBtn = wrapper.findAll('button').find((b) => b.text().includes('Connect your own server'));
     await localBtn.trigger('click');
 
-    const orChip = wrapper.findAll('button').find((b) => b.text().trim() === 'OpenRouter');
-    await orChip.trigger('click');
+    const customChip = wrapper.findAll('button').find((b) => b.text().trim() === 'Custom');
+    await customChip.trigger('click');
+    await wrapper.find('#login-url').setValue('https://api.example.com/v1');
 
     const testBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Test');
     const connectBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Connect');
     expect(testBtn.attributes('disabled')).toBeDefined();
     expect(connectBtn.attributes('disabled')).toBeDefined();
 
-    await wrapper.find('#login-key').setValue('sk-or-test-key');
+    await wrapper.find('#login-key').setValue('sk-test-key');
     expect(testBtn.attributes('disabled')).toBeUndefined();
     expect(connectBtn.attributes('disabled')).toBeUndefined();
   });
