@@ -285,9 +285,26 @@ export function handleStreamEvent(draft, eventType, raw, effects = {}) {
     case 'tool_executing':
       if (!draft.currentPlaceholder.value) startStreamPlaceholder(draft);
       // Wire shape (verified by raw SSE capture): { toolCallId, tool, arguments }.
-      // Upgrade the matching tool_call_delta 'pending' slot in place when present
-      // (same tool still composing) so the row shows ONE card per call, not two.
+      // 1) Deduplicate by toolCallId: a mid-run stream replay/reconnect can
+      //    re-emit tool_executing for a call already on this placeholder —
+      //    update metadata in place without appending a second identical card.
+      // 2) Otherwise upgrade the matching tool_call_delta 'pending' slot in
+      //    place so the row shows ONE card per call, not two.
       if (draft.currentPlaceholder.value && parsed.tool) {
+        const existing = parsed.toolCallId
+          ? draft.currentPlaceholder.value.tools.find(x => x.id === parsed.toolCallId)
+          : null;
+        if (existing) {
+          existing.name = parsed.tool;
+          if (parsed.arguments != null) existing.arguments = parsed.arguments;
+          else if (parsed.args != null && existing.arguments == null) existing.arguments = parsed.args;
+          if (existing.status === 'pending') {
+            existing.status = 'executing';
+            existing.startedAt = existing.startedAt || Date.now();
+          }
+          draft.currentPlaceholder.value.generatingTool = null;
+          break;
+        }
         // Deltas arrive in wire order and so do executions — upgrade the
         // OLDEST pending slot whose name is known-and-matching, or (name
         // still generic from a bare delta) the first pending slot. The old

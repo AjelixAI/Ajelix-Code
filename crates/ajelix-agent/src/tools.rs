@@ -858,6 +858,9 @@ pub fn coerce_arguments_against_schema(schema: &Value, value: &mut Value) {
         let expected = schema_obj.get("type");
         let wants_array = expected.is_some_and(|t| schema_allows_type(t, "array"));
         let wants_object = expected.is_some_and(|t| schema_allows_type(t, "object"));
+        let wants_integer = expected.is_some_and(|t| schema_allows_type(t, "integer"));
+        let wants_number = expected.is_some_and(|t| schema_allows_type(t, "number"));
+        let wants_boolean = expected.is_some_and(|t| schema_allows_type(t, "boolean"));
         let wants_string = expected.is_some_and(|t| schema_allows_type(t, "string"));
         if !wants_string {
             if wants_array && trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -867,6 +870,22 @@ pub fn coerce_arguments_against_schema(schema: &Value, value: &mut Value) {
             } else if wants_object && trimmed.starts_with('{') && trimmed.ends_with('}') {
                 if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
                     *value = parsed;
+                }
+            } else if wants_integer {
+                if let Ok(n) = trimmed.parse::<i64>() {
+                    *value = Value::Number(n.into());
+                }
+            } else if wants_number {
+                if let Ok(f) = trimmed.parse::<f64>() {
+                    if let Some(n) = serde_json::Number::from_f64(f) {
+                        *value = Value::Number(n);
+                    }
+                }
+            } else if wants_boolean {
+                if trimmed.eq_ignore_ascii_case("true") {
+                    *value = Value::Bool(true);
+                } else if trimmed.eq_ignore_ascii_case("false") {
+                    *value = Value::Bool(false);
                 }
             }
         }
@@ -1644,6 +1663,38 @@ mod timeout_budget_tests {
 
         // Invalid non-JSON string must remain rejected.
         let mut bad = json!({ "questions": "not-json" });
+        super::coerce_arguments_against_schema(&schema, &mut bad);
+        assert!(super::validate_arguments_against_schema(&schema, &bad).is_err());
+    }
+
+    #[test]
+    fn coerces_stringified_integer_number_and_boolean_scalars() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "limit": { "type": "integer" },
+                "temperature": { "type": "number" },
+                "timeline": { "type": "boolean" },
+                "path": { "type": "string" }
+            },
+            "required": ["limit", "timeline", "path"]
+        });
+
+        let mut args = json!({
+            "limit": "80",
+            "temperature": "0.65",
+            "timeline": "true",
+            "path": "index.html"
+        });
+        super::coerce_arguments_against_schema(&schema, &mut args);
+        assert!(super::validate_arguments_against_schema(&schema, &args).is_ok());
+        assert_eq!(args["limit"], 80);
+        assert_eq!(args["temperature"], 0.65);
+        assert_eq!(args["timeline"], true);
+        assert_eq!(args["path"], "index.html");
+
+        // Non-numeric strings for integer fields must still fail validation.
+        let mut bad = json!({ "limit": "eighty", "timeline": "maybe", "path": "index.html" });
         super::coerce_arguments_against_schema(&schema, &mut bad);
         assert!(super::validate_arguments_against_schema(&schema, &bad).is_err());
     }

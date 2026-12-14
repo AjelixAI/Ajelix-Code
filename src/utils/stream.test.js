@@ -270,6 +270,17 @@ describe('stream reducer — tool card lifecycle', () => {
     expect(d.currentPlaceholder.value.tools).toHaveLength(1);
     expect(d.currentPlaceholder.value.tools[0]).toMatchObject({ id: 'tc-1', status: 'executing' });
   });
+
+  it('replayed tool_executing with the same toolCallId does not duplicate an existing card', () => {
+    const d = createStreamDraft();
+    handleStreamEvent(d, 'message_start', JSON.stringify({}));
+    handleStreamEvent(d, 'tool_executing', JSON.stringify({ toolCallId: 'tc-dup', tool: 'write_file', arguments: { path: 'index.html' } }));
+    handleStreamEvent(d, 'tool_complete', JSON.stringify({ toolCallId: 'tc-dup', result: 'Wrote index.html' }));
+    // Simulate mid-run replay re-emitting tool_executing for the same call
+    handleStreamEvent(d, 'tool_executing', JSON.stringify({ toolCallId: 'tc-dup', tool: 'write_file', arguments: { path: 'index.html' } }));
+    expect(d.currentPlaceholder.value.tools).toHaveLength(1);
+    expect(d.currentPlaceholder.value.tools[0]).toMatchObject({ id: 'tc-dup', status: 'completed', result: 'Wrote index.html' });
+  });
 });
 
 describe('stream reducer — run lifecycle events', () => {
