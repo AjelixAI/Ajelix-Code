@@ -1202,6 +1202,15 @@ use super::tools::*;
         };
         let prompt = build_system_prompt(std::path::Path::new("C:/w"), &definition, "");
 
+        // Windows verbatim prefixes (what fs::canonicalize returns) must never
+        // reach the model: it garbles `\\?\C:\x` into `\\?\root\c:\x`.
+        assert_eq!(crate::engine_host::prompt::clean_display_path(std::path::Path::new(r"\\?\C:\Users\artur\ws")), r"C:\Users\artur\ws");
+        assert_eq!(crate::engine_host::prompt::clean_display_path(std::path::Path::new(r"\\?\UNC\srv\share\ws")), r"\\srv\share\ws");
+        assert_eq!(crate::engine_host::prompt::clean_display_path(std::path::Path::new(r"C:\plain")), r"C:\plain");
+        let verbatim = build_system_prompt(std::path::Path::new(r"\\?\C:\Users\artur\ws"), &definition, "");
+        assert!(!verbatim.contains(r"\\?\"), "system prompt leaked a verbatim path prefix");
+        assert!(verbatim.contains(r"Workspace root: C:\Users\artur\ws."));
+
         // A concrete correct turn, not a description of one.
         assert!(prompt.contains("write_file {"), "needs a call exemplar");
         assert!(prompt.contains("\"path\""), "the exemplar must show JSON arguments");

@@ -2164,7 +2164,7 @@ impl AgentTool for SubagentTool {
             } else {
                 worktree_note = format!(
                     "\n\n[Isolated worktree changes at {}]\n{}",
-                    wt_path.display(),
+                    super::prompt::clean_display_path(&wt_path),
                     diff
                 );
             }

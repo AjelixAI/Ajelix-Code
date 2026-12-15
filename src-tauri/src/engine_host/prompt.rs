@@ -200,6 +200,23 @@ For slow commands (builds, full test suites, servers, downloads), use job_start 
 Delegate to a subagent only when a task is both self-contained and expensive (focused audit, scoped research, or isolated edits). Give it a complete, self-contained brief — it starts with a fresh context and sees only what you tell it."#
 }
 
+/// Render a path for the model WITHOUT Windows' verbatim prefix.
+///
+/// `fs::canonicalize` returns `\\?\C:\...` (or `\\?\UNC\server\share`) on
+/// Windows. Shown verbatim in the system prompt, small/local models garble it
+/// ("Workspace root: \\?\C:\x" -> `\\?\root\c:\x`) and then issue `cd /d` with
+/// that broken path, and `cmd.exe` rejects verbatim paths anyway.
+pub(super) fn clean_display_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
 pub(super) fn build_system_prompt(
     root: &std::path::Path,
     definition: &AgentDefinition,
@@ -232,7 +249,7 @@ Report what is true, not what is agreeable. If a plan or claim is wrong, say so 
 Before reporting a task as finished, re-read what was requested and verify every required file, field, or output shape was actually produced.\n\
 When earlier context has been compacted ([CONVERSATION SUMMARY] or [Archived tool output id=...]), use `recall` to recover exact details rather than guessing: pass `id` (with optional `around`), a multi-word `query`, or `timeline: true`.\n\
 If an output records a hash or checksum of another file you produced, write that file first and compute the hash last.\n",
-            root.display(),
+            clean_display_path(root),
             shell_guidance(),
             workflow_guidance()
         )
