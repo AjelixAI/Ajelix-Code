@@ -505,10 +505,10 @@ impl JobRegistry {
     /// Read a slice of a job's output, so a long log is readable in pieces.
     pub fn output(&self, id: &str, offset: u64, limit: usize) -> Result<(String, JobStatus, u64)> {
         let mut jobs = self.jobs.lock().map_err(|_| error("job registry poisoned"))?;
-        let job = jobs
-            .iter_mut()
-            .find(|job| job.id == id)
-            .ok_or_else(|| error(format!("unknown job: {id}. Use job_list to see active jobs.")))?;
+        let Some(pos) = jobs.iter().position(|job| job.id == id) else {
+            return Err(unknown_job_error(id, &jobs));
+        };
+        let job = &mut jobs[pos];
         job.poll();
         let text = job.read_slice(offset, limit)?;
         let total = std::fs::metadata(&job.output).map(|m| m.len()).unwrap_or(0);
@@ -517,10 +517,10 @@ impl JobRegistry {
 
     pub fn kill(&self, id: &str) -> Result<JobStatus> {
         let mut jobs = self.jobs.lock().map_err(|_| error("job registry poisoned"))?;
-        let job = jobs
-            .iter_mut()
-            .find(|job| job.id == id)
-            .ok_or_else(|| error(format!("unknown job: {id}")))?;
+        let Some(pos) = jobs.iter().position(|job| job.id == id) else {
+            return Err(unknown_job_error(id, &jobs));
+        };
+        let job = &mut jobs[pos];
         job.poll();
         if job.status.is_running() {
             if let Some(pid) = job.pid {
@@ -638,6 +638,20 @@ impl Job {
         buffer.truncate(read);
         Ok(String::from_utf8_lossy(&buffer).into_owned())
     }
+}
+
+fn unknown_job_error(id: &str, jobs: &[Job]) -> crate::error::AppError {
+    if jobs.is_empty() {
+        return error(format!(
+            "unknown job: {id}. No jobs are currently tracked in this session (jobs from before an app restart do not persist)."
+        ));
+    }
+    let summary = jobs
+        .iter()
+        .map(|j| format!("{} ({})", j.id, j.status.label()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    error(format!("unknown job: {id}. Known jobs: {summary}."))
 }
 
 #[cfg(test)]

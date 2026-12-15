@@ -1278,9 +1278,52 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  /**
+   * Reconcile a terminal run outcome against any dangling stream/session state
+   * for that chat. Safe to call when no EventSource is attached or when the
+   * run already finalized.
+   */
+  function settleTerminalRun(target, runId, state, { closeSource = false } = {}) {
+    if (!target) return;
+    const terminalState = TERMINAL_RUN_STATES.has(state) ? state : 'Completed';
+    recordRun(target, runId ?? null, terminalState);
+    const s = sessions.get(target);
+    const matchesRun = !runId || !s?.runId || sameRun(s.runId, runId);
+    if (s && matchesRun) {
+      if (closeSource) {
+        if (runId) s.finalizedRunId = runId;
+        else s.finalizedLegacy = true;
+        if (s.eventSource) {
+          s.eventSource.close();
+          s.eventSource = null;
+        }
+      }
+      s.needsReconnect = false;
+      if (s.isStreaming || (target === chatId.value && isStreaming.value)) {
+        finalizeStreamFor(target, s);
+        s.isStreaming = false;
+      }
+    } else if (!s && target === chatId.value && isStreaming.value) {
+      finalizeStreamFor(target, null);
+    }
+  }
+
+  function settleUnclaimedRunDone(payload) {
+    const target = payload?.chatId;
+    if (!target) return;
+    const runId = payload?.runId ?? null;
+    const current = chatRuns.value[target];
+    if (current?.runId && runId && !sameRun(current.runId, runId)) return;
+    settleTerminalRun(target, runId, payload?.state, { closeSource: true });
+    if (target === chatId.value && queuedMessages.value.length && !isStreaming.value) {
+      void drainQueue();
+    }
+  }
+
   function installResumeWatchers() {
     if (typeof window === 'undefined') return;
     window.addEventListener('ajelix:unclaimed-run', (event) => adoptUnclaimedRun(event.detail));
+    window.addEventListener('ajelix:run-done', (event) => settleUnclaimedRunDone(event.detail));
     // A generated title arrives after the run is over, so it cannot ride the
     // run's stream. Apply it to the open chat and the sidebar row in one place.
     window.addEventListener('ajelix:chat-topic', (event) => {
@@ -1808,6 +1851,16 @@ export const useChatStore = defineStore('chat', () => {
       // Run snapshots reconcile immediately, regardless of transport age or
       // readiness. Legacy isActive is consulted only without a run record.
       const snapshot = reconcileRunSnapshot(targetId, data);
+      const preHistoryRun = chatRuns.value[targetId];
+      const preHistorySource = sessions.get(targetId)?.eventSource;
+      const serverSaysTerminal = (snapshot && TERMINAL_RUN_STATES.has(snapshot.state))
+        || (!snapshot && (!preHistoryRun || preHistoryRun.runId == null) && data.isActive === false);
+      const canSettleStaleStream = serverSaysTerminal
+        && (!wasStreamingHere || !!preHistorySource)
+        && (!preHistorySource?.ajRunId || !snapshot?.runId || sameRun(preHistorySource.ajRunId, snapshot.runId));
+      if (canSettleStaleStream) {
+        settleTerminalRun(targetId, snapshot?.runId ?? null, snapshot?.state ?? 'Completed');
+      }
       // Pure pipeline (utils/history.js): normalize wire casing + fold tool
       // rows, then consolidate persisted per-iteration rows into display turns.
       // MERGE, never overwrite, when the chat is streaming: a refresh must
@@ -1950,7 +2003,16 @@ export const useChatStore = defineStore('chat', () => {
       const listed = new Set(chats.value.map(c => (c.id || c.Id)));
       for (const row of chats.value) {
         const id = row.id || row.Id;
-        if (id) reconcileRunSnapshot(id, row, { legacyAbsentIsActive: true });
+        if (!id) continue;
+        const resolved = reconcileRunSnapshot(id, row, { legacyAbsentIsActive: true });
+        const runState = resolved?.state ?? chatRuns.value[id]?.state;
+        const runId = resolved?.runId ?? chatRuns.value[id]?.runId ?? null;
+        if (runState && TERMINAL_RUN_STATES.has(runState)) {
+          const sess = sessions.get(id);
+          if (sess && (sess.isStreaming || sess.eventSource) && (!sess.runId || !runId || sameRun(sess.runId, runId))) {
+            settleTerminalRun(id, runId, runState);
+          }
+        }
       }
       const staleIds = Object.keys(chatRuns.value).filter(id => !listed.has(id));
       if (staleIds.length) {

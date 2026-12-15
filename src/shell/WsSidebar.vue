@@ -160,6 +160,22 @@ function toggleProject(pid) {
   collapsedProjects.value = next;
 }
 
+const projectIds = computed(() => projectTree.value.map(g => g.project.id));
+const allProjectsCollapsed = computed(() =>
+  projectIds.value.length > 0 && projectIds.value.every(id => collapsedProjects.value.has(id)),
+);
+const allProjectsExpanded = computed(() =>
+  projectIds.value.length > 0 && projectIds.value.every(id => !collapsedProjects.value.has(id)),
+);
+
+function collapseAllProjects() {
+  collapsedProjects.value = new Set(projectIds.value);
+}
+
+function expandAllProjects() {
+  collapsedProjects.value = new Set();
+}
+
 // Auto-expand matching project folders while a search query is active without
 // overwriting the user's saved collapsedProjects state.
 function isProjectCollapsed(pid) {
@@ -821,6 +837,18 @@ onMounted(async () => {
           <div class="sb-section-head">
             <span class="ws-microlabel">Explorer</span>
             <span class="sb-section-tools">
+              <button v-if="projectTree.length" type="button" class="sb-section-add ws-press"
+                      title="Expand all projects" aria-label="Expand all projects"
+                      :disabled="isSearching || allProjectsExpanded"
+                      @click="expandAllProjects">
+                <WsIcon name="chevrons-up-down" :size="13" />
+              </button>
+              <button v-if="projectTree.length" type="button" class="sb-section-add ws-press"
+                      title="Collapse all projects" aria-label="Collapse all projects"
+                      :disabled="isSearching || allProjectsCollapsed"
+                      @click="collapseAllProjects">
+                <WsIcon name="chevrons-down-up" :size="13" />
+              </button>
               <button type="button" class="sb-section-add ws-press" :class="{ 'is-active': searchOpen }"
                       title="Search sessions" aria-label="Search sessions" :aria-expanded="searchOpen"
                       @click="toggleSearch">
@@ -1037,6 +1065,18 @@ onMounted(async () => {
         <div class="sb-section-head">
           <span class="ws-microlabel">Explorer</span>
           <span class="sb-section-tools">
+            <button v-if="projectTree.length" type="button" class="sb-section-add ws-press"
+                    title="Expand all projects" aria-label="Expand all projects"
+                    :disabled="isSearching || allProjectsExpanded"
+                    @click="expandAllProjects">
+              <WsIcon name="chevrons-up-down" :size="13" />
+            </button>
+            <button v-if="projectTree.length" type="button" class="sb-section-add ws-press"
+                    title="Collapse all projects" aria-label="Collapse all projects"
+                    :disabled="isSearching || allProjectsCollapsed"
+                    @click="collapseAllProjects">
+              <WsIcon name="chevrons-down-up" :size="13" />
+            </button>
             <button type="button" class="sb-section-add ws-press" :class="{ 'is-active': searchOpen }"
                     title="Search sessions" aria-label="Search sessions" :aria-expanded="searchOpen"
                     @click="toggleSearch">
@@ -1412,6 +1452,7 @@ onMounted(async () => {
 }
 .sb-section-add:hover { background: var(--ws-surface-50); color: var(--ws-ink); }
 .sb-section-add.is-active { background: var(--ws-surface-100); color: var(--ws-primary); }
+.sb-section-add:disabled { opacity: 0.35; cursor: default; pointer-events: none; }
 /* Mockup .sidebar-search: borderless input row between hairlines */
 .sb-search {
   flex: none; display: flex; align-items: center; gap: 8px;

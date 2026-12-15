@@ -1380,7 +1380,10 @@ class DesktopEventSource {
     this.pendingEvents = [];
     sources.add(this);
     void startEventPump();
-    if (this.replaying) void this.replay();
+    // Defer replay by one microtask so synchronous addEventListener('done', …)
+    // calls immediately after `new EventSource(…)` are always registered before
+    // replayed events can fire.
+    if (this.replaying) queueMicrotask(() => { if (this.readyState !== DesktopEventSource.CLOSED) void this.replay(); });
   }
 
   addEventListener(type, handler) {
@@ -1441,50 +1444,64 @@ function deliverRunEvent(source, type, event) {
 async function startEventPump() {
   if (listening || !hasBridge()) return;
   listening = true;
-  await listen('run-event', ({ payload }) => {
-    let claimed = false;
-    for (const source of [...sources]) {
-      if (source.chatId !== payload.chatId) continue;
-      if (source.runId && payload.runId && source.runId !== payload.runId) continue;
-      claimed = true;
-      deliverRunEvent(source, payload.event, {
-        data: payload.data,
-        lastEventId: payload.sequence,
-      });
-    }
-    // A run NO stream is attached to. That is normal: the backend can start a
-    // turn this window never asked for (a background job finishing and waking
-    // the chat), and without this notice the transcript only updated after a
-    // reload — the work happened but looked like it had not.
-    if (!claimed && payload.event !== 'done' && typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('ajelix:unclaimed-run', { detail: payload }));
-    }
-  });
-  // A chat's title can be generated AFTER its run has ended (the title is
-  // cosmetic and must not hold the turn open). Its own event, so the sidebar
-  // and header update whichever chat is currently open.
-  await listen('chat-topic', ({ payload }) => {
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('ajelix:chat-topic', { detail: payload }));
-    }
-  });
-  await listen('run-done', ({ payload }) => {
-    for (const source of [...sources]) {
-      if (source.chatId !== payload.chatId) continue;
-      if (source.runId && payload.runId && source.runId !== payload.runId) continue;
-      deliverRunEvent(source, 'done', {
-        data: JSON.stringify({ runId: payload.runId, sequence: payload.sequence, state: payload.state }),
-        lastEventId: payload.sequence,
-      });
-    }
-  });
-  // Backend mutations emit `product-changed` with `{ kind, id }`. Bridge it to
-  // the `aj:<kind>-changed` window events that dock panels subscribe to.
-  await listen('product-changed', ({ payload }) => {
-    if (typeof window !== 'undefined' && payload?.kind) {
-      window.dispatchEvent(new CustomEvent(`aj:${payload.kind}-changed`, { detail: payload }));
-    }
-  });
+  try {
+    await Promise.all([
+    listen('run-event', ({ payload }) => {
+      let claimed = false;
+      for (const source of [...sources]) {
+        if (source.chatId !== payload.chatId) continue;
+        if (source.runId && payload.runId && source.runId !== payload.runId) continue;
+        claimed = true;
+        deliverRunEvent(source, payload.event, {
+          data: payload.data,
+          lastEventId: payload.sequence,
+        });
+      }
+      // A run NO stream is attached to. That is normal: the backend can start a
+      // turn this window never asked for (a background job finishing and waking
+      // the chat), and without this notice the transcript only updated after a
+      // reload — the work happened but looked like it had not.
+      if (!claimed && payload.event !== 'done' && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('ajelix:unclaimed-run', { detail: payload }));
+      }
+    }),
+    // A chat's title can be generated AFTER its run has ended (the title is
+    // cosmetic and must not hold the turn open). Its own event, so the sidebar
+    // and header update whichever chat is currently open.
+    listen('chat-topic', ({ payload }) => {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('ajelix:chat-topic', { detail: payload }));
+      }
+    }),
+    listen('run-done', ({ payload }) => {
+      let claimed = false;
+      for (const source of [...sources]) {
+        if (source.chatId !== payload.chatId) continue;
+        if (source.runId && payload.runId && source.runId !== payload.runId) continue;
+        claimed = true;
+        deliverRunEvent(source, 'done', {
+          data: JSON.stringify({ runId: payload.runId, sequence: payload.sequence, state: payload.state }),
+          lastEventId: payload.sequence,
+        });
+      }
+      // If no EventSource is currently attached (background chat, detached
+      // stream, or run completed before attach), notify the store so sidebar
+      // spinners and session streaming flags never stay stuck in Running.
+      if (!claimed && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('ajelix:run-done', { detail: payload }));
+      }
+    }),
+    // Backend mutations emit `product-changed` with `{ kind, id }`. Bridge it to
+    // the `aj:<kind>-changed` window events that dock panels subscribe to.
+    listen('product-changed', ({ payload }) => {
+      if (typeof window !== 'undefined' && payload?.kind) {
+        window.dispatchEvent(new CustomEvent(`aj:${payload.kind}-changed`, { detail: payload }));
+      }
+    }),
+    ]);
+  } catch {
+    listening = false;
+  }
 }
 
 /** Read the active BYOK/custom provider configuration (never returns the raw secret). */
@@ -1539,6 +1556,7 @@ export async function openExternalUrl(url) {
 export function installDesktopTransport() {
   if (!hasBridge()) return;
   window.EventSource = DesktopEventSource;
+  void startEventPump();
   if (!window.__ajelixDesktopLinks && typeof document !== 'undefined') {
     window.__ajelixDesktopLinks = true;
     const isExternalHref = (raw) =>

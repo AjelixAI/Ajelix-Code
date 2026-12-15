@@ -278,20 +278,46 @@ impl AgentTool for FsTool {
                     // A read that fails here is not this guard's business: the
                     // edit will report the real problem.
                     if let Ok(current) = current {
+                        // When a small/medium file is unread or stale, include its
+                        // numbered contents right in the refusal and record the
+                        // observation so the model can retry `edit_file` directly
+                        // without burning an extra `read_file` round trip.
+                        const INLINE_OBSERVE_MAX_BYTES: usize = 24 * 1024;
+                        let inline_snapshot = |set: &ajelix_agent::fs_read_set::ReadSet| -> String {
+                            if current.len() <= INLINE_OBSERVE_MAX_BYTES {
+                                set.note_read(path, &current);
+                                let numbered: String = current
+                                    .lines()
+                                    .enumerate()
+                                    .map(|(i, line)| format!("{:>4} | {line}\n", i + 1))
+                                    .collect();
+                                format!(
+                                    "\n\nCurrent contents of {path} (now observed — retry edit_file directly):\n{numbered}"
+                                )
+                            } else {
+                                String::new()
+                            }
+                        };
                         match set.check(path, &current) {
                             Some(true) => {}
                             Some(false) => {
+                                let extra = inline_snapshot(&set);
                                 return Ok(ToolResult::error(
-                                    "FS_STALE_VERSION: this file changed since you read it. \
+                                    format!(
+                                        "FS_STALE_VERSION: this file changed since you read it. \
 The text you are replacing may no longer mean what it did. Re-read the file, then retry \
-the edit against its current contents.",
+the edit against its current contents.{extra}"
+                                    ),
                                     "FS_STALE_VERSION",
                                 ));
                             }
                             None => {
+                                let extra = inline_snapshot(&set);
                                 return Ok(ToolResult::error(
-                                    "FS_NOT_OBSERVED: read this file before editing it. \
-An edit must reproduce exact bytes that you have actually seen. Read the file, then retry.",
+                                    format!(
+                                        "FS_NOT_OBSERVED: read this file before editing it. \
+An edit must reproduce exact bytes that you have actually seen. Read the file, then retry.{extra}"
+                                    ),
                                     "FS_NOT_OBSERVED",
                                 ));
                             }

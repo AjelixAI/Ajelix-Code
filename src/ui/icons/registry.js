@@ -2,7 +2,7 @@
 import {
   Activity, ArrowDown, ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, ArrowUpDown, ArrowUpRight,
   Banknote, Barcode, Bell, BookOpen, Bookmark, Box, Building2, Calendar, Camera, ChartLine, Check,
-  ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Circle, CircleAlert, CircleCheck, CircleDot,
+  ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Circle, CircleAlert, CircleCheck, CircleDot,
   CircleHelp, CircleStop, CircleX, Clipboard, Clock, Cloud, Code, Columns2, Copy, Cpu, CreditCard,
   Database, Download, Ellipsis, EllipsisVertical, ExternalLink, Eye, EyeOff, FastForward, File,
   FileOutput, FileUp, Filter, FilterX, Folder, FolderOpen, Globe, Headphones, Heart, History, Home,
@@ -46,6 +46,8 @@ export const ICONS = Object.freeze({
   'chevron-left': ChevronLeft,
   'chevron-right': ChevronRight,
   'chevron-up': ChevronUp,
+  'chevrons-down-up': ChevronsDownUp,
+  'chevrons-up-down': ChevronsUpDown,
   circle: Circle,
   'circle-fill': CircleDot,
   clipboard: Clipboard,

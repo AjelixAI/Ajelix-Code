@@ -233,4 +233,35 @@ describe('project selector and full project dialog', () => {
 
     w.unmount();
   });
+
+  it('collapses and expands all project folders from the Explorer header', async () => {
+    chatMock.projects.value = [
+      { id: 'p-1', name: 'Alpha', updatedAt: '2026-12-09T10:00:00Z' },
+      { id: 'p-2', name: 'Beta', updatedAt: '2026-12-08T10:00:00Z' },
+    ];
+    chatMock.chats = [
+      { id: 'c-1', projectId: 'p-1', topic: 'Alpha chat', lastMessageAt: '2026-12-09T10:00:00Z' },
+      { id: 'c-2', projectId: 'p-2', topic: 'Beta chat', lastMessageAt: '2026-12-08T10:00:00Z' },
+    ];
+    const w = mountSidebar();
+    await new Promise(r => setTimeout(r, 10));
+
+    const collapseBtn = w.find('[aria-label="Collapse all projects"]');
+    const expandBtn = w.find('[aria-label="Expand all projects"]');
+    expect(collapseBtn.exists()).toBe(true);
+    expect(expandBtn.exists()).toBe(true);
+    expect(expandBtn.attributes('disabled')).toBeDefined();
+    expect(w.findAll('.aj-tree-row[aria-level="2"]')).toHaveLength(2);
+
+    await collapseBtn.trigger('click');
+    expect(w.findAll('.aj-tree-row[aria-level="2"]')).toHaveLength(0);
+    expect(collapseBtn.attributes('disabled')).toBeDefined();
+    expect(expandBtn.attributes('disabled')).toBeUndefined();
+
+    await expandBtn.trigger('click');
+    expect(w.findAll('.aj-tree-row[aria-level="2"]')).toHaveLength(2);
+    expect(expandBtn.attributes('disabled')).toBeDefined();
+
+    w.unmount();
+  });
 });

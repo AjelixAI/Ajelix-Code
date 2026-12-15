@@ -257,4 +257,30 @@ describe('run-scoped stream state', () => {
     expect(store.messages.map(m => m.content)).toEqual(['once']);
     expect(store.runningChatIds.has('chat-1')).toBe(false);
   });
+
+  it('clears isStreaming when loadHistory receives a terminal snapshot for a stale live stream', async () => {
+    let run = { runId: 'run-1', state: 'Running' };
+    routeHistory(() => run);
+    await store.loadHistory('chat-1', 'T');
+    expect(store.isStreaming).toBe(true);
+
+    run = { runId: 'run-1', state: 'Completed' };
+    await store.loadHistory('chat-1', 'T', { clearQueue: false });
+
+    expect(store.runningChatIds.has('chat-1')).toBe(false);
+    expect(store.isStreaming).toBe(false);
+  });
+
+  it('clears a background chat spinner on an unclaimed ajelix:run-done event', async () => {
+    route('/api/chats/all', () => [{ id: 'bg-chat', projectId: 'p1', run: { runId: 'run-bg', state: 'Running' } }]);
+    store.installResumeWatchers();
+    await store.loadChats();
+    expect(store.runningChatIds.has('bg-chat')).toBe(true);
+
+    window.dispatchEvent(new CustomEvent('ajelix:run-done', {
+      detail: { chatId: 'bg-chat', runId: 'run-bg', state: 'Completed', sequence: '5-0' },
+    }));
+
+    expect(store.runningChatIds.has('bg-chat')).toBe(false);
+  });
 });

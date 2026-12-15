@@ -1244,6 +1244,11 @@ fn strip_historical_scaffolding(body: &[u8]) -> Vec<u8> {
                         | "reasoning"
                         | "tool_call"
                         | "tool_result"
+                        | "tool_executing"
+                        | "tool_complete"
+                        | "turn_complete"
+                        | "loop_complete"
+                        | "heartbeat"
                         | "message_start"
                         | "message_complete"
                 )
