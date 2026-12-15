@@ -1,6 +1,6 @@
 [package]
 name = "ajelix-code"
-version = "0.15.6"
+version = "0.15.7"
 description = "AjelixCode local-first agent desktop host"
 # Two binaries now ship: the Tauri desktop app and the headless `ajelix-run`
 # console mode. Without this Tauri cannot tell which is the app and the

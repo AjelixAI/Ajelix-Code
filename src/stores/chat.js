@@ -1172,9 +1172,14 @@ export const useChatStore = defineStore('chat', () => {
   // Stall watchdog: providers can buffer reasoning silently for
   // tens of seconds; if NO SSE activity for 12s, the live row shows 'Still
   // working…' instead of looking frozen. ANY event resets the clock.
+  //
+  // NOT while a tool is executing: a build, a test run or `wait_for_jobs`
+  // legitimately emits nothing for minutes, and "model is taking a moment" was
+  // then a lie that blamed the model for work the harness was doing.
   // Per-session stall clocks: each running chat has its own timer; the
   // active one lives on the store (resetStallClock), background ones on the
   // session (resetStallClockFor with a session draft).
+  const hasRunningTool = (ph) => !!ph?.tools?.some(t => t.status === 'executing');
   let stallTimer = null;
   function resetStallClock() {
     if (!activeEventSource()) { clearTimeout(stallTimer); stallTimer = null; return; }
@@ -1183,7 +1188,7 @@ export const useChatStore = defineStore('chat', () => {
     if (currentPlaceholder.value.isStalled) currentPlaceholder.value.isStalled = false;
     stallTimer = setTimeout(() => {
       const ph = currentPlaceholder.value;
-      if (ph && isStreaming.value) ph.isStalled = true;
+      if (ph && isStreaming.value && !hasRunningTool(ph)) ph.isStalled = true;
     }, 12000);
   }
   function resetStallClockFor(sessionChatId, draft) {
@@ -1197,7 +1202,7 @@ export const useChatStore = defineStore('chat', () => {
         if (ph && ph.isStalled) ph.isStalled = false;
         if (ph) s.stallTimer = setTimeout(() => {
           const p2 = draft.currentPlaceholder.value;
-          if (p2 && p2.isStreaming) p2.isStalled = true;
+          if (p2 && p2.isStreaming && !hasRunningTool(p2)) p2.isStalled = true;
         }, 12000);
       }
       return;

@@ -86,13 +86,72 @@ async fn run_command_bounded(
 }
 
 async fn run_command_bounded_with_policy(
-    mut command: Command,
+    command: Command,
     cwd: Option<&Path>,
     timeout: Duration,
     cancellation: CancellationToken,
     output_limit: usize,
     policy: crate::sandbox::SandboxPolicy,
 ) -> Result<ProcessOutput> {
+    match run_command_inner(command, cwd, timeout, cancellation, output_limit, policy, None).await? {
+        ShellRun::Done(output) => Ok(output),
+        ShellRun::HandedOff(_) => Err(error("internal error: unexpected background hand-off")),
+    }
+}
+
+/// A command that outlived the foreground threshold and is still running.
+///
+/// Everything needed to keep it going somewhere else WITHOUT restarting it: the
+/// live child, its still-open pipes, what it printed so far, and the handle
+/// that owns its process tree.
+pub(crate) struct HandedOff {
+    pub child: Child,
+    pub stdout: Option<tokio::process::ChildStdout>,
+    pub stderr: Option<tokio::process::ChildStderr>,
+    pub stdout_so_far: Vec<u8>,
+    pub stderr_so_far: Vec<u8>,
+    pub guard: Box<dyn std::any::Any + Send + Sync>,
+}
+
+pub(crate) enum ShellRun {
+    Done(ProcessOutput),
+    HandedOff(HandedOff),
+}
+
+/// Run a shell command, but if it is still going after `handoff_after`, return
+/// the LIVE process instead of killing it. The caller (the job registry)
+/// adopts it, so a slow command is neither restarted nor lost.
+pub(crate) async fn run_shell_with_handoff(
+    command: &str,
+    cwd: Option<&Path>,
+    timeout: Duration,
+    cancellation: CancellationToken,
+    output_limit: usize,
+    policy: crate::sandbox::SandboxPolicy,
+    handoff_after: Duration,
+) -> Result<ShellRun> {
+    let cmd = shell_command(command, cwd, policy)?;
+    run_command_inner(
+        cmd,
+        cwd,
+        timeout,
+        cancellation,
+        output_limit,
+        policy,
+        Some(handoff_after),
+    )
+    .await
+}
+
+async fn run_command_inner(
+    mut command: Command,
+    cwd: Option<&Path>,
+    timeout: Duration,
+    cancellation: CancellationToken,
+    output_limit: usize,
+    policy: crate::sandbox::SandboxPolicy,
+    handoff_after: Option<Duration>,
+) -> Result<ShellRun> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -131,6 +190,12 @@ async fn run_command_bounded_with_policy(
     // the disk. Past this, the spill is itself truncated and says so.
     const SPILL_LIMIT: usize = 32 * 1024 * 1024;
     let mut deadline = Box::pin(tokio::time::sleep(timeout));
+    let mut handoff = Box::pin(async move {
+        match handoff_after {
+            Some(after) => tokio::time::sleep(after).await,
+            None => std::future::pending::<()>().await,
+        }
+    });
 
     // Once the DIRECT child exits, its pipes may still be held open by a
     // grandchild (`start /b some-server`) that inherited them. Waiting for EOF
@@ -161,6 +226,19 @@ async fn run_command_bounded_with_policy(
                     "process timed out after {} ms",
                     timeout.as_millis()
                 )));
+            }
+            // Still running at the hand-off threshold: give the LIVE process to
+            // the caller instead of killing it. The pipes stay open and keep
+            // being read by whoever adopts it.
+            _ = &mut handoff, if status.is_none() => {
+                return Ok(ShellRun::HandedOff(HandedOff {
+                    child,
+                    stdout: stdout.take(),
+                    stderr: stderr.take(),
+                    stdout_so_far: stdout_full,
+                    stderr_so_far: stderr_full,
+                    guard: Box::new(tree_guard),
+                }));
             }
             _ = async {
                 // Poll the PROCESS rather than awaiting its handles: `wait()`
@@ -271,7 +349,7 @@ running and holding the output. Output shown above may be incomplete.]",
         }
     }
 
-    Ok(ProcessOutput {
+    Ok(ShellRun::Done(ProcessOutput {
         success: status.success(),
         exit_code: status.code(),
         stdout: strip_clixml(&String::from_utf8_lossy(&stdout_bytes)),
@@ -280,7 +358,7 @@ running and holding the output. Output shown above may be incomplete.]",
         stderr_truncated,
         stdout_spill,
         stderr_spill,
-    })
+    }))
 }
 
 /// Why a spill keeps the FULL stream in a separate buffer: the bounded copy is
@@ -366,6 +444,22 @@ pub async fn run_shell_with_sandbox(
     output_limit: usize,
     policy: crate::sandbox::SandboxPolicy,
 ) -> Result<ProcessOutput> {
+    let cmd = shell_command(command, cwd, policy)?;
+    run_command_bounded_with_policy(cmd, cwd, timeout, cancellation, output_limit, policy).await
+}
+
+/// Build the platform shell invocation for `command` (policy check, PowerShell
+/// classification, PATH refresh, environment scrubbing) WITHOUT spawning it.
+///
+/// One builder for every way a shell command can run: the foreground runner and
+/// the background job registry both use it, so a command behaves identically
+/// whether or not it ends up as a job. Two copies drifted before — jobs ran
+/// everything through plain `cmd /C` and skipped the policy check.
+pub(crate) fn shell_command(
+    command: &str,
+    cwd: Option<&Path>,
+    policy: crate::sandbox::SandboxPolicy,
+) -> Result<Command> {
     crate::sandbox::validate_command(policy, command, cwd)?;
 
     // The command is passed through VERBATIM. `Command::arg` would apply the
@@ -383,15 +477,7 @@ pub async fn run_shell_with_sandbox(
             cmd.raw_arg("/C").raw_arg(command);
             refresh_path_from_environment(&mut cmd);
             crate::sandbox::scrub_environment(&mut cmd, policy);
-            return run_command_bounded_with_policy(
-                cmd,
-                cwd,
-                timeout,
-                cancellation,
-                output_limit,
-                policy,
-            )
-            .await;
+            return Ok(cmd);
         }
         if let Some(PwshInvocation::Script(script)) = invocation {
             let encoded = encode_powershell(&script);
@@ -406,22 +492,14 @@ pub async fn run_shell_with_sandbox(
             .arg(encoded);
             refresh_path_from_environment(&mut cmd);
             crate::sandbox::scrub_environment(&mut cmd, policy);
-            return run_command_bounded_with_policy(
-                cmd,
-                cwd,
-                timeout,
-                cancellation,
-                output_limit,
-                policy,
-            )
-            .await;
+            return Ok(cmd);
         }
 
         let mut cmd = Command::new("cmd");
         cmd.raw_arg("/C").raw_arg(command);
         refresh_path_from_environment(&mut cmd);
         crate::sandbox::scrub_environment(&mut cmd, policy);
-        run_command_bounded_with_policy(cmd, cwd, timeout, cancellation, output_limit, policy).await
+        Ok(cmd)
     }
     #[cfg(target_os = "macos")]
     {
@@ -436,14 +514,14 @@ pub async fn run_shell_with_sandbox(
             c
         };
         crate::sandbox::scrub_environment(&mut cmd, policy);
-        run_command_bounded_with_policy(cmd, cwd, timeout, cancellation, output_limit, policy).await
+        Ok(cmd)
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(command);
         crate::sandbox::scrub_environment(&mut cmd, policy);
-        run_command_bounded_with_policy(cmd, cwd, timeout, cancellation, output_limit, policy).await
+        Ok(cmd)
     }
 }
 
@@ -485,7 +563,7 @@ fn append_bounded(target: &mut Vec<u8>, truncated: &mut bool, bytes: &[u8], limi
 /// but it reaches the model as hundreds of characters of apparent failure.
 ///
 /// Removes the `#< CLIXML ... ` block and keeps whatever real text surrounds it.
-fn strip_clixml(text: &str) -> String {
+pub(crate) fn strip_clixml(text: &str) -> String {
     const MARKER: &str = "#< CLIXML";
     if !text.contains(MARKER) {
         return text.to_owned();
@@ -772,12 +850,12 @@ impl Drop for ProcessTreeGuard {
 }
 
 #[cfg(unix)]
-fn configure_process_group(command: &mut Command) {
+pub(crate) fn configure_process_group(command: &mut Command) {
     command.process_group(0);
 }
 
 #[cfg(not(unix))]
-fn configure_process_group(_command: &mut Command) {}
+pub(crate) fn configure_process_group(_command: &mut Command) {}
 
 /// Give the shell the CURRENT user and machine PATH, not the one this process
 /// inherited at launch.
@@ -905,7 +983,7 @@ fn refresh_path_from_environment(command: &mut Command) {
 fn refresh_path_from_environment(_command: &mut Command) {}
 
 #[cfg(windows)]
-fn hide_console_window(command: &mut Command) {
+pub(crate) fn hide_console_window(command: &mut Command) {
     use std::os::windows::process::CommandExt;
     command
         .as_std_mut()
@@ -913,7 +991,7 @@ fn hide_console_window(command: &mut Command) {
 }
 
 #[cfg(not(windows))]
-fn hide_console_window(_command: &mut Command) {}
+pub(crate) fn hide_console_window(_command: &mut Command) {}
 
 #[cfg(test)]
 mod tests {

@@ -2437,36 +2437,43 @@ impl AgentTool for WaitJobTool {
         "wait_for_jobs"
     }
     fn description(&self) -> &str {
-        "Block until a background job you started finishes, then report its status. Use this instead of polling job_output in a loop, and instead of guessing how long a build or test suite takes. If nothing finishes within the internal cap the call returns what is still running and you may call it again — the work keeps going."
+        "Wait for background jobs YOU started in this chat. Returns as soon as one finishes (with its output tail), or after timeout_seconds (default 90) with a progress report for each still-running job: how long it has run and its latest output line. The work keeps running either way. After a progress report, decide: wait again, read more with job_output, or job_kill it if it looks stuck. Pass ids to wait for specific jobs."
     }
     fn parameters_schema(&self) -> Value {
-        json!({"type":"object","properties":{},"required":[]})
+        json!({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"},"description":"Job ids to wait for. Omit to wait for any of this chat's running jobs."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Longest to wait before reporting progress. Default 90."}},"required":[]})
     }
     async fn execute(
         &self,
-        _arguments: Value,
-        _context: ToolExecutionContext,
+        arguments: Value,
+        context: ToolExecutionContext,
         cancellation: CancellationToken,
     ) -> ajelix_agent::Result<ToolResult> {
-        let before: Vec<(String, String)> = self
-            .jobs
-            .list()
-            .into_iter()
-            .map(|view| (view.id, view.status))
-            .collect();
-        if before.is_empty() {
-            return Ok(ToolResult::success("No background jobs are running."));
-        }
+        let chat_id = context.chat_id.to_string();
+        let ids: Vec<String> = arguments
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let seconds = arguments
+            .get("timeout_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(90)
+            .clamp(1, 600);
+        let cap = Duration::from_secs(seconds);
         let jobs = self.jobs.clone();
-        let cap = Duration::from_secs(600);
         let token = cancellation.clone();
 
         // Race the wait against STEERING. A message typed while this blocks must
         // not sit in the queue until the cap expires — the user is talking to a
-        // tool that cannot hear them, and omp's `wait` interrupts for exactly
-        // this reason. Whichever lands first wins; the jobs keep running either
-        // way.
-        let steering = _context
+        // tool that cannot hear them. Whichever lands first wins; the jobs keep
+        // running either way.
+        let steering = context
             .run_context
             .state
             .get::<ajelix_agent::injection::SteeringQueue>(
@@ -2476,14 +2483,17 @@ impl AgentTool for WaitJobTool {
         let wait_jobs = {
             let jobs = jobs.clone();
             let token = token.clone();
-            tokio::task::spawn_blocking(move || jobs.wait_for_change(&before, cap, Some(&token)))
+            let chat_id = chat_id.clone();
+            let ids = ids.clone();
+            tokio::task::spawn_blocking(move || {
+                jobs.wait_for_settled(&chat_id, &ids, cap, Some(&token))
+            })
         };
         // `select!` polls the JoinHandle, so whichever branch wins decides what
         // may still touch it. Awaiting the handle AGAIN after it already
-        // returned Ready panics with "JoinHandle polled after completion" —
-        // which is what filled the support log on every run where the jobs
-        // finished before the user typed. Take the result out of the select
-        // instead, and await only when nothing has polled it.
+        // returned Ready panics with "JoinHandle polled after completion".
+        // Take the result out of the select instead, and await only when
+        // nothing has polled it.
         let mut wait_jobs = wait_jobs;
         let joined = match steering {
             Some(queue) => tokio::select! {
@@ -2502,32 +2512,85 @@ impl AgentTool for WaitJobTool {
             // Nothing polled the handle, so awaiting it here is the first poll.
             None => wait_jobs.await,
         };
-        let after = joined
-        .map_err(|error| {
-            ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, error.to_string())
-        })?
-        .map_err(|error| {
+        let report = joined.map_err(|error| {
             ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, error.to_string())
         })?;
-        if after.is_empty() {
-            return Ok(ToolResult::success("All background jobs finished."));
+
+        if report.jobs.is_empty() {
+            return Ok(ToolResult::success(
+                "No background jobs are running for this chat.",
+            ));
         }
+        if report.nothing_running {
+            let mut text = String::from("Nothing is running. Jobs on record:\n");
+            for view in &report.jobs {
+                text.push_str(&format!(
+                    "{} [{}] {} — ran {}\n",
+                    view.id,
+                    view.status,
+                    view.command.chars().take(80).collect::<String>(),
+                    format_elapsed(view.running_for)
+                ));
+            }
+            return Ok(ToolResult::success(text.trim_end().to_owned()));
+        }
+
         let mut text = String::new();
-        for view in &after {
+        if report.timed_out {
+            text.push_str(&format!(
+                "Still running after {seconds}s — nothing finished yet. The work continues.\n"
+            ));
+        }
+        for view in &report.jobs {
             text.push_str(&format!(
                 "{} [{}] {} — {}\n",
                 view.id,
                 view.status,
                 view.command.chars().take(80).collect::<String>(),
-                format!("{}s", view.running_for.as_secs())
+                format_elapsed(view.running_for)
             ));
+            let settled = report.settled.iter().any(|id| *id == view.id);
+            if view.status == "running" {
+                if !view.last_output.is_empty() {
+                    text.push_str(&format!("  latest output: {}\n", view.last_output));
+                } else {
+                    text.push_str("  (no output yet)\n");
+                }
+            } else if settled {
+                if let Some(tail) = self.jobs.tail_text(&view.id, 1200) {
+                    let tail = tail.trim();
+                    if !tail.is_empty() {
+                        text.push_str("  output tail:\n");
+                        for line in tail.lines() {
+                            text.push_str("    ");
+                            text.push_str(line);
+                            text.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+        if report.timed_out {
+            text.push_str(
+                "Wait again with wait_for_jobs, read more with job_output, or stop one with job_kill if it looks stuck.\n",
+            );
         }
         Ok(ToolResult::success(text.trim_end().to_owned()))
     }
     fn timeout(&self) -> Option<Duration> {
-        // Slightly above the internal wait cap so the tool's own return path
-        // wins; the executor must not kill a legitimate block.
+        // Slightly above the maximum wait so the tool's own return path wins;
+        // the executor must not kill a legitimate block.
         Some(Duration::from_secs(660))
+    }
+}
+
+/// "1m 12s" / "34s" — how long a job has been running, for status lines.
+fn format_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
     }
 }
 

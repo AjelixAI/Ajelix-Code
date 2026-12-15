@@ -231,28 +231,27 @@ impl LocalTools {
         let effective = timeout.min(Duration::from_secs(crate::tools::MAX_SHELL_SECONDS));
         let token = cancellation.unwrap_or_default();
 
-        // AUTO-BACKGROUND: hand off work that outlives the threshold instead of
-        // holding the turn. A four-minute test suite used to burn the whole turn
-        // waiting; now it becomes a job the caller can keep working beside and
-        // collect with `wait_for_jobs`.
-        //
-        // Only when a job registry is present and the deadline is long enough to
-        // matter — backgrounding a 2-second command would add latency for
-        // nothing.
+        // AUTO-BACKGROUND: a command that outlives the threshold stops holding
+        // the turn and becomes a job the model can collect with
+        // `wait_for_jobs`. The LIVE process is handed over — it is never
+        // killed and restarted, so no work is lost or repeated.
         const AUTO_BACKGROUND_AFTER: Duration = Duration::from_secs(60);
-        let out = if let Some(jobs) = self.job_registry() {
-            if effective > AUTO_BACKGROUND_AFTER {
+        let out = match self.job_registry() {
+            // Only when a registry exists and the deadline is long enough to
+            // matter: backgrounding a 2-second command adds latency for nothing.
+            Some(jobs) if effective > AUTO_BACKGROUND_AFTER => {
                 self.run_with_auto_background(
                     jobs.clone(),
                     chat_id,
-                    project_id,
                     command,
                     &cwd,
                     effective,
                     token,
+                    AUTO_BACKGROUND_AFTER,
                 )
                 .await
-            } else {
+            }
+            _ => {
                 process::run_shell_with_sandbox(
                     command,
                     Some(&cwd),
@@ -263,77 +262,61 @@ impl LocalTools {
                 )
                 .await
             }
-        } else {
-            process::run_shell_with_sandbox(
-                command,
-                Some(&cwd),
-                effective,
-                token,
-                crate::process::DEFAULT_PROCESS_OUTPUT_LIMIT,
-                crate::sandbox::SandboxPolicy::WorkspaceWrite,
-            )
-            .await
         };
         self.workspace.invalidate_path_arena(&cwd);
         out
     }
 
-    /// Race the command against the background threshold. Whichever finishes
-    /// first decides the result:
+    /// Run in the foreground until @after, then give the still-running process
+    /// to the job registry.
     ///
-    /// * the command finishes → return its output, exactly as before
-    /// * the threshold fires → move it to a job and return a "still running"
-    ///   result that names the job id
-    ///
-    /// The command is NOT killed on hand-off. The job owns the process from
-    /// then on, so nothing is lost — which is the whole point.
+    /// This used to race the command against a timer and, when the timer won,
+    /// drop it (killing it) and start a SECOND copy as a job: the first minute
+    /// of work was wasted and anything non-idempotent ran twice. The process is
+    /// now adopted as it is, with its output so far.
+    #[allow(clippy::too_many_arguments)]
     async fn run_with_auto_background(
         &self,
         jobs: Arc<crate::jobs::JobRegistry>,
         chat_id: &str,
-        project_id: &str,
         command: &str,
         cwd: &std::path::Path,
         timeout: Duration,
         cancellation: CancellationToken,
+        after: Duration,
     ) -> Result<ProcessOutput> {
-        const AUTO_BACKGROUND_AFTER: Duration = Duration::from_secs(60);
-        let foreground = process::run_shell_with_sandbox(
+        let run = process::run_shell_with_handoff(
             command,
             Some(cwd),
             timeout,
-            cancellation.clone(),
+            cancellation,
             crate::process::DEFAULT_PROCESS_OUTPUT_LIMIT,
             crate::sandbox::SandboxPolicy::WorkspaceWrite,
-        );
-        let raced = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => None,
-            output = foreground => Some(output),
-            _ = tokio::time::sleep(AUTO_BACKGROUND_AFTER) => None,
-        };
-        match raced {
-            Some(output) => output,
-            None => {
-                if cancellation.is_cancelled() {
-                    return Err(crate::error::error("command cancelled"));
+            after,
+        )
+        .await?;
+        match run {
+            crate::process::ShellRun::Done(output) => Ok(output),
+            crate::process::ShellRun::HandedOff(handed) => {
+                let id = jobs.adopt(chat_id, command, handed)?;
+                let recent = jobs.tail_text(&id, 600).unwrap_or_default();
+                let recent = recent.trim();
+                let mut message = format!(
+                    "[still running after {}s — moved to the background as {id}]\n\
+                     The command was NOT restarted and nothing was lost; it keeps running. \
+                     Call wait_for_jobs to collect it (it returns as soon as it finishes, or \
+                     with a progress report), job_output to read what it has printed, or \
+                     job_kill to stop it.",
+                    after.as_secs()
+                );
+                if !recent.is_empty() {
+                    message.push_str("\n\nOutput so far (tail):\n");
+                    message.push_str(recent);
                 }
-                // Hand off. The registry spawns its OWN process with the same
-                // command from the same cwd; the raced one is dropped (its
-                // child is killed with the future), so exactly one process
-                // survives rather than two competing for the same files.
-                let _ = project_id;
-                let id = jobs.start_for_chat(chat_id, command, cwd)?;
                 Ok(ProcessOutput {
                     success: true,
                     exit_code: Some(0),
-                    stdout: format!(
-                        "[moved to the background after {}s as {id}]\n\
-                         The command is still running; nothing was lost. Continue with other \
-                         work and call wait_for_jobs to collect it, or job_output to read \
-                         what it has printed so far.",
-                        AUTO_BACKGROUND_AFTER.as_secs()
-                    ),
+                    stdout: message,
                     stderr: String::new(),
                     stdout_truncated: false,
                     stderr_truncated: false,

@@ -179,6 +179,11 @@ const liveStatus = computed(() => {
   if (!chat.isStreaming || !p) return null;
   if (p.isStalled) return 'Still working — model is taking a moment...';
   if (p.isRetrying) return `Retrying${p.retryInfo ? ` (${p.retryInfo.attempt}/${p.retryInfo.maxAttempts})` : ''}...`;
+  // A tool that is waiting on background work says so, instead of the generic
+  // "Running 1 action" that gives no hint why nothing is moving.
+  if ((p.tools || []).some(t => t.status === 'executing' && t.name === 'wait_for_jobs')) {
+    return 'Waiting for background jobs...';
+  }
   if (p.generatingTool) {
     const label = formatGeneratingLabel(p.generatingTool).replace(/\.\.\.$/, '');
     return `${label}${p.generatingFileName ? ` — ${p.generatingFileName.split('/').pop()}` : ''}...`;

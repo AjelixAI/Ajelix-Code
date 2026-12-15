@@ -24,7 +24,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 
 /// How many jobs may exist at once. Beyond this, finished jobs are reaped
 /// oldest-first; if none are finished, the call is refused rather than silently
@@ -67,6 +66,9 @@ struct Job {
     status: JobStatus,
     child: Option<std::process::Child>,
     pid: Option<u32>,
+    /// Set when the process was ADOPTED from the foreground: it is not our
+    /// std child, so a background task reports its exit code here instead.
+    exit: Option<std::sync::Arc<Mutex<Option<Option<i32>>>>>,
 }
 
 /// One job as reported to the model.
@@ -75,10 +77,22 @@ pub struct JobView {
     pub command: String,
     pub status: String,
     pub running_for: Duration,
+    /// The chat that started it — `wait_for_jobs` only watches its own.
+    pub chat_id: String,
+    /// Last non-empty line printed so far, so a wait can say what it is waiting on.
+    pub last_output: String,
 }
 
 /// Where a settled job's `(chat_id, summary)` is sent.
 pub type CompletionHandler = tokio::sync::mpsc::UnboundedSender<(String, String)>;
+
+/// What `wait_for_settled` found.
+pub struct WaitReport {
+    pub jobs: Vec<JobView>,
+    pub settled: Vec<String>,
+    pub timed_out: bool,
+    pub nothing_running: bool,
+}
 
 pub struct JobRegistry {
     jobs: Mutex<Vec<Job>>,
@@ -109,14 +123,7 @@ impl JobRegistry {
 
     /// Start a job owned by @chat_id, so its completion can be routed back.
     pub fn start_for_chat(&self, chat_id: &str, command: &str, cwd: &Path) -> Result<String> {
-        let id = {
-            let mut counter = self
-                .counter
-                .lock()
-                .map_err(|_| error("job counter poisoned"))?;
-            *counter += 1;
-            format!("job-{}", *counter)
-        };
+        let id = self.next_id()?;
         let output = self.dir.join(format!("{id}.log"));
 
         {
@@ -130,33 +137,17 @@ impl JobRegistry {
             .try_clone()
             .map_err(|e| error(format!("duplicating job log handle: {e}")))?;
 
-        // The shell is per platform: `cmd.exe` does not exist on Linux, and a
-        // benchmark container is Linux. Hardcoding it made the whole crate
-        // Windows-only without anyone noticing, because the only build ever
-        // tried was on Windows.
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut cmd = Command::new("cmd");
-            cmd.raw_arg("/C").raw_arg(command);
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd
-        };
-        #[cfg(not(windows))]
-        let mut cmd = {
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c").arg(command);
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.as_std_mut().process_group(0);
-            }
-            cmd
-        };
-        crate::sandbox::scrub_environment(
-            &mut cmd,
+        // The SAME shell builder the foreground runner uses (policy check,
+        // PowerShell handling, PATH refresh, environment scrubbing), so a
+        // command behaves identically whether or not it is a job. Two copies
+        // drifted before: jobs ran everything through plain `cmd /C`.
+        let mut cmd = crate::process::shell_command(
+            command,
+            Some(cwd),
             crate::sandbox::SandboxPolicy::WorkspaceWrite,
-        );
+        )?;
+        crate::process::hide_console_window(&mut cmd);
+        crate::process::configure_process_group(&mut cmd);
         cmd.current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::from(file))
@@ -180,8 +171,124 @@ impl JobRegistry {
             chat_id: chat_id.to_owned(),
             notified: false,
             pid,
+            exit: None,
         });
         Ok(id)
+    }
+
+    fn next_id(&self) -> Result<String> {
+        let mut counter = self
+            .counter
+            .lock()
+            .map_err(|_| error("job counter poisoned"))?;
+        *counter += 1;
+        Ok(format!("job-{}", *counter))
+    }
+
+    /// Take over a command that has ALREADY been running in the foreground,
+    /// without restarting it.
+    ///
+    /// The shell tool waits up to a threshold; past it the old code killed the
+    /// process and started a second copy as a job, so the first minute of work
+    /// was thrown away and anything non-idempotent (a migration, a load test,
+    /// an install) ran twice. Here the SAME process continues: what it printed
+    /// so far is written to the log, and its pipes keep being copied into it.
+    ///
+    /// Must be called from within the tokio runtime that owns the child.
+    pub(crate) fn adopt(
+        &self,
+        chat_id: &str,
+        command: &str,
+        handed: crate::process::HandedOff,
+    ) -> Result<String> {
+        use std::io::Write;
+        use std::sync::Arc;
+        use tokio::io::AsyncReadExt;
+
+        let id = self.next_id()?;
+        let output = self.dir.join(format!("{id}.log"));
+        {
+            let mut jobs = self.jobs.lock().map_err(|_| error("job registry poisoned"))?;
+            Self::make_room(&mut jobs)?;
+        }
+        let mut log = std::fs::File::create(&output)
+            .map_err(|e| error(format!("creating job log {}: {e}", output.display())))?;
+        let _ = log.write_all(&handed.stdout_so_far);
+        let _ = log.write_all(&handed.stderr_so_far);
+        drop(log);
+
+        let crate::process::HandedOff {
+            mut child,
+            stdout,
+            stderr,
+            guard,
+            ..
+        } = handed;
+        let pid = child.id();
+
+        // Copy a pipe into the log until it closes.
+        let pump = |mut pipe: Box<dyn tokio::io::AsyncRead + Send + Unpin>| {
+            let file = std::fs::OpenOptions::new().append(true).open(&output).ok();
+            tokio::spawn(async move {
+                let Some(mut file) = file else { return };
+                let mut buffer = [0_u8; 8192];
+                loop {
+                    match pipe.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            let _ = file.write_all(&buffer[..read]);
+                        }
+                    }
+                }
+            })
+        };
+        let out_task = stdout.map(|pipe| pump(Box::new(pipe)));
+        let err_task = stderr.map(|pipe| pump(Box::new(pipe)));
+
+        let exit: Arc<Mutex<Option<Option<i32>>>> = Arc::new(Mutex::new(None));
+        let exit_slot = exit.clone();
+        tokio::spawn(async move {
+            let status = child.wait().await;
+            // Let the pipes drain so the log is complete when the status flips,
+            // but never wait on a grandchild that keeps them open.
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                if let Some(task) = out_task {
+                    let _ = task.await;
+                }
+                if let Some(task) = err_task {
+                    let _ = task.await;
+                }
+            })
+            .await;
+            if let Ok(mut slot) = exit_slot.lock() {
+                *slot = Some(status.ok().and_then(|s| s.code()));
+            }
+            // Keep the process-tree handle alive for the whole run.
+            drop(guard);
+        });
+
+        let mut jobs = self.jobs.lock().map_err(|_| error("job registry poisoned"))?;
+        jobs.push(Job {
+            id: id.clone(),
+            command: command.to_owned(),
+            output,
+            started: Instant::now(),
+            status: JobStatus::Running,
+            child: None,
+            chat_id: chat_id.to_owned(),
+            notified: false,
+            pid,
+            exit: Some(exit),
+        });
+        Ok(id)
+    }
+
+    /// The last `max_bytes` of a job's output, if it exists.
+    pub fn tail_text(&self, id: &str, max_bytes: usize) -> Option<String> {
+        let jobs = self.jobs.lock().ok()?;
+        let job = jobs.iter().find(|job| job.id == id)?;
+        let total = std::fs::metadata(&job.output).map(|m| m.len()).unwrap_or(0);
+        job.read_slice(total.saturating_sub(max_bytes as u64), max_bytes).ok()
     }
 
     /// Install the host's completion handler. Idempotent.
@@ -332,8 +439,67 @@ impl JobRegistry {
                 command: job.command.clone(),
                 status: job.status.label(),
                 running_for: job.started.elapsed(),
+                chat_id: job.chat_id.clone(),
+                last_output: job.last_line(),
             })
             .collect()
+    }
+
+    /// Wait for jobs to settle — a bounded, scoped, informative version of
+    /// `wait_for_change`.
+    ///
+    /// Watches only @chat_id's jobs (all jobs when it is empty), narrowed to
+    /// @ids when given. Returns as soon as ANY watched job that was running has
+    /// settled, when nothing was running to begin with, on cancellation, or when
+    /// @cap elapses. `settled` names the jobs that finished during the wait.
+    pub fn wait_for_settled(
+        &self,
+        chat_id: &str,
+        ids: &[String],
+        cap: Duration,
+        cancellation: Option<&CancellationToken>,
+    ) -> WaitReport {
+        let watch = |views: Vec<JobView>| -> Vec<JobView> {
+            views
+                .into_iter()
+                .filter(|view| chat_id.is_empty() || view.chat_id == chat_id)
+                .filter(|view| ids.is_empty() || ids.iter().any(|id| *id == view.id))
+                .collect()
+        };
+        let deadline = Instant::now() + cap;
+        let initial = watch(self.list());
+        let running: Vec<String> = initial
+            .iter()
+            .filter(|view| view.status == "running")
+            .map(|view| view.id.clone())
+            .collect();
+        if running.is_empty() {
+            return WaitReport { jobs: initial, settled: Vec::new(), timed_out: false, nothing_running: true };
+        }
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let current = watch(self.list());
+            let settled: Vec<String> = running
+                .iter()
+                .filter(|id| {
+                    current
+                        .iter()
+                        .find(|view| view.id == **id)
+                        .is_none_or(|view| view.status != "running")
+                })
+                .cloned()
+                .collect();
+            let cancelled = cancellation.is_some_and(|token| token.is_cancelled());
+            let timed_out = Instant::now() >= deadline;
+            if !settled.is_empty() || cancelled || timed_out {
+                return WaitReport {
+                    jobs: current,
+                    settled,
+                    timed_out: timed_out && !cancelled,
+                    nothing_running: false,
+                };
+            }
+        }
     }
 
     /// Read a slice of a job's output, so a long log is readable in pieces.
@@ -401,12 +567,40 @@ impl JobRegistry {
 }
 
 impl Job {
+    /// The last non-empty line written so far (control characters removed,
+    /// capped), for status displays. Reads only the file's tail.
+    fn last_line(&self) -> String {
+        let total = std::fs::metadata(&self.output).map(|m| m.len()).unwrap_or(0);
+        let text = self
+            .read_slice(total.saturating_sub(2048), 2048)
+            .unwrap_or_default();
+        let line = text
+            .lines()
+            .rev()
+            .map(|line| line.trim())
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let clean: String = line.chars().filter(|c| !c.is_control()).collect();
+        clean.chars().take(160).collect()
+    }
+
     /// Refresh status from the OS. Cheap: `try_wait` does not block.
     fn poll(&mut self) {
         if !self.status.is_running() {
             return;
         }
         let Some(child) = self.child.as_mut() else {
+            // An adopted process reports through its exit cell.
+            if let Some(cell) = &self.exit {
+                if let Ok(slot) = cell.lock() {
+                    if let Some(code) = *slot {
+                        self.status = match code {
+                            Some(code) => JobStatus::Exited(code),
+                            None => JobStatus::Killed,
+                        };
+                    }
+                }
+            }
             return;
         };
         match child.try_wait() {
@@ -602,5 +796,169 @@ mod tests {
         let (registry, _temp) = registry();
         assert!(registry.output("job-999", 0, 10).is_err());
         assert!(registry.kill("job-999").is_err());
+    }
+
+    fn slow_command(marker_file: &str) -> String {
+        // Appends ONE line to the marker file, idles ~3s, then prints `finished`.
+        #[cfg(windows)]
+        {
+            format!("echo ran>> {marker_file} & ping -n 4 127.0.0.1 >nul & echo finished")
+        }
+        #[cfg(not(windows))]
+        {
+            format!("echo ran >> {marker_file}; sleep 3; echo finished")
+        }
+    }
+
+    /// THE bug: past the foreground threshold the shell tool killed the command
+    /// and started a second copy as a job, so the first stretch of work was
+    /// wasted and anything non-idempotent ran twice. The live process must be
+    /// ADOPTED instead: it runs exactly once, and its output is complete.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_command_is_adopted_not_restarted() {
+        let (registry, _temp) = registry();
+        let work = tempfile::tempdir().unwrap();
+        let command = slow_command("count.txt");
+
+        let run = crate::process::run_shell_with_handoff(
+            &command,
+            Some(work.path()),
+            Duration::from_secs(30),
+            CancellationToken::new(),
+            crate::process::DEFAULT_PROCESS_OUTPUT_LIMIT,
+            crate::sandbox::SandboxPolicy::WorkspaceWrite,
+            Duration::from_millis(700),
+        )
+        .await
+        .unwrap();
+        let crate::process::ShellRun::HandedOff(handed) = run else {
+            panic!("a 3-second command must outlive a 700ms hand-off threshold");
+        };
+        let id = registry.adopt("chat-1", &command, handed).unwrap();
+
+        let mut status = JobStatus::Running;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (_, s, _) = registry.output(&id, 0, 10).unwrap();
+            status = s;
+            if !status.is_running() {
+                break;
+            }
+        }
+        assert_eq!(status, JobStatus::Exited(0), "the adopted process must finish normally");
+
+        let marker = std::fs::read_to_string(work.path().join("count.txt")).unwrap();
+        assert_eq!(
+            marker.lines().count(),
+            1,
+            "the command ran more than once — it was restarted, not adopted: {marker:?}"
+        );
+        let (log, _, _) = registry.output(&id, 0, 4096).unwrap();
+        assert!(log.contains("finished"), "output after the hand-off must be captured: {log:?}");
+    }
+
+    /// A fast command is NOT handed off: it returns its output as it always did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fast_command_finishes_in_the_foreground() {
+        let work = tempfile::tempdir().unwrap();
+        let run = crate::process::run_shell_with_handoff(
+            "echo quick",
+            Some(work.path()),
+            Duration::from_secs(30),
+            CancellationToken::new(),
+            crate::process::DEFAULT_PROCESS_OUTPUT_LIMIT,
+            crate::sandbox::SandboxPolicy::WorkspaceWrite,
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        match run {
+            crate::process::ShellRun::Done(output) => {
+                assert!(output.success);
+                assert!(output.stdout.contains("quick"), "{:?}", output.stdout);
+            }
+            crate::process::ShellRun::HandedOff(_) => panic!("a fast command must not be handed off"),
+        }
+    }
+
+    fn idle_command(label: &str) -> String {
+        #[cfg(windows)]
+        {
+            format!("echo {label}& ping -n 20 127.0.0.1 >nul")
+        }
+        #[cfg(not(windows))]
+        {
+            format!("echo {label}; sleep 20")
+        }
+    }
+
+    /// A wait only watches the CHAT's own jobs — another chat's long-running
+    /// server must not hold this one hostage.
+    #[test]
+    fn a_wait_ignores_other_chats_jobs() {
+        let (registry, _temp) = registry();
+        let id = registry
+            .start_for_chat("chat-A", &idle_command("a"), &std::env::temp_dir())
+            .unwrap();
+        let report = registry.wait_for_settled("chat-B", &[], Duration::from_secs(1), None);
+        assert!(report.nothing_running, "chat-B has no jobs to wait for");
+        assert!(report.jobs.is_empty());
+        let _ = registry.kill(&id);
+    }
+
+    /// The wait is BOUNDED and says what it is waiting on: elapsed time and the
+    /// latest output line, instead of silence.
+    #[test]
+    fn a_timed_out_wait_reports_progress() {
+        let (registry, _temp) = registry();
+        let id = registry
+            .start_for_chat("chat-A", &idle_command("compiling-crate-7"), &std::env::temp_dir())
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let started = Instant::now();
+        let report = registry.wait_for_settled("chat-A", &[], Duration::from_secs(1), None);
+        assert!(report.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(5), "the wait must honour its bound");
+        assert!(report.settled.is_empty());
+        let view = report.jobs.iter().find(|v| v.id == id).expect("job in report");
+        assert_eq!(view.status, "running");
+        assert!(view.last_output.contains("compiling-crate-7"), "{:?}", view.last_output);
+        let _ = registry.kill(&id);
+    }
+
+    /// A wait returns the moment a watched job finishes — not at the cap.
+    #[test]
+    fn a_wait_returns_when_a_job_finishes() {
+        let (registry, _temp) = registry();
+        let id = registry
+            .start_for_chat("chat-A", "echo done-fast", &std::env::temp_dir())
+            .unwrap();
+        let started = Instant::now();
+        let report = registry.wait_for_settled("chat-A", &[], Duration::from_secs(30), None);
+        assert!(!report.timed_out);
+        assert!(report.settled.contains(&id), "{:?}", report.settled);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// `ids` narrows the wait to the jobs the model named.
+    #[test]
+    fn a_wait_can_target_specific_jobs() {
+        let (registry, _temp) = registry();
+        let slow = registry
+            .start_for_chat("chat-A", &idle_command("slow"), &std::env::temp_dir())
+            .unwrap();
+        let fast = registry
+            .start_for_chat("chat-A", "echo fast", &std::env::temp_dir())
+            .unwrap();
+        let report = registry.wait_for_settled(
+            "chat-A",
+            std::slice::from_ref(&fast),
+            Duration::from_secs(30),
+            None,
+        );
+        assert!(report.settled.contains(&fast));
+        assert!(!report.settled.contains(&slow));
+        assert!(report.jobs.iter().all(|v| v.id == fast), "only the named job is reported");
+        let _ = registry.kill(&slow);
     }
 }
