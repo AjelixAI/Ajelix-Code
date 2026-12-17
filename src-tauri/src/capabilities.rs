@@ -1,16 +1,17 @@
 //! Hosted capability tools and the local memory store.
 //!
-//! Four tools execute through the hosted Ajelix OpenAI-compatible API with the
+//! Three tools execute through the hosted Ajelix OpenAI-compatible API with the
 //! signed-in bearer token and optional tenant header:
 //!
 //! * `generate_image` — `POST /images/generations` (`ajelix-image`), saved into
 //!   the project workspace under `images/`.
-//! * `ocr` — `POST /chat/completions` (`ajelix-ocr`) with a PDF file part or an
-//!   image data URL.
 //! * `transcribe` — `POST /audio/transcriptions` (`ajelix-asr`) multipart.
 //! * `web_search` — API-backed search/fetch. No route is documented today, so a
 //!   missing route surfaces as an explicit `NOT_CONFIGURED` tool error; the
 //!   desktop never scrapes or fetches pages directly.
+//!
+//! Images and PDFs are handled locally inside `read_file` (native text
+//! extraction + pure-Rust page rendering for vision models).
 //!
 //! `memory` is fully local: entries live in app-data, not in the workspace, and
 //! read-modify-write cycles are serialized process-wide.
@@ -36,18 +37,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 
 pub const IMAGE_MODEL: &str = "ajelix-image";
-pub const OCR_MODEL: &str = "ajelix-ocr";
 pub const TRANSCRIBE_MODEL: &str = "ajelix-asr";
 
 pub const IMAGE_PATH: &str = "images/generations";
-pub const CHAT_PATH: &str = "chat/completions";
-/// The documented OCR route. The chat endpoint cannot accept a `file` content
-/// part at all — it answers "Unsupported chat content part type: 'file'" — so
-/// OCR never worked against it, and was not exercised until a PDF was tried.
-pub const OCR_PATH: &str = "ocr";
-/// Per-page output budget. JSON extraction of a dense page needs 2000-3000;
-/// below that the reply is truncated mid-object.
-const OCR_MAX_TOKENS: u32 = 4096;
 pub const AUDIO_PATH: &str = "audio/transcriptions";
 
 // The hosted API documents no web-search or page-fetch route today, so both
@@ -55,13 +47,10 @@ pub const AUDIO_PATH: &str = "audio/transcriptions";
 // contacting search engines or arbitrary pages from the desktop. The host can
 // supply documented routes later through `HostedCapabilityConfig::with_web_routes`.
 pub const IMAGE_TIMEOUT: Duration = Duration::from_secs(180);
-pub const OCR_TIMEOUT: Duration = Duration::from_secs(120);
 pub const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(180);
 pub const WEB_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MAX_PROMPT_CHARS: usize = 8_000;
-const MAX_INSTRUCTIONS_CHARS: usize = 2_000;
-const MAX_OCR_INPUT_BYTES: usize = 20 * 1024 * 1024;
 const MAX_AUDIO_INPUT_BYTES: usize = 20 * 1024 * 1024;
 const MAX_IMAGE_OUTPUT_BYTES: usize = 20 * 1024 * 1024;
 const MAX_IMAGE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -727,242 +716,6 @@ impl AgentTool for GenerateImageTool {
     }
 }
 
-// -------------------------------------------------------------------- OCR
-
-enum DocumentKind {
-    Pdf,
-    Image(&'static str),
-}
-
-fn document_kind(path: &str) -> ToolOutcome<DocumentKind> {
-    match extension_of(path).as_str() {
-        "pdf" => Ok(DocumentKind::Pdf),
-        "png" => Ok(DocumentKind::Image("image/png")),
-        "jpg" | "jpeg" => Ok(DocumentKind::Image("image/jpeg")),
-        "webp" => Ok(DocumentKind::Image("image/webp")),
-        "gif" => Ok(DocumentKind::Image("image/gif")),
-        "bmp" => Ok(DocumentKind::Image("image/bmp")),
-        "tif" | "tiff" => Ok(DocumentKind::Image("image/tiff")),
-        _ => Err(Failure::tool(
-            "OCR_UNSUPPORTED_TYPE",
-            format!("ocr accepts PDF and image files; '{path}' is not supported"),
-        )),
-    }
-}
-
-pub struct OcrTool {
-    client: HostedClient,
-    workspace: Arc<FileTree>,
-}
-
-impl OcrTool {
-    pub fn new(config: HostedCapabilityConfig, workspace: Arc<FileTree>) -> AppResult<Self> {
-        Ok(Self {
-            client: HostedClient::new(config)?,
-            workspace,
-        })
-    }
-
-    async fn run(
-        &self,
-        arguments: Value,
-        context: &ToolExecutionContext,
-        cancellation: &CancellationToken,
-    ) -> ToolOutcome<ToolResult> {
-        let raw_path = required_text(&arguments, "path", MAX_URL_CHARS)?;
-        let relative = workspace_relative_path(&raw_path)?;
-        let kind = document_kind(&relative)?;
-
-        // `instructions` becomes the per-page PROMPT. The system turn stays the
-        // platform default unless the caller supplies `system`, because the
-        // documented guidance is explicit: a schema blob with "required" forces
-        // the model to invent values for fields the document does not contain.
-        let prompt = optional_text(&arguments, "instructions", MAX_INSTRUCTIONS_CHARS)?;
-        let system = optional_text(&arguments, "system", MAX_INSTRUCTIONS_CHARS)?;
-
-        let pages: Option<Vec<usize>> = arguments
-            .get("pages")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_u64)
-                    .map(|n| n as usize)
-                    .collect::<Vec<_>>()
-            })
-            .filter(|list| !list.is_empty());
-
-        let project_id = context.project_id.to_string();
-        let bytes = tool_error(
-            "OCR_READ_FAILED",
-            self.workspace.read_bytes(&project_id, &relative),
-        )?;
-        if bytes.is_empty() {
-            return Err(Failure::tool(
-                "OCR_READ_FAILED",
-                format!("{relative} is empty"),
-            ));
-        }
-        if bytes.len() > MAX_OCR_INPUT_BYTES {
-            return Err(Failure::tool(
-                "OCR_INPUT_TOO_LARGE",
-                format!(
-                    "{relative} is {} bytes; the OCR input limit is {MAX_OCR_INPUT_BYTES}",
-                    bytes.len()
-                ),
-            ));
-        }
-
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let media_type = match kind {
-            DocumentKind::Pdf => "application/pdf",
-            DocumentKind::Image(media_type) => media_type,
-        };
-        let mut body = json!({
-            "model": OCR_MODEL,
-            "document": {
-                "type": "document_url",
-                "document_url": format!("data:{media_type};base64,{encoded}"),
-            },
-            // Extraction, so no sampling: the documented default is 0 and any
-            // temperature above it makes a transcription non-reproducible.
-            "temperature": 0,
-            "max_tokens": OCR_MAX_TOKENS,
-        });
-        if let Some(prompt) = prompt.as_deref() {
-            body["prompt"] = json!(prompt);
-        }
-        if let Some(system) = system.as_deref() {
-            body["system"] = json!(system);
-        }
-        if let Some(pages) = pages.as_ref() {
-            body["pages"] = json!(pages);
-        }
-
-        let request = self
-            .client
-            .request(reqwest::Method::POST, OCR_PATH, OCR_TIMEOUT)
-            .json(&body);
-        let (status, text) =
-            send_text(request, cancellation, "ocr", MAX_TEXT_RESPONSE_BYTES).await?;
-        ensure_success(status, &text, "ocr")?;
-        let payload = parse_json("ocr", &text)?;
-
-        // pages[] is the contract. A single-page document still returns one
-        // entry, so there is no chat-shaped fallback to write.
-        let entries = payload
-            .get("pages")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                Failure::tool(
-                    "OCR_UNEXPECTED_RESPONSE",
-                    format!(
-                        "the OCR response had no pages[]: {}",
-                        snippet(&text, MAX_ERROR_BODY_CHARS)
-                    ),
-                )
-            })?;
-        if entries.is_empty() {
-            return Err(Failure::tool(
-                "OCR_EMPTY",
-                "the OCR response contained no pages",
-            ));
-        }
-
-        let mut output = String::new();
-        let mut processed = 0usize;
-        for entry in entries {
-            let index = entry.get("index").and_then(Value::as_u64).unwrap_or(0);
-            let markdown = entry
-                .get("markdown")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim();
-            if markdown.is_empty() {
-                continue;
-            }
-            processed += 1;
-            // Page markers matter for a scanned contract: a value's page is
-            // often how the user finds it again. One page needs no marker.
-            if entries.len() > 1 {
-                output.push_str(&format!("## page {}\n\n", index + 1));
-            }
-            output.push_str(markdown);
-            output.push_str("\n\n");
-        }
-        let output = output.trim_end().to_owned();
-        if output.is_empty() {
-            return Err(Failure::tool(
-                "OCR_EMPTY",
-                "the OCR model returned no text for any page",
-            ));
-        }
-
-        let (output, truncated) = truncate_chars(&output, MAX_TEXT_OUTPUT_CHARS);
-        let output = if truncated {
-            format!("{output}\n\n[output truncated]")
-        } else {
-            output
-        };
-        let mut metadata = Map::new();
-        metadata.insert("model".into(), json!(OCR_MODEL));
-        metadata.insert("path".into(), json!(relative.clone()));
-        metadata.insert("pagesProcessed".into(), json!(processed));
-        metadata.insert("truncated".into(), json!(truncated));
-        Ok(ToolResult::success_with_metadata(output, metadata))
-    }
-}
-
-#[async_trait]
-impl AgentTool for OcrTool {
-    fn name(&self) -> &str {
-        "ocr"
-    }
-
-    fn description(&self) -> &str {
-        "Extract text, forms, and tables from PDFs or scanned documents. THIS is how you read a PDF — do not shell out to pdftotext, python, or any PDF library, and do not try to open a PDF with read_file: it is binary. Do NOT use ocr to visually inspect screenshots, websites, or UI layouts — use read_file on the image instead so you see it directly with vision. Pass the workspace-relative path and the engine pages it. Bills per page: every page of a PDF, one page per image. Returns markdown per page, with `## page N` markers when there is more than one.\n\nFor structured output (invoice fields, a form) pass `instructions` describing the fields. Say explicitly what to do with a field the document does not contain — otherwise the model invents a confident value rather than leaving it empty."
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Workspace-relative path of the PDF or image, e.g. `docs/scan.pdf` or `receipts/till.png`. Absolute paths are rejected."
-                },
-                "instructions": {
-                    "type": "string",
-                    "description": "What to extract. Omit for a plain transcription. For fields, list them and add: \"Use null for any field that does not appear in the document; never guess.\""
-                },
-                "system": {
-                    "type": "string",
-                    "description": "Optional replacement for the default extraction prompt. Rarely needed; prefer instructions."
-                },
-                "pages": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0 },
-                    "description": "Zero-based page subset for a PDF, e.g. [0] or [0,2]. Omit to read every page."
-                }
-            },
-            "required": ["path"]
-        })
-    }
-
-    fn timeout(&self) -> Option<Duration> {
-        Some(OCR_TIMEOUT)
-    }
-
-    async fn execute(
-        &self,
-        arguments: Value,
-        context: ToolExecutionContext,
-        cancellation: CancellationToken,
-    ) -> ajelix_agent::Result<ToolResult> {
-        finish(self.run(arguments, &context, &cancellation).await)
-    }
-}
-
 // ------------------------------------------------------------- transcribe
 
 fn audio_media_type(path: &str) -> ToolOutcome<&'static str> {
@@ -1080,7 +833,7 @@ impl AgentTool for TranscribeTool {
     }
 
     fn description(&self) -> &str {
-        "Transcribe an AUDIO file (mp3, wav, m4a, webm, ogg, flac...) to text via speech recognition. Bills per audio second. Use when the user uploads a recording, meeting, voicemail, or podcast and wants its spoken content as text. Pass its workspace-relative path (e.g. `recordings/call.mp3`). For PDFs or images use the ocr tool instead — this is audio only."
+        "Transcribe an AUDIO file (mp3, wav, m4a, webm, ogg, flac...) to text via speech recognition. Bills per audio second. Use when the user uploads a recording, meeting, voicemail, or podcast and wants its spoken content as text. Pass its workspace-relative path (e.g. `recordings/call.mp3`). For PDFs or images use read_file instead — this is audio only."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -2409,16 +2162,7 @@ mod tests {
     }
 
     #[test]
-    fn document_and_audio_types_are_classified() {
-        assert!(matches!(
-            document_kind("scan.pdf").unwrap(),
-            DocumentKind::Pdf
-        ));
-        assert!(matches!(
-            document_kind("photo.JPG").unwrap(),
-            DocumentKind::Image("image/jpeg")
-        ));
-        assert!(document_kind("notes.txt").is_err());
+    fn audio_types_are_classified() {
         assert_eq!(audio_media_type("meeting.m4a").unwrap(), "audio/mp4");
         assert!(audio_media_type("movie.mkv").is_err());
     }
@@ -2462,7 +2206,7 @@ mod tests {
         let workspace = Arc::new(FileTree::new(storage.clone()));
         let config = HostedCapabilityConfig::new("https://example.test/api/v1", "token");
 
-        let image = GenerateImageTool::new(config.clone(), workspace.clone()).unwrap();
+        let image = GenerateImageTool::new(config.clone(), workspace).unwrap();
         assert_eq!(image.name(), "generate_image");
         assert!(image.description().starts_with("Generate an image from a text description."));
         assert_eq!(image.timeout(), Some(IMAGE_TIMEOUT));
@@ -2470,16 +2214,6 @@ mod tests {
             image.parameters_schema()["required"],
             json!(["prompt"])
         );
-
-        let ocr = OcrTool::new(config.clone(), workspace).unwrap();
-        assert_eq!(ocr.name(), "ocr");
-        // The description now leads with the ACTION, because the model was
-        // shelling out to PDF tools instead of calling this one.
-        assert!(ocr
-            .description()
-            .starts_with("Extract text, forms, and tables from PDFs"));
-        assert!(ocr.description().contains("use read_file on the image"));
-        assert_eq!(ocr.timeout(), Some(OCR_TIMEOUT));
 
         let transcribe = TranscribeTool::new(config.clone(), Arc::new(FileTree::new(storage.clone())))
             .unwrap();

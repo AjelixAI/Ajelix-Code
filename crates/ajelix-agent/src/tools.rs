@@ -185,6 +185,22 @@ impl ToolResult {
         }
     }
 
+    /// Return a rich multi-part tool result (e.g. rendered PDF pages as images
+    /// interleaved with page headers) while keeping `output` as the concise
+    /// text summary shown in tool rows and logs.
+    pub fn with_content_parts(
+        output: impl Into<String>,
+        files_read: Option<Vec<String>>,
+        content_parts: Vec<AgentContentPart>,
+    ) -> Self {
+        Self {
+            output: output.into(),
+            files_read,
+            content_parts: Some(content_parts),
+            ..Self::default()
+        }
+    }
+
     fn to_message(&self, call: &AgentToolCall, model: &str) -> AgentMessage {
         let content = match &self.content_parts {
             Some(parts) => AgentContent::Parts(parts.clone()),

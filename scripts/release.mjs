@@ -22,7 +22,7 @@ import path from 'node:path';
 
 // Artifact paths below are repo-relative; npm runs this from the repo root.
 // Failing loudly beats hashing the wrong file.
-const FEED_REPO = process.env.RELEASE_FEED_REPO ?? 'AjelixAI/ajelixcode-releases';
+const FEED_REPO = process.env.RELEASE_FEED_REPO ?? 'AjelixAI/Ajelix-Code';
 const API = 'https://api.github.com';
 const UPLOADS = 'https://uploads.github.com';
 

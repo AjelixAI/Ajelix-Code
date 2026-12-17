@@ -60,6 +60,14 @@ impl LocalTools {
         run_blocking(move || workspace.read_external(&project_id, &path)).await
     }
 
+    /// Read raw bytes of an absolute path OUTSIDE the project, if a read grant covers it.
+    pub async fn read_external_bytes(&self, project_id: &str, path: &str) -> Result<Vec<u8>> {
+        let workspace = self.workspace.clone();
+        let project_id = project_id.to_owned();
+        let path = path.to_owned();
+        run_blocking(move || workspace.read_external_bytes(&project_id, &path)).await
+    }
+
     pub async fn write(
         &self,
         _chat_id: &str,

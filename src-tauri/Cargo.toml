@@ -1,6 +1,6 @@
 [package]
 name = "ajelix-code"
-version = "0.15.8"
+version = "0.15.9"
 description = "AjelixCode local-first agent desktop host"
 # Two binaries now ship: the Tauri desktop app and the headless `ajelix-run`
 # console mode. Without this Tauri cannot tell which is the app and the
@@ -62,6 +62,10 @@ memchr = "2"
 # the plugin format is a directory tree, so the archive is the transport.
 flate2 = "1"
 tar = "0.4"
+# Native offline PDF support for read_file: text extraction for digital PDFs
+# and pure-Rust page rasterization to PNG for scanned/visual PDFs.
+pdf-extract = "0.12"
+hayro = "0.10"
 
 # Only the Win32 bindings are genuinely Windows-specific. Everything below them
 # was ALSO gated to Windows, which made the crate impossible to build on Linux —

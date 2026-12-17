@@ -1,6 +1,7 @@
 //! Desktop engine host: authenticated provider, local tools and run dispatch.
 
 mod events;
+mod pdf;
 mod prompt;
 mod tools;
 #[cfg(test)]
@@ -1207,12 +1208,6 @@ impl EngineHost {
                     &provider_settings,
                 );
             if let Ok(tool) = crate::capabilities::GenerateImageTool::new(
-                hosted_capabilities.clone(),
-                self.workspace.clone(),
-            ) {
-                registry.register(Arc::new(tool));
-            }
-            if let Ok(tool) = crate::capabilities::OcrTool::new(
                 hosted_capabilities.clone(),
                 self.workspace.clone(),
             ) {

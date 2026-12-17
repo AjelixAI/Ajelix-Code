@@ -71,7 +71,7 @@ impl AgentTool for FsTool {
     }
     fn description(&self) -> &str {
         match self.kind {
-            FsKind::Read => "Read a workspace file. For UTF-8 text files, returns text (optionally sliced via offset/limit). For images (.png, .jpg, .jpeg, .webp, .gif), attaches the image directly into your visual context so you can inspect screenshots, UI layouts, and designs visually (use this instead of ocr for visual inspection). Read before editing: an edit must reproduce the file's exact bytes. Project-relative paths stay inside the project; an absolute path outside it needs a granted directory (ask the user).",
+            FsKind::Read => "Read a workspace file. For UTF-8 text files, returns text (optionally sliced via offset/limit). For images (.png, .jpg, .jpeg, .webp, .gif), attaches the image directly into your visual context so you can inspect screenshots, UI layouts, and designs visually. For PDFs (.pdf), extracts text per page for digital PDFs or automatically renders scanned/image-only pages as PNG images into your visual context — pass `pages` (e.g. \"1-5\" or \"1,3,7\") to choose pages, or `visual: true` to inspect charts, forms, and layouts visually. Read before editing: an edit must reproduce the file's exact bytes. Project-relative paths stay inside the project; an absolute path outside it needs a granted directory (ask the user).",
             // Measured: because no description said so, the model built a Go
             // file by chaining `echo` into a new subdirectory — 400 characters
             // of shell that broke on the first redirect — instead of calling
@@ -86,7 +86,17 @@ impl AgentTool for FsTool {
     fn parameters_schema(&self) -> Value {
         match self.kind {
             FsKind::Read => {
-                json!({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative path"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"required":["path"]})
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Workspace-relative path (or granted external absolute path)"},
+                        "offset": {"type": "integer", "minimum": 0},
+                        "limit": {"type": "integer", "minimum": 1},
+                        "pages": {"type": "string", "description": "PDF only: 1-based page range such as '1-5' or '1,3,7' (default: first 15 pages for text PDFs, first 5 pages for scanned/visual PDFs)"},
+                        "visual": {"type": "boolean", "description": "PDF only: set true to render pages as images instead of extracting text (useful for charts, diagrams, forms, or layout inspection)"}
+                    },
+                    "required": ["path"]
+                })
             }
             FsKind::Write => {
                 json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]})
@@ -140,27 +150,66 @@ impl AgentTool for FsTool {
                 let is_absolute = std::path::Path::new(path).is_absolute()
                     || path.starts_with("~/")
                     || path.starts_with("$HOME/");
-                if !is_absolute {
-                    if let Some(media_type) = image_media_type(path) {
-                        use base64::Engine as _;
-                        const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-                        let read_img = self.tools.read_bytes(&self.project_id, path).await.and_then(|bytes| {
-                            if bytes.len() > MAX_IMAGE_BYTES {
-                                return Err(crate::error::error(format!(
-                                    "{path} is {} bytes; direct image read limit is {MAX_IMAGE_BYTES} bytes",
-                                    bytes.len()
-                                )));
-                            }
-                            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                            Ok(ToolResult::image(path, &encoded, media_type))
-                        });
-                        return read_img.map_err(|error| {
-                            ajelix_agent::AgentError::new(
-                                ajelix_agent::ErrorKind::Tool,
-                                error.to_string(),
-                            )
-                        });
+                if let Some(media_type) = image_media_type(path) {
+                    use base64::Engine as _;
+                    const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+                    let raw = if is_absolute {
+                        self.tools.read_external_bytes(&self.project_id, path).await
+                    } else {
+                        self.tools.read_bytes(&self.project_id, path).await
+                    };
+                    let read_img = raw.and_then(|bytes| {
+                        if bytes.len() > MAX_IMAGE_BYTES {
+                            return Err(crate::error::error(format!(
+                                "{path} is {} bytes; direct image read limit is {MAX_IMAGE_BYTES} bytes",
+                                bytes.len()
+                            )));
+                        }
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        Ok(ToolResult::image(path, &encoded, media_type))
+                    });
+                    return read_img.map_err(|error| {
+                        ajelix_agent::AgentError::new(
+                            ajelix_agent::ErrorKind::Tool,
+                            error.to_string(),
+                        )
+                    });
+                }
+                if is_pdf_path(path) {
+                    let pages = arguments
+                        .get("pages")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    let visual = arguments
+                        .get("visual")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let bytes = if is_absolute {
+                        self.tools.read_external_bytes(&self.project_id, path).await
+                    } else {
+                        self.tools.read_bytes(&self.project_id, path).await
                     }
+                    .map_err(|error| {
+                        ajelix_agent::AgentError::new(
+                            ajelix_agent::ErrorKind::Tool,
+                            error.to_string(),
+                        )
+                    })?;
+                    let owned_path = path.to_owned();
+                    let pdf_result = tokio::task::spawn_blocking(move || {
+                        super::pdf::read_pdf_bytes(&owned_path, bytes, pages.as_deref(), visual)
+                    })
+                    .await
+                    .map_err(|err| {
+                        ajelix_agent::AgentError::new(
+                            ajelix_agent::ErrorKind::Tool,
+                            format!("PDF reader task failed: {err}"),
+                        )
+                    })?
+                    .map_err(|err| {
+                        ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, err)
+                    })?;
+                    return Ok(pdf_result);
                 }
                 let read = if is_absolute {
                     self.tools.read_external(&self.project_id, path).await
@@ -495,6 +544,13 @@ fn image_media_type(path: &str) -> Option<&'static str> {
         "gif" => Some("image/gif"),
         _ => None,
     }
+}
+
+fn is_pdf_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
 /// Shape a finished shell run into what the model reads.

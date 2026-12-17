@@ -376,6 +376,13 @@ impl FileTree {
         String::from_utf8(bytes).map_err(|_| error("external file is not valid UTF-8"))
     }
 
+    /// Read raw bytes of a file OUTSIDE the project root, from a granted directory
+    /// (used for native image and PDF reads via `read_file`).
+    pub fn read_external_bytes(&self, project_id: &str, absolute: &str) -> Result<Vec<u8>> {
+        let path = self.resolve_external(project_id, absolute, Access::Read)?;
+        Storage::bounded_read(&path, MAX_WORKSPACE_FILE_BYTES)
+    }
+
     /// Write a file OUTSIDE the project root, from a granted directory.
     ///
     /// Requires a WRITE grant on that directory. Creates the file when absent,
