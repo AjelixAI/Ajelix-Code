@@ -449,12 +449,6 @@ impl OpenAiCompatibleProvider {
         prompt_tokenizer().count_messages(messages) as u64
     }
 
-    fn estimate_serialized_prompt(messages: &Value) -> u64 {
-        serde_json::to_string(messages)
-            .map(|json| prompt_tokenizer().count(&json) as u64)
-            .unwrap_or(0)
-    }
-
     pub fn parse_stream_chunk(&self, json: &str) -> Result<Option<ProviderResponseChunk>> {
         Self::parse_stream_chunk_with_field(json, self.config.reasoning_field.as_deref())
     }

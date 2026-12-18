@@ -119,9 +119,11 @@ impl AgentLoop {
 
             let mut length_recoveries = 0_u32;
             let mut reasoning_only_turns = 0_u32;
+            let mut last_compacted_iteration: Option<usize> = None;
             const MAX_REASONING_ONLY_TURNS: u32 = 3;
             const MAX_LENGTH_RECOVERIES: u32 = 3;
             const MAX_CONTEXT_PRUNES_PER_TURN: u32 = 3;
+            const MID_LOOP_COMPACT_COOLDOWN_TURNS: usize = 5;
 
             'loop_iterations: while !is_terminal(state.status)
                 && this.options.max_depth.is_none_or(|cap| state.iteration < cap) {
@@ -150,28 +152,28 @@ impl AgentLoop {
                         state.status = LoopStatus::Completed;
                         break;
                     }
-                    // Proactive mid-loop compaction for long single-prompt runs:
-                    // only fires when estimated history crosses 75% of the
-                    // context window so normal runs keep 100% KV prefix reuse,
-                    // while 50-150 turn runs never balloon into 400s/timeouts.
-                    if context.max_context_tokens > 0 {
-                        let approx_tokens: usize = message_list
-                            .iter()
-                            .map(|m| {
-                                let content_len = m
-                                    .content_as_display_text()
-                                    .map(|s| s.len())
-                                    .unwrap_or(0);
-                                let reasoning_len = m
-                                    .reasoning
-                                    .as_deref()
-                                    .map(str::len)
-                                    .unwrap_or(0);
-                                (content_len + reasoning_len) / 4 + 16
-                            })
-                            .sum();
+                    // Structured mid-loop checkpoint compaction for marathon
+                    // single-prompt runs: only fires when history crosses 75%
+                    // of the context window (with a 5-turn cooldown), so normal
+                    // runs keep 100% KV prefix stability while 60-150 turn runs
+                    // fold cleanly from 75% -> ~30% with full structured memory.
+                    let cooldown_ok = last_compacted_iteration
+                        .is_none_or(|prev| state.iteration.saturating_sub(prev) >= MID_LOOP_COMPACT_COOLDOWN_TURNS);
+                    if cooldown_ok && context.max_context_tokens > 0 {
+                        let approx_tokens = estimate_messages_tokens(&message_list);
                         if approx_tokens > (context.max_context_tokens * 75) / 100 {
-                            prune_messages_for_overflow(&mut message_list, 0);
+                            if compact_mid_loop_checkpoint(
+                                &mut message_list,
+                                this.provider.as_ref(),
+                                &context,
+                                &loop_token,
+                            )
+                            .await
+                            {
+                                last_compacted_iteration = Some(state.iteration);
+                            } else if prune_messages_for_overflow(&mut message_list, 0) {
+                                last_compacted_iteration = Some(state.iteration);
+                            }
                         }
                     }
                     state.reset();
@@ -860,6 +862,218 @@ fn concise_provider_error(error: &AgentError) -> String {
 
 fn truncate_str_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+fn estimate_message_tokens(m: &AgentMessage) -> usize {
+    let content_len = m.content_as_display_text().map(|s| s.len()).unwrap_or(0);
+    let reasoning_len = m.reasoning.as_deref().map(str::len).unwrap_or(0);
+    let calls_len: usize = m
+        .tool_calls
+        .as_ref()
+        .map(|calls| {
+            calls
+                .iter()
+                .map(|c| c.function.name.len() + c.function.arguments.len() + 24)
+                .sum()
+        })
+        .unwrap_or(0);
+    (content_len + reasoning_len + calls_len) / 4 + 16
+}
+
+fn estimate_messages_tokens(messages: &[AgentMessage]) -> usize {
+    messages.iter().map(estimate_message_tokens).sum()
+}
+
+/// Group messages into atomic slices so an `assistant(tool_calls)` message and
+/// all of its `role: "tool"` replies are never split apart during compaction.
+fn partition_atomic_groups(messages: &[AgentMessage]) -> Vec<std::ops::Range<usize>> {
+    let mut groups = Vec::new();
+    let mut i = 0;
+    while i < messages.len() {
+        let start = i;
+        let has_calls = messages[i].role == "assistant"
+            && messages[i]
+                .tool_calls
+                .as_ref()
+                .is_some_and(|c| !c.is_empty());
+        i += 1;
+        if has_calls {
+            while i < messages.len() && messages[i].role == "tool" {
+                i += 1;
+            }
+        }
+        groups.push(start..i);
+    }
+    groups
+}
+
+/// Build a deterministic fallback ledger from compacted middle messages so
+/// mid-loop compaction never fails even if the summarizer LLM call errors.
+fn deterministic_mid_loop_ledger(middle: &[AgentMessage]) -> String {
+    let mut actions = Vec::new();
+    for m in middle {
+        if let Some(calls) = m.tool_calls.as_ref() {
+            for c in calls {
+                let preview = truncate_str_chars(&c.function.arguments, 140);
+                actions.push(format!("- {}({})", c.function.name, preview));
+            }
+        }
+        if m.role == "assistant" {
+            if let Some(text) = m.content_as_display_text() {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    actions.push(format!("- Assistant: {}", truncate_str_chars(trimmed, 200)));
+                }
+            }
+        }
+    }
+    if actions.len() > 60 {
+        let omitted = actions.len() - 60;
+        let tail = actions.split_off(omitted);
+        actions = vec![format!("(... {omitted} earlier actions omitted ...)")];
+        actions.extend(tail);
+    }
+    format!(
+        "[MID-RUN CHECKPOINT — earlier tool steps compacted to stay within context budget]\n\
+         ===RECENT_ACTIONS_LEDGER===\n{}\n\
+         Continue directly from the current state below without redoing completed work.",
+        actions.join("\n")
+    )
+}
+
+/// Fold older middle execution groups into a single structured rolling
+/// checkpoint while preserving:
+///   1. System prompt + original user task prompt (immutable contract)
+///   2. Most recent ~25% of context budget (minimum 4 atomic groups) verbatim
+///   3. Atomic `assistant(tool_calls)` -> `tool` pairing (zero orphaned calls)
+async fn compact_mid_loop_checkpoint(
+    messages: &mut Vec<AgentMessage>,
+    provider: &dyn AIProvider,
+    context: &AgentRunContext,
+    cancellation: &CancellationToken,
+) -> bool {
+    // Keep system prompt + first user task message as the immutable head.
+    let mut head_end = 0;
+    while head_end < messages.len() && messages[head_end].role == "system" {
+        head_end += 1;
+    }
+    if head_end < messages.len() && messages[head_end].role == "user" {
+        head_end += 1;
+    }
+    if messages.len() <= head_end + 6 {
+        return false;
+    }
+
+    let groups = partition_atomic_groups(&messages[head_end..]);
+    if groups.len() <= 5 {
+        return false;
+    }
+
+    // Protect recent groups up to ~25% of max_context_tokens (at least 4 groups).
+    let tail_budget = (context.max_context_tokens / 4).max(12_000);
+    let mut tail_tokens = 0usize;
+    let mut protect_group_start = groups.len();
+    for g_idx in (0..groups.len()).rev() {
+        let range = &groups[g_idx];
+        let g_tokens: usize = messages[head_end + range.start..head_end + range.end]
+            .iter()
+            .map(estimate_message_tokens)
+            .sum();
+        let kept_groups = groups.len() - protect_group_start;
+        if kept_groups >= 4 && tail_tokens + g_tokens > tail_budget {
+            break;
+        }
+        tail_tokens += g_tokens;
+        protect_group_start = g_idx;
+    }
+    if protect_group_start < 2 {
+        return false;
+    }
+
+    let middle_start = head_end;
+    let middle_end = head_end + groups[protect_group_start].start;
+    let middle = &messages[middle_start..middle_end];
+    if middle.is_empty() {
+        return false;
+    }
+
+    // Build bounded transcript (max ~24 KiB) for the summarizer call.
+    let mut transcript = String::new();
+    for m in middle {
+        if transcript.len() >= 24_000 {
+            transcript.push_str("\n...[transcript truncated]...\n");
+            break;
+        }
+        if m.role == "assistant" {
+            if let Some(calls) = m.tool_calls.as_ref() {
+                for c in calls {
+                    transcript.push_str(&format!(
+                        "CALL {}: {}\n",
+                        c.function.name,
+                        truncate_str_chars(&c.function.arguments, 220)
+                    ));
+                }
+            }
+            if let Some(text) = m.content_as_display_text() {
+                let t = text.trim();
+                if !t.is_empty() {
+                    transcript.push_str(&format!("ASSISTANT: {}\n", truncate_str_chars(t, 400)));
+                }
+            }
+        } else if m.role == "tool" {
+            let name = m.name.as_deref().unwrap_or("tool");
+            let text = m.content_as_display_text().unwrap_or_default();
+            transcript.push_str(&format!(
+                "RESULT {}: {}\n",
+                name,
+                truncate_str_chars(text.trim(), 320)
+            ));
+        } else if m.role == "user" {
+            let text = m.content_as_display_text().unwrap_or_default();
+            transcript.push_str(&format!("USER: {}\n", truncate_str_chars(text.trim(), 320)));
+        }
+    }
+
+    let summary_prompt = concat!(
+        "Produce a concise, factual MID-RUN CHECKPOINT of the engineering work completed so far.\n",
+        "Preserve exact file paths, symbol names, commands run, test outcomes, errors resolved, and remaining work.\n",
+        "Use these exact headings:\n",
+        "===PROGRESS===\n===FILES_MODIFIED===\n===COMMANDS_AND_RESULTS===\n===OPEN_ISSUES_AND_NEXT_STEPS==="
+    );
+    let mut sum_ctx = context.clone();
+    sum_ctx.current_agent_id = None;
+    sum_ctx.allowed_tools = None;
+    sum_ctx.run_tools = None;
+    sum_ctx.temperature = None;
+    sum_ctx.max_output_tokens = Some(2_048);
+
+    let req = vec![
+        AgentMessage::system(summary_prompt),
+        AgentMessage::user(format!(
+            "Summarize these completed steps into a concise mid-run checkpoint:\n\n{transcript}"
+        )),
+    ];
+
+    let checkpoint_text = match tokio::time::timeout(
+        Duration::from_secs(30),
+        provider.send_message(req, sum_ctx, cancellation.clone()),
+    )
+    .await
+    {
+        Ok(Ok(resp)) if !resp.content.trim().is_empty() => format!(
+            "[MID-RUN CHECKPOINT — earlier tool steps compacted to stay within context budget]\n{}\n\n\
+             Continue directly from the current state below without redoing completed work.",
+            resp.content.trim()
+        ),
+        _ => deterministic_mid_loop_ledger(middle),
+    };
+
+    let mut rebuilt = Vec::with_capacity(head_end + 1 + (messages.len() - middle_end));
+    rebuilt.extend(messages[..head_end].iter().cloned());
+    rebuilt.push(AgentMessage::user(checkpoint_text));
+    rebuilt.extend(messages[middle_end..].iter().cloned());
+    *messages = rebuilt;
+    true
 }
 
 /// Progressively shrink `messages` in-place when a long tool run overflows
