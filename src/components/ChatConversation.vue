@@ -181,7 +181,7 @@ const liveStatus = computed(() => {
   if (p.isRetrying) return `Retrying${p.retryInfo ? ` (${p.retryInfo.attempt}/${p.retryInfo.maxAttempts})` : ''}...`;
   // A tool that is waiting on background work says so, instead of the generic
   // "Running 1 action" that gives no hint why nothing is moving.
-  if ((p.tools || []).some(t => t.status === 'executing' && t.name === 'wait_for_jobs')) {
+  if ((p.tools || []).some(t => t.status === 'executing' && (t.name === 'wait_for_jobs' || t.name === 'job'))) {
     return 'Waiting for background jobs...';
   }
   if (p.generatingTool) {

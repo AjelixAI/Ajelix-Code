@@ -1949,10 +1949,10 @@ impl AgentTool for SubagentTool {
         "subagent"
     }
     fn description(&self) -> &str {
-        "Delegate ONE self-contained task to a subagent that works in its own fresh context, and wait for its answer. Use it to keep expensive exploration out of this conversation: a focused research question, an audit of one area, a scoped implementation. The subagent does NOT see this conversation, so the prompt must contain everything it needs: the goal, the relevant paths, the constraints, and exactly what answer you want back. It returns its conclusion only, not its intermediate steps. Do not delegate work you can do in a call or two, and never delegate a task that needs this conversation's history."
+        "Delegate ONE self-contained task to a subagent that works in its own fresh context. Use it to keep expensive exploration or parallel audits out of this conversation. The subagent does NOT see this conversation, so the prompt must contain everything it needs: the goal, the relevant paths, the constraints, and exactly what answer you want back. By default (`run_in_background: false`) this waits for the subagent's answer; pass `run_in_background: true` when you have independent work to do yourself while the subagent runs (its full result is delivered automatically when it finishes). Do not delegate work you can do in a call or two, and never delegate a task that needs this conversation's history."
     }
     fn parameters_schema(&self) -> Value {
-        json!({"type":"object","properties":{"description":{"type":"string","description":"Short active-voice description of the delegated task, 3-5 words."},"prompt":{"type":"string","description":"The complete, self-contained task. It does not share this conversation's context, so state the goal, the files or area to look at, the constraints, and the exact form of answer you need."},"name":{"type":"string","description":"Optional short name, lowercase letters, digits and hyphens, at most 32 characters. Used as the child chat's topic so you can find it later."},"isolation":{"type":"string","enum":["shared","worktree"],"description":"Optional workspace mode. Omit or 'shared' for read-only exploration; pass 'worktree' to run the subagent in an isolated git worktree so parallel edits cannot collide with the main working tree."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional. Seconds to wait before this call is abandoned. Use it when the work is legitimately slow (a build, a test suite, a child finishing)."},"max_turns":{"type":"integer","minimum":1,"description":"Optional hard cap on the child's turns. Omit for no cap: a child is bounded by its timeout and by stuck-loop detection, not by length. Do not set this unless an external budget requires it."}},"required":["description","prompt"]})
+        json!({"type":"object","properties":{"description":{"type":"string","description":"Short active-voice description of the delegated task, 3-5 words."},"prompt":{"type":"string","description":"The complete, self-contained task. It does not share this conversation's context, so state the goal, the files or area to look at, the constraints, and the exact form of answer you need."},"name":{"type":"string","description":"Optional short name, lowercase letters, digits and hyphens, at most 32 characters. Used as the child chat's topic so you can find it later."},"run_in_background":{"type":"boolean","description":"Optional (default false). Set true to launch the subagent asynchronously and return immediately so you can keep working in parallel while it runs; its full result will be delivered automatically when it finishes. Leave false when you need the answer before your next step."},"isolation":{"type":"string","enum":["shared","worktree"],"description":"Optional workspace mode. Omit or 'shared' for read-only exploration; pass 'worktree' to run the subagent in an isolated git worktree so parallel edits cannot collide with the main working tree."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional. Seconds to wait before this call is abandoned. Use it when the work is legitimately slow (a build, a test suite, a child finishing)."},"max_turns":{"type":"integer","minimum":1,"description":"Optional hard cap on the child's turns. Omit for no cap: a child is bounded by its timeout and by stuck-loop detection, not by length. Do not set this unless an external budget requires it."}},"required":["description","prompt"]})
     }
     /// A child may edit files, so this must never be batched as a read.
     fn is_destructive(&self) -> bool {
@@ -2084,6 +2084,99 @@ impl AgentTool for SubagentTool {
             worktree_cleanup = Some((wt_scope.to_string(), wt_path));
         }
 
+        let run_in_background = arguments
+            .get("run_in_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_turns = arguments
+            .get("max_turns")
+            .and_then(Value::as_u64)
+            .map(|turns| turns as usize);
+
+        if run_in_background {
+            // Detach the background child's cancellation token from this tool
+            // call so it can continue working while the parent runs (or even
+            // outlive an idle parent turn and wake it on completion). It is
+            // still cancellable from its own child chat Stop button and during
+            // app shutdown via `self.runs`.
+            let bg_cancel = CancellationToken::new();
+            guard.child_cancel = bg_cancel.clone();
+            let host = self.host.clone();
+            let project_id = self.project_id.clone();
+            let parent_chat_id = context.chat_id.to_string();
+            let definition = self.definition.clone();
+            let model = self.model.clone();
+            let provider_settings = crate::auth::ProviderSettings {
+                base_url: self.provider_settings.base_url.clone(),
+                model: self.provider_settings.model.clone(),
+                access_token: self.provider_settings.access_token.clone(),
+            };
+            let account = self.account.clone();
+            let bg_agent_name = agent_name.clone();
+            let bg_description = description.to_owned();
+            tokio::spawn(async move {
+                let mut guard = guard;
+                let answer = tokio::time::timeout(
+                    Duration::from_secs(900),
+                    host.run_child_agent(
+                        child_context,
+                        child_message,
+                        definition,
+                        model,
+                        provider_settings,
+                        account,
+                        bg_cancel,
+                        Some(control.clone()),
+                        max_turns,
+                        None,
+                    ),
+                )
+                .await;
+                control.mark_done();
+
+                let mut worktree_note = String::new();
+                if let Some((wt_scope, wt_path)) = worktree_cleanup {
+                    guard.ephemeral_scope = None;
+                    host.workspace.unregister_ephemeral_root(&wt_scope);
+                    let diff = host
+                        .workspace
+                        .worktree_diff(&wt_path)
+                        .await
+                        .unwrap_or_default();
+                    if diff.is_empty() {
+                        let _ = host.workspace.remove_worktree(&project_id, &wt_path).await;
+                    } else {
+                        worktree_note = format!(
+                            "\n\n[Isolated worktree changes at {}]\n{}",
+                            super::prompt::clean_display_path(&wt_path),
+                            diff
+                        );
+                    }
+                }
+                let notice = match answer {
+                    Ok(Ok(text)) => format!(
+                        "[Subagent completed: {bg_agent_name} — {bg_description}]\n\n{text}{worktree_note}"
+                    ),
+                    Ok(Err(err)) => format!(
+                        "[Subagent failed: {bg_agent_name} — {bg_description}]\n\n{err}{worktree_note}"
+                    ),
+                    Err(_) => format!(
+                        "[Subagent timed out after 900s: {bg_agent_name} — {bg_description}]{worktree_note}"
+                    ),
+                };
+                host.deliver_async_completion(
+                    &parent_chat_id,
+                    &notice,
+                    "This background subagent finished while you were idle. Incorporate its findings and update the user.",
+                )
+                .await;
+            });
+            return Ok(ToolResult::success(format!(
+                "Subagent '{agent_name}' started in the background (chat_id={}). Continue your own work; its full result will be delivered automatically when it finishes.",
+                chat.id
+            )));
+        }
+
         let answer = self
             .host
             .run_child_agent(
@@ -2101,10 +2194,7 @@ impl AgentTool for SubagentTool {
                 self.account.clone(),
                 child_cancel,
                 Some(control.clone()),
-                arguments
-                    .get("max_turns")
-                    .and_then(Value::as_u64)
-                    .map(|turns| turns as usize),
+                max_turns,
                 None,
             )
             .await;

@@ -94,11 +94,11 @@ const skillBody = (skill) => ({
 });
 const BUILTIN_AGENT_TOOLS = [
   { token: 'bash', name: 'bash', category: 'built-in', description: 'Run shell commands inside the project workspace.' },
-  { token: 'read_file', name: 'read_file', category: 'built-in', description: 'Read a workspace file.' },
+  { token: 'read_file', name: 'read_file', category: 'built-in', description: 'Read a workspace file with line numbers and optional offset/limit pagination (also reads images and PDFs).' },
   { token: 'write_file', name: 'write_file', category: 'built-in', description: 'Create or replace a workspace file.' },
   { token: 'edit_file', name: 'edit_file', category: 'built-in', description: 'Make targeted edits to a workspace file.' },
   { token: 'glob', name: 'glob', category: 'built-in', description: 'Find files by glob pattern.' },
-  { token: 'grep', name: 'grep', category: 'built-in', description: 'Search file contents with regular expressions.' },
+  { token: 'grep', name: 'grep', category: 'built-in', description: 'Search file contents with regular expressions, case-insensitive matching, and include glob filters.' },
   { token: 'todo_write', name: 'todo_write', category: 'built-in', description: 'Maintain the task list for this chat.' },
   { token: 'question', name: 'question', category: 'built-in', description: 'Ask structured questions when the answer changes the implementation.' },
   {
@@ -132,17 +132,9 @@ const BUILTIN_AGENT_TOOLS = [
   // absent from BOTH this catalog and DEFAULT_AGENT_TOOLS, so they could not be
   // selected here and were filtered out everywhere else — which is why
   // "subagents stopped working" with no visible cause.
-  { token: 'subagent', name: 'subagent', category: 'built-in', description: 'Delegate ONE self-contained task to a subagent with fresh context and wait for its answer. Give it everything it needs: it does not see this conversation. Use it to keep expensive exploration out of this chat.' },
-  { token: 'list_agents', name: 'list_agents', category: 'built-in', description: 'List subagents started in this session and whether they are still running.' },
-  { token: 'send_message', name: 'send_message', category: 'built-in', description: 'Send a follow-up message to a running subagent instead of spawning a new one.' },
-  { token: 'wait_agent', name: 'wait_agent', category: 'built-in', description: 'Check whether a named subagent is still running, or interrupt it.' },
-  { token: 'job_start', name: 'job_start', category: 'built-in', description: 'Start a long command as a background job and keep working while it runs.' },
-  { token: 'job_list', name: 'job_list', category: 'built-in', description: 'List background jobs started in this session.' },
-  { token: 'job_output', name: 'job_output', category: 'built-in', description: 'Read output from a background job, optionally from a byte offset.' },
-  { token: 'job_kill', name: 'job_kill', category: 'built-in', description: 'Stop a running background job.' },
-  { token: 'wait_for_jobs', name: 'wait_for_jobs', category: 'built-in', description: 'Block until a background job finishes. Use instead of polling or guessing how long a build takes.' },
+  { token: 'subagent', name: 'subagent', category: 'built-in', description: 'Delegate ONE self-contained task to a subagent with fresh context (blocking by default, or pass run_in_background: true to keep working while it runs and receive its result automatically).' },
+  { token: 'job', name: 'job', category: 'built-in', description: 'Manage background processes: start long-running servers/daemons, wait for running jobs (with idle/hang detection), read log slices, list active jobs, or kill a job tree.' },
   { token: 'apply_patch', name: 'apply_patch', category: 'built-in', description: 'Apply a unified diff to the workspace as one operation.' },
-  { token: 'check_artifacts', name: 'check_artifacts', category: 'built-in', description: 'Verify files the task required actually exist and parse; checks recorded digests still match.' },
   { token: 'git_commit', name: 'git_commit', category: 'built-in', description: 'Commit the working tree with a message, optionally on a new branch.' },
   { token: 'git_review', name: 'git_review', category: 'built-in', description: 'Review the working-tree diff before committing.' },
   { token: 'skill', name: 'skill', category: 'capability', description: 'Load instructions from an installed local skill.' },
@@ -151,13 +143,6 @@ const BUILTIN_AGENT_TOOLS = [
 /**
  * Tools an agent gets when its own list is unset.
  *
- * This list is authoritative: `agent_tool_policy` filters the registry against
- * it, so anything missing here is INVISIBLE to the model even though the tool
- * exists. It had drifted — `subagent`, `job_start`, `apply_patch`,
- * `check_artifacts`, `git_commit` and `git_review` were all registered but
- * omitted, which is why delegation "stopped working": the tool was there and
- * the agent could not name it.
- *
  * Keep this equal to the tools the engine registers. A new tool that is not
  * added here is dead weight.
  */
@@ -165,10 +150,9 @@ const DEFAULT_AGENT_TOOLS = [
   // filesystem and shell
   'bash', 'read_file', 'write_file', 'edit_file', 'glob', 'grep', 'apply_patch',
   // work management
-  'todo_write', 'question', 'recall', 'check_artifacts',
+  'todo_write', 'question', 'recall',
   // delegation and background work
-  'subagent', 'list_agents', 'send_message', 'wait_agent',
-  'job_start', 'job_list', 'job_output', 'job_kill', 'wait_for_jobs',
+  'subagent', 'job',
   // version control
   'git_commit', 'git_review',
   // context and capabilities

@@ -34,7 +34,7 @@ describe('tool vocabulary coverage', () => {
   });
 
   it('renders a real verb while a new tool is running', () => {
-    for (const name of ['git_commit', 'apply_patch', 'subagent', 'job_start', 'check_artifacts']) {
+    for (const name of ['git_commit', 'apply_patch', 'subagent', 'job']) {
       const live = liveVerbFor({ name });
       expect(live.startsWith('Preparing '), `${name} fell back: ${live}`).toBe(false);
     }

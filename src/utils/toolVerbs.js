@@ -43,6 +43,7 @@ const TOOL_LABELS = {
   git_commit: 'git_commit',
   git_review: 'git_review',
   // Background jobs
+  job: 'job',
   job_start: 'job_start',
   job_list: 'job_list',
   job_output: 'job_output',
@@ -50,9 +51,6 @@ const TOOL_LABELS = {
   wait_for_jobs: 'wait_for_jobs',
   // Subagents
   subagent: 'subagent',
-  list_agents: 'list_agents',
-  send_message: 'send_message',
-  wait_agent: 'wait_agent',
 };
 
 /**
@@ -154,14 +152,17 @@ export function targetFor(t) {
     const raw = typeof t.arguments === 'string' ? t.arguments : JSON.stringify(t.arguments ?? {});
     const obj = JSON.parse(raw);
 
-    // Background jobs: the id is what job_output/job_kill act on.
+    // Background jobs: unified `job` tool + legacy job_* history rows.
+    if (name === 'job') {
+      const action = arg(obj, 'action');
+      const detail = obj.command ? firstLine(obj.command) : arg(obj, 'id', 'job_id');
+      return detail ? `${action} ${detail}`.trim() : action;
+    }
     if (['job_output', 'job_kill'].includes(name)) return arg(obj, 'id', 'job_id');
     if (name === 'job_start') return firstLine(obj.command);
 
     // Delegation: prefer the model's own short description, then the name.
     if (name === 'subagent') return arg(obj, 'description', 'name');
-    if (name === 'send_message' || name === 'wait_agent') return arg(obj, 'agent', 'name', 'id');
-    if (name === 'list_agents') return '';
 
     // Git: the reviewable unit is the branch or message.
     if (name === 'git_commit') return arg(obj, 'branch', 'message');

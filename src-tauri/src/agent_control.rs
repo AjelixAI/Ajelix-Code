@@ -210,7 +210,7 @@ impl AgentRegistry {
     /// Drop finished agents AND any subagent whose parent chat no longer has an
     /// active run (defense against panics, cancelled futures, or dropped tasks
     /// leaving a phantom "running" spinner in the sidebar).
-    pub fn prune_orphans<F>(&self, is_parent_alive: F)
+    pub fn prune_orphans<F>(&self, is_run_alive: F)
     where
         F: Fn(&str) -> bool,
     {
@@ -219,7 +219,10 @@ impl AgentRegistry {
                 if control.is_done() {
                     return false;
                 }
-                if !control.parent_chat_id.is_empty() && !is_parent_alive(&control.parent_chat_id) {
+                if !control.parent_chat_id.is_empty()
+                    && !is_run_alive(&control.chat_id)
+                    && !is_run_alive(&control.parent_chat_id)
+                {
                     control.mark_done();
                     return false;
                 }

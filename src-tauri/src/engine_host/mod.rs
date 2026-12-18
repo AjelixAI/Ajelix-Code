@@ -8,7 +8,7 @@ mod tools;
 mod run_tests;
 
 pub use tools::RecallTool;
-use events::{fail_run, forward_updates, RunEventSink};
+use events::{fail_run, forward_updates, LiveUpdateForwarder, RunEventSink};
 use prompt::{
     agent_tool_policy, apply_plan_mode_policy, build_skills_prompt_section,
     build_system_prompt, compact_one_line, sanitize_tool_name, GuardedTool,
@@ -179,6 +179,11 @@ pub struct EngineHost {
     /// Shared lazy LSP diagnostics manager (auto-detects installed servers on
     /// PATH; zero overhead when no server is installed).
     lsp: crate::lsp::LspManager,
+    /// Desktop `AppHandle`, captured once at startup (and on `send_message`) so
+    /// delegated subagents can emit live `run-event` / `run-done` streams into
+    /// their child chat views just like top-level chats.
+    #[cfg(feature = "desktop")]
+    app: Arc<std::sync::OnceLock<AppHandle>>,
 }
 
 impl EngineHost {
@@ -205,6 +210,8 @@ impl EngineHost {
             agents: crate::agent_control::AgentRegistry::new(),
             jobs: jobs.clone(),
             lsp: crate::lsp::LspManager::new(),
+            #[cfg(feature = "desktop")]
+            app: Arc::new(std::sync::OnceLock::new()),
         };
         engine
     }
@@ -224,6 +231,7 @@ impl EngineHost {
     /// delivery only worked while the model happened to still be working.
     #[cfg(feature = "desktop")]
     pub fn start_job_supervisor(&self, app: AppHandle) {
+        let _ = self.app.set(app.clone());
         let Some(jobs) = self.jobs.clone() else { return };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
         jobs.on_completion(tx);
@@ -242,33 +250,54 @@ impl EngineHost {
         let host = self.clone();
         tauri::async_runtime::spawn(async move {
             while let Some((chat_id, summary)) = rx.recv().await {
-                if host.push_to_live_run(&chat_id, &summary).await {
-                    continue;
-                }
-                // A wake can legitimately lose a race: two jobs settling in
-                // the same tick, and the first wake already started a turn.
-                // Retrying shortly finds either a live run (push into it) or a
-                // free chat. Without the retry the second notice is dropped —
-                // the job is already marked notified, so nothing re-sends it.
-                let mut attempt = 0;
-                loop {
-                    match host.wake_turn(&app, &chat_id, &summary).await {
-                        Ok(()) => break,
-                        Err(_) if attempt < 10 => {
-                            attempt += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-                            if host.push_to_live_run(&chat_id, &summary).await {
-                                break;
-                            }
-                        }
-                        // Give up quietly: the chat may have been deleted, or a
-                        // long turn may still be running. The user can still
-                        // read the job with job_output.
-                        Err(_) => break,
-                    }
-                }
+                host.deliver_async_completion(
+                    &chat_id,
+                    &summary,
+                    "This arrived while you were not running. Read the job output and tell the user what it produced.",
+                )
+                .await;
             }
         });
+    }
+
+    /// Deliver an asynchronous completion (background job or background subagent)
+    /// to `chat_id`: push directly into the live run's inbox if one is active,
+    /// otherwise wake a fresh turn in the desktop app with bounded retries so
+    /// concurrent completions never get dropped.
+    pub(super) async fn deliver_async_completion(
+        &self,
+        chat_id: &str,
+        summary: &str,
+        wake_footer: &str,
+    ) {
+        if self.push_to_live_run(chat_id, summary).await {
+            return;
+        }
+        #[cfg(feature = "desktop")]
+        {
+            let Some(app) = self.app.get().cloned() else {
+                return;
+            };
+            let mut attempt = 0;
+            loop {
+                match self
+                    .wake_turn_with_footer(&app, chat_id, summary, wake_footer)
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(_) if attempt < 10 => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                        if self.push_to_live_run(chat_id, summary).await {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = wake_footer;
     }
 
     /// Push a completion into the live run, if there is one.
@@ -294,16 +323,20 @@ impl EngineHost {
         }
     }
 
-    /// Start a fresh turn whose purpose is to report a completed job.
+    /// Start a fresh turn whose purpose is to report a completed background job or subagent.
     #[cfg(feature = "desktop")]
-    async fn wake_turn(&self, app: &AppHandle, chat_id: &str, summary: &str) -> Result<()> {
+    async fn wake_turn_with_footer(
+        &self,
+        app: &AppHandle,
+        chat_id: &str,
+        summary: &str,
+        footer: &str,
+    ) -> Result<()> {
         self.send_message(
             app,
             SendMessageRequest {
                 chat_id: chat_id.to_owned(),
-                content: format!(
-                    "{summary}\n\nThis arrived while you were not running. Read the job output and tell the user what it produced."
-                ),
+                content: format!("{summary}\n\n{footer}"),
                 agent_id: None,
                 model: None,
                 parent_message_id: None,
@@ -497,6 +530,7 @@ impl EngineHost {
             async_results: Mutex::new(None),
         });
         control.steering.clear();
+        let _ = self.app.set(app.clone());
         let sink = RunEventSink::new(
             app.clone(),
             self.storage.clone(),
@@ -931,12 +965,79 @@ impl EngineHost {
             ajelix_agent::injection::STEERING_QUEUE_KEY,
             steering_queue.clone(),
         );
-        let mut updates = agent.run_streaming_from_store(first_message, context, cancellation);
+
+        // Live streaming for delegated subagents in the desktop UI: register a
+        // run handle and emit `run-event` / `run-done` on the child chat so
+        // clicking into a running subagent streams reasoning, tool calls, and
+        // text in real time instead of showing a frozen snapshot.
+        struct ChildRunCleanup {
+            active: Option<(EngineHost, String, String, RunEventSink)>,
+        }
+        impl Drop for ChildRunCleanup {
+            fn drop(&mut self) {
+                if let Some((host, run_id, chat_id, sink)) = self.active.take() {
+                    tokio::spawn(async move {
+                        sink.finish(RunState::Cancelled).await;
+                        host.finish_run(&run_id, &chat_id).await;
+                    });
+                }
+            }
+        }
+        let child_chat_id = context.chat_id.to_string();
+        let child_agent_name = format!("{} (subagent)", definition.name);
+        let mut live_forwarder: Option<LiveUpdateForwarder> = None;
+        let mut live_run_id: Option<String> = None;
+        let mut child_cleanup = ChildRunCleanup { active: None };
+        #[cfg(feature = "desktop")]
+        if as_subagent {
+            if let Some(app) = self.app.get().cloned() {
+                let run_id = Uuid::new_v4().to_string();
+                if self.storage.register_run(&child_chat_id, &run_id, None).is_ok() {
+                    let run_control = Arc::new(RunControl {
+                        cancellation: Mutex::new(cancellation.clone()),
+                        steering: Arc::new(SteeringStop::new()),
+                        steering_queue: Mutex::new(Some(steering_queue.clone())),
+                        async_results: Mutex::new(None),
+                    });
+                    self.runs.lock().await.insert(
+                        child_chat_id.clone(),
+                        RunHandle {
+                            run_id: run_id.clone(),
+                            client_request_id: None,
+                            control: run_control,
+                        },
+                    );
+                    let sink = RunEventSink::new(
+                        app,
+                        self.storage.clone(),
+                        run_id.clone(),
+                        child_chat_id.clone(),
+                    );
+                    let forwarder = LiveUpdateForwarder::new(sink.clone(), child_agent_name);
+                    child_cleanup.active = Some((
+                        self.clone(),
+                        run_id.clone(),
+                        child_chat_id.clone(),
+                        sink,
+                    ));
+                    live_run_id = Some(run_id);
+                    live_forwarder = Some(forwarder);
+                }
+            }
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = (&child_chat_id, &child_agent_name);
+
+        let mut updates =
+            agent.run_streaming_from_store(first_message, context, cancellation.clone());
         let mut content = String::new();
         let mut failure: Option<String> = None;
         // The loop's own verdict when it did not finish normally.
         let mut incomplete: Option<String> = None;
         while let Some(update) = updates.next().await {
+            if let Some(forwarder) = live_forwarder.as_mut() {
+                forwarder.push(update.clone()).await;
+            }
             // Steering check: the child publishes an update at each iteration
             // boundary, so this is where a queued message can be honoured
             // without cutting a tool call in half.
@@ -1070,6 +1171,22 @@ impl EngineHost {
                     );
                 }
                 _ => {}
+            }
+        }
+        if let Some(mut forwarder) = live_forwarder {
+            let terminal = if cancellation.is_cancelled()
+                || control.as_ref().is_some_and(|c| c.interrupt_requested())
+            {
+                RunState::Cancelled
+            } else if failure.is_some() {
+                RunState::Failed
+            } else {
+                RunState::Completed
+            };
+            forwarder.flush_and_finish(Some(terminal)).await;
+            child_cleanup.active = None;
+            if let Some(run_id) = live_run_id {
+                self.finish_run(&run_id, &child_chat_id).await;
             }
         }
         if let Some(status) = incomplete {
@@ -2021,8 +2138,6 @@ const PLAN_MODE_TOOLS: &[&str] = &[
     "playbook",
     "memory",
     "subagent",
-    "list_agents",
-    "wait_agent",
     "todo_write",
     "git_review",
 ];

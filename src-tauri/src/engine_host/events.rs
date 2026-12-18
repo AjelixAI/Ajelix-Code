@@ -184,6 +184,71 @@ pub(super) async fn forward_updates(
     Ok(outcome)
 }
 
+pub(super) struct LiveUpdateForwarder {
+    sink: RunEventSink,
+    batcher: crate::stream_batcher::StreamFrameBatcher,
+    agent_name: String,
+    outcome: RunState,
+}
+
+impl LiveUpdateForwarder {
+    pub(super) fn new(sink: RunEventSink, agent_name: String) -> Self {
+        Self {
+            sink,
+            batcher: crate::stream_batcher::StreamFrameBatcher::new(),
+            agent_name,
+            outcome: RunState::Completed,
+        }
+    }
+
+    pub(super) async fn push(&mut self, update: AgentResponseUpdate) {
+        use crate::stream_batcher::DeltaChannel;
+        use std::time::Instant;
+
+        match update.kind {
+            UpdateType::Content | UpdateType::Reasoning => {
+                let (channel, text) = if update.kind == UpdateType::Content {
+                    (DeltaChannel::Content, update.content.as_deref().unwrap_or(""))
+                } else {
+                    (
+                        DeltaChannel::Reasoning,
+                        update.reasoning.as_deref().unwrap_or(""),
+                    )
+                };
+                if let Some(frame) = self.batcher.push(channel, text, Instant::now()) {
+                    let _ = self
+                        .sink
+                        .event_data(frame.channel.as_str().to_owned(), frame.json_payload)
+                        .await;
+                }
+            }
+            _ => {
+                if let Some(frame) = self.batcher.flush() {
+                    let _ = self
+                        .sink
+                        .event_data(frame.channel.as_str().to_owned(), frame.json_payload)
+                        .await;
+                }
+                if let Some(terminal) = terminal_state_for_update(update.kind) {
+                    self.outcome = terminal;
+                }
+                let (event, data) = map_update(update, &self.agent_name);
+                let _ = self.sink.event(event, data).await;
+            }
+        }
+    }
+
+    pub(super) async fn flush_and_finish(&mut self, override_terminal: Option<RunState>) {
+        if let Some(frame) = self.batcher.flush() {
+            let _ = self
+                .sink
+                .event_data(frame.channel.as_str().to_owned(), frame.json_payload)
+                .await;
+        }
+        self.sink.finish(override_terminal.unwrap_or(self.outcome)).await;
+    }
+}
+
 pub(super) fn terminal_state_for_update(kind: UpdateType) -> Option<RunState> {
     match kind {
         UpdateType::Error | UpdateType::BudgetExceeded => Some(RunState::Failed),
