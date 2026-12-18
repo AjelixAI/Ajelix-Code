@@ -322,6 +322,11 @@ impl Storage {
             })
         });
         write_summary_and_update(&path, &summary, &bytes, marker)?;
+        if let Ok(mut guard) = self.chat_index.write() {
+            if guard.is_loaded() {
+                guard.upsert(summary);
+            }
+        }
         Ok(None)
     }
 
@@ -386,6 +391,11 @@ impl Storage {
                         state,
                     });
                     write_summary_and_update(&path, &summary, &bytes, None)?;
+                    if let Ok(mut guard) = self.chat_index.write() {
+                        if guard.is_loaded() {
+                            guard.upsert(summary);
+                        }
+                    }
                 }
             }
             return Ok(None);
@@ -409,6 +419,11 @@ impl Storage {
         }
         let value = serde_json::to_value(&persisted)?;
         write_summary_and_update(&path, &summary, &bytes, Some(value))?;
+        if let Ok(mut guard) = self.chat_index.write() {
+            if guard.is_loaded() {
+                guard.upsert(summary);
+            }
+        }
         Ok(Some(persisted))
     }
 

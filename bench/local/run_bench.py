@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Local FrontierHarness-style SOTA benchmark for AjelixCode (`ajelix-run`).
+"""Local benchmark suite for AjelixCode (`ajelix-run`).
 
 Runs 6 self-contained, deterministically graded coding-agent tasks against the
 real `ajelix-run` binary — no Docker required — and reports the exact four
-FrontierHarness metrics plus turn/tool diagnostics:
+Core metrics plus turn/tool diagnostics:
 
   1. Pass Rate
   2. Cost / Pass ($)
@@ -705,7 +705,7 @@ def compare_runs(path_a: Path, path_b: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run local FrontierHarness-style AjelixCode benchmark.")
+    parser = argparse.ArgumentParser(description="Run local AjelixCode benchmark.")
     parser.add_argument("--compare", nargs=2, metavar=("BEFORE_JSON", "AFTER_JSON"))
     parser.add_argument("--label", default="baseline")
     parser.add_argument("--binary", type=Path, default=None)

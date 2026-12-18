@@ -2014,7 +2014,10 @@ export const useChatStore = defineStore('chat', () => {
           }
         }
       }
-      const staleIds = Object.keys(chatRuns.value).filter(id => !listed.has(id));
+      const liveAgentChatIds = new Set(liveAgents.value.map(a => a.chatId).filter(Boolean));
+      const staleIds = Object.keys(chatRuns.value).filter(
+        id => !listed.has(id) && id !== chatId.value && !liveAgentChatIds.has(id),
+      );
       if (staleIds.length) {
         const next = { ...chatRuns.value };
         for (const id of staleIds) delete next[id];

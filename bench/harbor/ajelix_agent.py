@@ -1,6 +1,6 @@
 """Harbor agent adapter for AjelixCode (`ajelix-run`).
 
-Usage with FrontierHarness Eval v1.1:
+Usage with Harbor:
     harbor run \\
       -d frontier-harness-eval/frontier-harness-eval@v1.1.0 \\
       --agent-import-path bench.harbor.ajelix_agent:AjelixCodeAgent \\
@@ -159,7 +159,7 @@ class AjelixCodeAgent(BaseAgent):
                 except Exception:
                     pass
 
-        # Populate Harbor's AgentContext from summary.json so FrontierHarness
+        # Populate Harbor's AgentContext from summary.json so the runner
         # scores Cost/pass, KV Cache Hit Rate, and Token counts accurately.
         summary_res = await environment.exec(f"cat {work_root}/trace/summary.json")
         if summary_res.stdout:

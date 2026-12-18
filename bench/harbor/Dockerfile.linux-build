@@ -1,5 +1,5 @@
 # Multi-stage builder that produces a portable Linux `ajelix-run` binary
-# for Harbor / FrontierHarness Eval containers.
+# for Harbor evaluation containers.
 #
 # Usage from repo root:
 #   docker build -f bench/harbor/Dockerfile.linux-build --output bench/bin .
