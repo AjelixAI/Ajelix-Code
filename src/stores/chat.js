@@ -127,6 +127,9 @@ export const useChatStore = defineStore('chat', () => {
   // absorbing for the SAME run; a different runId starts a new record.
   // A null runId is the rolling-deploy legacy fallback driven by isActive.
   const chatRuns = ref({});
+  // Latest provider-measured prompt/cache usage per chat (from `turn_complete`),
+  // driving the live context-window meter in the composer.
+  const chatContextUsage = ref({});
   const TERMINAL_RUN_STATES = new Set(['Completed', 'Failed', 'Cancelled']);
   const RUN_STATES = new Set(['Running', ...TERMINAL_RUN_STATES]);
   const sameRun = (a, b) => String(a ?? '') === String(b ?? '');
@@ -609,6 +612,19 @@ export const useChatStore = defineStore('chat', () => {
     if (!acceptEventSequence(sourceSession, event?.lastEventId)) return;
     if (eventType === 'cancelled') sourceSession.terminalHint = 'Cancelled';
     else if (eventType === 'error' || eventType === 'run_timeout') sourceSession.terminalHint = 'Failed';
+    if (eventType === 'turn_complete' && payload) {
+      const promptTokens = Number(payload.promptTokens ?? payload.prompt_tokens ?? 0);
+      if (promptTokens > 0) {
+        chatContextUsage.value = {
+          ...chatContextUsage.value,
+          [sessionChatId]: {
+            promptTokens,
+            cachedTokens: Number(payload.cachedTokens ?? payload.cached_tokens ?? 0),
+            completionTokens: Number(payload.completionTokens ?? payload.completion_tokens ?? 0),
+          },
+        };
+      }
+    }
     resetStallClockFor(sessionChatId, draft);
     // Pure state machine (utils/stream.js) — the [DONE] marker routes to
     // transport teardown; every other event mutates THAT session's draft.
@@ -1889,6 +1905,12 @@ export const useChatStore = defineStore('chat', () => {
       // Wire shape: an ARRAY of {id, content, status, priority} (GET
       // serializes the raw jsonb) — guard anyway.
       if (Array.isArray(data.todos)) todos.value = data.todos;
+      if (data.lastTurnUsage?.promptTokens > 0) {
+        chatContextUsage.value = {
+          ...chatContextUsage.value,
+          [targetId]: data.lastTurnUsage,
+        };
+      }
       // Reconnect-on-open: the server reports a live run
       // (AgentRuns.State == 'Running') and this tab isn't already streaming
       // it — attach SSE. The stream replays from the resume cursor, the pure
@@ -2129,8 +2151,15 @@ export const useChatStore = defineStore('chat', () => {
     return history.currentVersionIndex(messages.value, selectedVersions.value, msg, versionGroups.value);
   }
   const activeRunState = computed(() => (chatId.value ? chatRuns.value[chatId.value]?.state || null : null));
+  const activeContextUsage = computed(() => (chatId.value ? chatContextUsage.value[chatId.value] || null : null));
+  const activeContextWindow = computed(() => {
+    const id = model.value;
+    const entry = id ? modelCatalog.value.find(m => m.id === id) : null;
+    const cw = Number(entry?.contextWindow ?? 0);
+    return cw >= 4096 ? cw : 200_000;
+  });
   return {
-    chatId, activeRunState, messages, displayMessages, selectedVersions, selectVersion, restoreSelectedVersions, versionsOf, currentVersion, currentVersionIndex, goToVersion, model, modelOverride, setModelOverride, isStreaming, streamContent, streamReasoning,
+    chatId, activeRunState, activeContextUsage, activeContextWindow, messages, displayMessages, selectedVersions, selectVersion, restoreSelectedVersions, versionsOf, currentVersion, currentVersionIndex, goToVersion, model, modelOverride, setModelOverride, isStreaming, streamContent, streamReasoning,
     projectsLoaded, pendingFiles, error, chats, chatsLoading, chatsError, loadingHistory, previewFile, reasoningEffort, runMode, setRunMode, toggleRunMode, checkpoints, loadCheckpoints, rewindToCheckpoint, todos, liveAgents, startAgentPolling, stopAgentPolling, currentPlaceholder, activeTopic, toggleStar, renameChat, deleteChat, loadModelCatalog,
     resumeDeadStreams, installResumeWatchers,
     sendMessage, cancelStream, loadHistory, loadOlder, loadingOlder, hasMoreAtStart, loadChats, newChat, newChatForPath, openArtifact, saveArtifactToWorkspace, artifactSaving, shareFile, unshareFile,

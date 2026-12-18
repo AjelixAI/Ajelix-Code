@@ -65,11 +65,32 @@ function mapMessage(message) {
   return { ...row, ...metadata, id: row.id, parentMessageId: row.parentMessageId, createdAt: row.createdAt };
 }
 
+function extractLastTurnUsage(updates) {
+  if (!Array.isArray(updates) || updates.length === 0) return null;
+  for (let i = updates.length - 1; i >= 0; i -= 1) {
+    const item = updates[i];
+    if (!item || item.event !== 'turn_complete') continue;
+    try {
+      const data = typeof item.data === 'string' ? JSON.parse(item.data) : item.data;
+      const promptTokens = Number(data?.promptTokens ?? data?.prompt_tokens ?? 0);
+      if (promptTokens > 0) {
+        return {
+          promptTokens,
+          cachedTokens: Number(data?.cachedTokens ?? data?.cached_tokens ?? 0),
+          completionTokens: Number(data?.completionTokens ?? data?.completion_tokens ?? 0),
+        };
+      }
+    } catch { /* skip malformed record */ }
+  }
+  return null;
+}
+
 function mapHistory(history) {
   const chat = history?.chat || history?.Chat || {};
   const messages = (history?.messages || []).map(mapMessage);
   const run = chat.run || history?.run || null;
-  return { ...chat, messages, run, isActive: run?.state === 'Running' };
+  const lastTurnUsage = extractLastTurnUsage(history?.updates);
+  return { ...chat, messages, run, isActive: run?.state === 'Running', lastTurnUsage };
 }
 
 const projectBody = (project) => ({

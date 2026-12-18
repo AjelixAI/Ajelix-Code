@@ -526,7 +526,12 @@ async function exportMarkdown(c) {
       const body = typeof t.content === 'string' ? t.content
         : Array.isArray(t.content) ? t.content.filter(p => p.type === 'text').map(p => p.text).join('\n')
         : '';
-      lines.push('**' + who + '**:', '', body.trim() || '_(empty)_', '');
+      const reasoning = typeof t.reasoning === 'string' ? t.reasoning.trim() : '';
+      lines.push('**' + who + '**:', '');
+      if (t.role === 'assistant' && reasoning) {
+        lines.push('<details>', '<summary>Reasoning</summary>', '', reasoning, '', '</details>', '');
+      }
+      lines.push(body.trim() || (reasoning ? '' : '_(empty)_'), '');
     }
     const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
