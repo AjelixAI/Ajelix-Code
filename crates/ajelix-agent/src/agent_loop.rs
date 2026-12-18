@@ -391,6 +391,17 @@ impl AgentLoop {
                         state.status = LoopStatus::Continue;
                         state.iteration += 1;
                         continue 'loop_iterations;
+                    } else if !state.reasoning.is_empty() {
+                        // Reasoning-only truncation: the model spent the entire
+                        // max_tokens budget thinking before emitting a tool call
+                        // or answer. Nudge it directly instead of appending an
+                        // empty assistant turn.
+                        message_list.push(AgentMessage::user(
+                            "[System: Your previous response hit the max_tokens limit while thinking before emitting a tool call or final answer. Keep your reasoning brief and emit your next tool call or final answer immediately.]",
+                        ));
+                        state.status = LoopStatus::Continue;
+                        state.iteration += 1;
+                        continue 'loop_iterations;
                     }
                 }
 
@@ -522,13 +533,12 @@ impl AgentLoop {
                     state.status = LoopStatus::Completed;
                 } else if !state.reasoning.is_empty() {
                     reasoning_only_turns += 1;
-                    let mut assistant = AgentMessage::assistant("");
-                    assistant.reasoning = Some(state.reasoning.clone());
-                    assistant.model = (!context.model.is_empty()).then(|| context.model.clone());
-                    message_list.push(assistant);
                     if reasoning_only_turns >= MAX_REASONING_ONLY_TURNS {
                         state.status = LoopStatus::Completed;
                     } else {
+                        message_list.push(AgentMessage::user(
+                            "[System: You produced internal reasoning without a tool call or visible reply. Emit your next tool call or final answer now.]",
+                        ));
                         state.status = LoopStatus::Continue;
                     }
                 } else {

@@ -97,7 +97,7 @@ class AjelixCodeAgent(BaseAgent):
         max_turns = int(os.environ.get("AJELIX_MAX_TURNS", "150"))
         timeout_seconds = int(os.environ.get("AJELIX_TIMEOUT_SECONDS", "1800"))
         context_window = int(os.environ.get("AJELIX_CONTEXT_WINDOW", "200000"))
-        max_tokens = int(os.environ.get("AJELIX_MAX_TOKENS", "16384"))
+        max_tokens = int(os.environ.get("AJELIX_MAX_TOKENS", "32768"))
         reasoning_effort = os.environ.get("AJELIX_REASONING_EFFORT") or None
 
         config = {
