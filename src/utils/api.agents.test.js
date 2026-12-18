@@ -40,14 +40,14 @@ describe('native agent editor contract', () => {
     const names = result.tools.map(tool => tool.name);
     expect(names).toEqual(expect.arrayContaining([
       'bash', 'read_file', 'grep', 'todo_write', 'question',
-      'generate_image', 'memory', 'ocr', 'transcribe', 'web_search',
+      'generate_image', 'memory', 'transcribe', 'web_search',
       'recall', 'skill', 'playbook',
     ]));
+    expect(names).not.toContain('ocr');
     const byName = Object.fromEntries(result.tools.map(tool => [tool.name, tool]));
     expect(byName.generate_image.category).toBe('capability');
     expect(byName.generate_image.description).toContain('Generate an image from a text description.');
     expect(byName.memory.description).toContain('Save a durable fact across chats.');
-    expect(byName.ocr.description).toContain('Extract ALL text from a PDF or image');
     expect(byName.transcribe.description).toContain('Transcribe an AUDIO file');
     expect(byName.web_search.description).toContain('Search the web for current information');
     expect(invokeMock.mock.calls.some(call => call[0] === 'agent_tools_catalog')).toBe(false);

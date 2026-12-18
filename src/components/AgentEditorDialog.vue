@@ -33,7 +33,7 @@ import { providerLabelFor } from '../utils/modelGroups.js';
 
 const chat = useChatStore();
 const session = getActivePinia() ? useSessionStore() : null;
-const CLOUD_ONLY_TOOLS = new Set(['web_search', 'generate_image', 'ocr', 'transcribe']);
+const CLOUD_ONLY_TOOLS = new Set(['web_search', 'generate_image', 'transcribe']);
 const isByokOnly = computed(() => {
   const sub = session?.user?.subject || '';
   return sub === 'local-provider' || sub.startsWith('byok:');
@@ -346,7 +346,7 @@ async function applySkillDelta(key) {
 // tabs make each a first-class concept instead of one checkbox dump.
 const CATEGORIES = [
   { key: 'built-in', tab: 'tools', label: 'tools', hint: 'Selected tools are the only ones this agent can run.' },
-  { key: 'capability', tab: 'capability', label: 'capabilities', hint: 'Higher-level skills — image generation, memory, OCR.' },
+  { key: 'capability', tab: 'capability', label: 'capabilities', hint: 'Higher-level skills — image generation, memory, audio transcription, web search.' },
   { key: 'knowledge', tab: 'knowledge', label: 'knowledge bases', hidden: true, hint: 'Selected knowledge bases are searched for grounded answers.' },
   { key: 'mcp', tab: 'mcp', label: 'MCP servers', hint: 'A selected server grants all its tools at run time. It must also be enabled in the MCP panel.' },
 ];

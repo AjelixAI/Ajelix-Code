@@ -115,18 +115,11 @@ const BUILTIN_AGENT_TOOLS = [
     description: 'Save a durable fact across chats. Two stores: target="project" for per-project notes (file layout, conventions, fixes, env quirks); target="user" for the cross-project profile (name, preferences, communication style). Actions: add (append), replace (old_text = short unique substring of the entry; content = new full text), remove (old_text = short unique substring). Char-budget enforced; replace or remove an existing entry if full. One fact per entry.',
   },
   {
-    token: 'ocr',
-    name: 'ocr',
-    category: 'capability',
-    cloudOnly: true,
-    description: 'Extract ALL text from a PDF or image (scans, screenshots, photos of pages, forms, tables). Bills per page: every page of a PDF, or one page per image. Send the whole document — pass its workspace-relative path (e.g. `docs/scan.pdf`) and the engine pages it. Returns the full text, page by page. Prefer this over bash-based PDF tools whenever the document is scanned or the goal is text extraction.',
-  },
-  {
     token: 'transcribe',
     name: 'transcribe',
     category: 'capability',
     cloudOnly: true,
-    description: 'Transcribe an AUDIO file (mp3, wav, m4a, webm, ogg, flac...) to text via speech recognition. Bills per audio second. Use when the user uploads a recording, meeting, voicemail, or podcast and wants its spoken content as text. Pass its workspace-relative path (e.g. `recordings/call.mp3`). For PDFs or images use the ocr tool instead — this is audio only.',
+    description: 'Transcribe an AUDIO file (mp3, wav, m4a, webm, ogg, flac...) to text via speech recognition. Bills per audio second. Use when the user uploads a recording, meeting, voicemail, or podcast and wants its spoken content as text. Pass its workspace-relative path (e.g. `recordings/call.mp3`). For PDFs or images use read_file instead — this is audio only.',
   },
   {
     token: 'web_search',
@@ -180,7 +173,7 @@ const DEFAULT_AGENT_TOOLS = [
   // version control
   'git_commit', 'git_review',
   // context and capabilities
-  'skill', 'playbook', 'generate_image', 'memory', 'ocr', 'transcribe', 'web_search',
+  'skill', 'playbook', 'generate_image', 'memory', 'transcribe', 'web_search',
 ];
 const unique = values => [...new Set(values)];
 const mcpIdsFromTools = (tools, fallback = []) => {
