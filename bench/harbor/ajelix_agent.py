@@ -74,7 +74,7 @@ class AjelixCodeAgent(BaseAgent):
         return "ajelix-code"
 
     def version(self) -> str | None:
-        return "0.15.10"
+        return "0.15.11"
 
     async def setup(self, environment: BaseEnvironment) -> None:
         bin_path = Path(os.environ.get("AJELIX_RUN_LINUX_BIN") or DEFAULT_LINUX_BIN)
