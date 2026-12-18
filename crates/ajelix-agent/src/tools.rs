@@ -6,7 +6,8 @@ use crate::message::{AgentContent, AgentContentPart, AgentMessage, AgentToolCall
 use crate::CancellationToken;
 use async_trait::async_trait;
 use chrono::Utc;
-use futures::future::{join_all, BoxFuture};
+use futures::future::BoxFuture;
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -744,6 +745,21 @@ impl ToolExecutor {
         context: &AgentRunContext,
         cancellation: &CancellationToken,
     ) -> Result<Vec<ToolExecution>> {
+        self.execute_calls_streaming(calls, context, cancellation, None)
+            .await
+    }
+
+    /// Execute a batch of tool calls while streaming each `ToolExecution` on
+    /// `on_complete` the moment it finishes (instead of waiting for the slowest
+    /// tool in the batch). The returned `Vec<ToolExecution>` always preserves
+    /// the original `calls` index order for strict provider message pairing.
+    pub async fn execute_calls_streaming(
+        &self,
+        calls: &[AgentToolCall],
+        context: &AgentRunContext,
+        cancellation: &CancellationToken,
+        on_complete: Option<tokio::sync::mpsc::UnboundedSender<ToolExecution>>,
+    ) -> Result<Vec<ToolExecution>> {
         let mut completed = Vec::with_capacity(calls.len());
         let mut index = 0;
         while index < calls.len() {
@@ -778,7 +794,7 @@ impl ToolExecutor {
             };
             let is_subagent = call.function.name == "subagent";
 
-            if is_readonly_parallel {
+            let parallel_end = if is_readonly_parallel {
                 let mut end = index + 1;
                 while end < calls.len() {
                     let next = &calls[end];
@@ -791,14 +807,7 @@ impl ToolExecutor {
                     }
                     end += 1;
                 }
-                let jobs = calls[index..end]
-                    .iter()
-                    .map(|call| self.execute_one(call, context, cancellation.clone()));
-                let group = join_all(jobs).await;
-                for execution in group {
-                    completed.push(execution?);
-                }
-                index = end;
+                Some(end)
             } else if let Some(first_path) = extract_file_path(call) {
                 // Allow parallel `edit_file` / `write_file` across DISTINCT file paths.
                 let mut seen_paths = std::collections::HashSet::from([first_path]);
@@ -812,33 +821,48 @@ impl ToolExecutor {
                     }
                     end += 1;
                 }
-                let jobs = calls[index..end]
-                    .iter()
-                    .map(|call| self.execute_one(call, context, cancellation.clone()));
-                let group = join_all(jobs).await;
-                for execution in group {
-                    completed.push(execution?);
-                }
-                index = end;
+                Some(end)
             } else if is_subagent {
                 // Allow multiple independent `subagent` delegations in parallel.
                 let mut end = index + 1;
                 while end < calls.len() && calls[end].function.name == "subagent" {
                     end += 1;
                 }
-                let jobs = calls[index..end]
-                    .iter()
-                    .map(|call| self.execute_one(call, context, cancellation.clone()));
-                let group = join_all(jobs).await;
-                for execution in group {
-                    completed.push(execution?);
+                Some(end)
+            } else {
+                None
+            };
+
+            if let Some(end) = parallel_end {
+                let slice = &calls[index..end];
+                let mut ordered: Vec<Option<ToolExecution>> =
+                    (0..slice.len()).map(|_| None).collect();
+                let mut futs = FuturesUnordered::new();
+                for (offset, item) in slice.iter().enumerate() {
+                    let fut = self.execute_one(item, context, cancellation.clone());
+                    futs.push(async move { (offset, fut.await) });
+                }
+                while let Some((offset, res)) = futs.next().await {
+                    let execution = res?;
+                    if let Some(tx) = &on_complete {
+                        let _ = tx.send(execution.clone());
+                    }
+                    ordered[offset] = Some(execution);
+                }
+                for slot in ordered {
+                    if let Some(execution) = slot {
+                        completed.push(execution);
+                    }
                 }
                 index = end;
             } else {
-                completed.push(
-                    self.execute_one(call, context, cancellation.clone())
-                        .await?,
-                );
+                let execution = self
+                    .execute_one(call, context, cancellation.clone())
+                    .await?;
+                if let Some(tx) = &on_complete {
+                    let _ = tx.send(execution.clone());
+                }
+                completed.push(execution);
                 index += 1;
             }
         }
@@ -1753,6 +1777,72 @@ mod timeout_budget_tests {
         let mut bad = json!({ "limit": "eighty", "timeline": "maybe", "path": "index.html" });
         super::coerce_arguments_against_schema(&schema, &mut bad);
         assert!(super::validate_arguments_against_schema(&schema, &bad).is_err());
+    }
+
+    struct DelayedReadTool {
+        name: &'static str,
+        delay_ms: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTool for DelayedReadTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "test delayed read-only tool"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object", "properties": {} })
+        }
+        fn is_destructive(&self) -> bool {
+            false
+        }
+        async fn execute(
+            &self,
+            _arguments: Value,
+            _context: ToolExecutionContext,
+            _cancellation: CancellationToken,
+        ) -> crate::Result<super::ToolResult> {
+            tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            Ok(super::ToolResult::success(self.name))
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_calls_streaming_emits_fast_tool_first_while_preserving_order() {
+        let registry = ToolRegistry::new();
+        registry.register(std::sync::Arc::new(DelayedReadTool {
+            name: "slow_read",
+            delay_ms: 80,
+        }));
+        registry.register(std::sync::Arc::new(DelayedReadTool {
+            name: "fast_read",
+            delay_ms: 5,
+        }));
+        let executor = ToolExecutor::new(registry);
+        let calls = vec![
+            AgentToolCall::new("call-slow", 0, "slow_read", "{}"),
+            AgentToolCall::new("call-fast", 1, "fast_read", "{}"),
+        ];
+        let ctx = AgentRunContext::default();
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let ordered = executor
+            .execute_calls_streaming(&calls, &ctx, &cancel, Some(tx))
+            .await
+            .unwrap();
+
+        let mut streamed_ids = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            streamed_ids.push(item.call.id);
+        }
+        assert_eq!(streamed_ids, vec!["call-fast", "call-slow"]);
+        assert_eq!(
+            ordered.iter().map(|e| e.call.id.as_str()).collect::<Vec<_>>(),
+            vec!["call-slow", "call-fast"]
+        );
     }
 }
 

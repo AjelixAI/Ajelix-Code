@@ -83,6 +83,10 @@ pub struct LoopState {
     /// REQUESTS alone made legitimate polling look like a loop.
     pub consecutive_tool_count: usize,
     pub last_tool_call_hash: Option<String>,
+    /// Consecutive turns where EVERY tool call returned an error (even with
+    /// slightly different arguments). Triggers a non-fatal recovery nudge every
+    /// 3 consecutive error turns so models step back instead of burning turns.
+    pub consecutive_error_turns: usize,
     pub empty_response_count: u32,
     pub iteration_cost: f64,
     pub iteration_prompt_tokens: u64,
@@ -110,6 +114,7 @@ impl Default for LoopState {
             finish_reason: None,
             consecutive_tool_count: 0,
             last_tool_call_hash: None,
+            consecutive_error_turns: 0,
             empty_response_count: 0,
             iteration_cost: 0.0,
             iteration_prompt_tokens: 0,

@@ -433,29 +433,110 @@ impl AgentLoop {
                     // output grows. See compute_batch_hash.
 
 
-                    match this.executor.execute_calls(&calls, &context, &loop_token).await {
+                    let (done_tx, mut done_rx) =
+                        tokio::sync::mpsc::unbounded_channel::<crate::tools::ToolExecution>();
+                    let mut emitted_ids = std::collections::HashSet::<String>::new();
+                    let batch_outcome = {
+                        let exec_fut = this.executor.execute_calls_streaming(
+                            &calls,
+                            &context,
+                            &loop_token,
+                            Some(done_tx),
+                        );
+                        tokio::pin!(exec_fut);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                Some(execution) = done_rx.recv() => {
+                                    let call = &execution.call;
+                                    let result = &execution.result;
+                                    emitted_ids.insert(call.id.clone());
+                                    yield AgentResponseUpdate::tool_call_complete_with(
+                                        &agent_id, &call.id, &call.function.name, &result.output,
+                                        result.is_error, result.content_parts.clone(),
+                                        result.metadata.as_ref().map(|m| {
+                                            m.iter()
+                                                .map(|(k, v)| (k.clone(), v.clone()))
+                                                .collect()
+                                        }),
+                                    );
+                                }
+                                res = &mut exec_fut => break res,
+                            }
+                        }
+                    };
+                    while let Ok(execution) = done_rx.try_recv() {
+                        let call = &execution.call;
+                        if emitted_ids.insert(call.id.clone()) {
+                            let result = &execution.result;
+                            yield AgentResponseUpdate::tool_call_complete_with(
+                                &agent_id, &call.id, &call.function.name, &result.output,
+                                result.is_error, result.content_parts.clone(),
+                                result.metadata.as_ref().map(|m| {
+                                    m.iter()
+                                        .map(|(k, v)| (k.clone(), v.clone()))
+                                        .collect()
+                                }),
+                            );
+                        }
+                    }
+
+                    match batch_outcome {
                         Ok(executions) => {
                             // Hash before the loop below consumes `executions`:
                             // the guard needs the results, and they are moved
                             // into the transcript as they are yielded.
                             let progress_hash = compute_batch_hash(&calls, &executions);
+                            let all_errored = !executions.is_empty()
+                                && executions.iter().all(|e| e.result.is_error);
                             for execution in executions {
                                 let call = &execution.call;
                                 let result = &execution.result;
                                 message_list.push(execution.message.clone());
-                                // Pass the result's metadata through: a file
-                                // edit carries added/removed counts, which the
-                                // transcript row renders as a diff.
-                                yield AgentResponseUpdate::tool_call_complete_with(
-                                    &agent_id, &call.id, &call.function.name, &result.output,
-                                    result.is_error, result.content_parts.clone(),
-                                    result.metadata.as_ref().map(|m| {
-                                        m.iter()
-                                            .map(|(k, v)| (k.clone(), v.clone()))
-                                            .collect()
-                                    }),
-                                );
+                                // Safety fallback if any execution wasn't already streamed live.
+                                if emitted_ids.insert(call.id.clone()) {
+                                    yield AgentResponseUpdate::tool_call_complete_with(
+                                        &agent_id, &call.id, &call.function.name, &result.output,
+                                        result.is_error, result.content_parts.clone(),
+                                        result.metadata.as_ref().map(|m| {
+                                            m.iter()
+                                                .map(|(k, v)| (k.clone(), v.clone()))
+                                                .collect()
+                                        }),
+                                    );
+                                }
                                 state.executed_tools.push(execution.record);
+                            }
+
+                            // Repetitive-failure recovery nudge: if 3+ consecutive
+                            // turns had EVERY tool call fail (even with slightly
+                            // varied arguments that bypass `compute_batch_hash`),
+                            // append a concise nudge onto the last tool result so
+                            // the model pauses and re-reads instead of burning turns.
+                            if all_errored {
+                                state.consecutive_error_turns += 1;
+                                if state.consecutive_error_turns % 3 == 0 {
+                                    if let Some(last_msg) = message_list.last_mut() {
+                                        let nudge = format!(
+                                            "\n\n[Harness notice: {} consecutive turns had all tool calls fail. Step back, re-read the exact error and relevant file lines, and verify your assumptions before retrying.]",
+                                            state.consecutive_error_turns
+                                        );
+                                        match &mut last_msg.content {
+                                            Some(crate::message::AgentContent::Text(t)) => {
+                                                t.push_str(&nudge);
+                                            }
+                                            Some(crate::message::AgentContent::Parts(parts)) => {
+                                                parts.push(crate::message::AgentContentPart::text(nudge));
+                                            }
+                                            None => {
+                                                last_msg.content =
+                                                    Some(crate::message::AgentContent::Text(nudge));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                state.consecutive_error_turns = 0;
                             }
 
                             // Decide whether this batch made progress. Identical
