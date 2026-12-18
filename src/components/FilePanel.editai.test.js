@@ -73,4 +73,16 @@ describe('Edit with AI emits the real target', () => {
     await new Promise(r => setTimeout(r, 10));
     expect(w.emitted('editai')).toBeFalsy();
   });
+
+  it('offers Edit with AI on app folders (apps/<name>) but not on apps/ root or plain folders', async () => {
+    const w = await mountPanel();
+    const { rowMenuItems } = w.vm.$.setupState;
+    const appRow = { kind: 'folder', path: 'apps/invoice-tracker', name: 'invoice-tracker' };
+    const rootRow = { kind: 'folder', path: 'apps', name: 'apps' };
+    const plainRow = { kind: 'folder', path: 'reports', name: 'reports' };
+
+    expect(rowMenuItems(appRow).some(i => i.a === 'editai')).toBe(true);
+    expect(rowMenuItems(rootRow).some(i => i.a === 'editai')).toBe(false);
+    expect(rowMenuItems(plainRow).some(i => i.a === 'editai')).toBe(false);
+  });
 });

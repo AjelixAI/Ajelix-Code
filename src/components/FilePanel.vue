@@ -145,6 +145,7 @@ function rowMenuItems(row) {
     menuAct('reveal', REVEAL_LABEL, ICON.reveal, false, row),
   ];
   return row.kind === 'folder' ? [
+    ...(isAppFolder(row) ? [menuAct('editai', 'Edit with AI…', ICON.editai, false, row), { separator: true }] : []),
     ...pasteHere,
     menuAct('newfolder', 'New folder here', ICON.newfolder, false, row),
     menuAct('uploadFiles', 'Upload files here…', ICON.upload, false, row),
@@ -1457,7 +1458,7 @@ defineExpose({ openUploadMenu, ops, progress, uploadPct, uploadLabel, uploadSavi
         <div class="editai-body">
           <div class="editai-target">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="ICON.editai"/></svg>
-            <span>{{ editAiTarget?.kind === 'folder' ? 'Folder' : 'File' }} · <span class="editai-path">{{ editAiTarget?.path }}</span></span>
+            <span>{{ isAppFolder(editAiTarget) ? 'App' : (editAiTarget?.kind === 'folder' ? 'Folder' : 'File') }} · <span class="editai-path">{{ editAiTarget?.path }}</span></span>
           </div>
           <label class="editai-label" for="editai-what">What would you like to change?</label>
           <textarea id="editai-what" v-model="editAiInstruction" rows="3" placeholder="e.g. Make the hero section dark and animate the cards on scroll…"
