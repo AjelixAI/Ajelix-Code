@@ -26,6 +26,7 @@ const TOOL_LABELS = {
   grep: 'grep',
   // Web and media
   web_search: 'web_search',
+  web_fetch: 'web_fetch',
   ocr: 'ocr',
   generate_image: 'generate_image',
   transcribe: 'transcribe',

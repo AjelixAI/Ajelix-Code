@@ -115,18 +115,17 @@ const BUILTIN_AGENT_TOOLS = [
     description: 'Save a durable fact across chats. Two stores: target="project" for per-project notes (file layout, conventions, fixes, env quirks); target="user" for the cross-project profile (name, preferences, communication style). Actions: add (append), replace (old_text = short unique substring of the entry; content = new full text), remove (old_text = short unique substring). Char-budget enforced; replace or remove an existing entry if full. One fact per entry.',
   },
   {
-    token: 'transcribe',
-    name: 'transcribe',
+    token: 'web_fetch',
+    name: 'web_fetch',
     category: 'capability',
-    cloudOnly: true,
-    description: 'Transcribe an AUDIO file (mp3, wav, m4a, webm, ogg, flac...) to text via speech recognition. Bills per audio second. Use when the user uploads a recording, meeting, voicemail, or podcast and wants its spoken content as text. Pass its workspace-relative path (e.g. `recordings/call.mp3`). For PDFs or images use read_file instead — this is audio only.',
+    description: 'Fetch a public http(s) web page, documentation URL, raw file, or JSON endpoint directly and return its readable text. Works locally for all providers (including BYOK and local models). Blocks private/local network addresses for safety.',
   },
   {
     token: 'web_search',
     name: 'web_search',
     category: 'capability',
     cloudOnly: true,
-    description: "Search the web for current information or fetch content from a specific URL. Use 'search' mode when you need to find information, news, or data. Use 'fetch' mode when you need to scrape/read a specific web page URL.",
+    description: "Search the web for current information, docs, or links by query (Ajelix Cloud). To read a specific known URL directly, use `web_fetch`.",
   },
   { token: 'recall', name: 'recall', category: 'capability', description: 'Recall exact archived conversation content after context compaction.' },
   // Delegation and background work. These were registered in the engine but
@@ -173,7 +172,7 @@ const DEFAULT_AGENT_TOOLS = [
   // version control
   'git_commit', 'git_review',
   // context and capabilities
-  'skill', 'playbook', 'generate_image', 'memory', 'transcribe', 'web_search',
+  'skill', 'playbook', 'generate_image', 'memory', 'web_fetch', 'web_search',
 ];
 const unique = values => [...new Set(values)];
 const mcpIdsFromTools = (tools, fallback = []) => {

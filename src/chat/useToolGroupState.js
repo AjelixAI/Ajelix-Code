@@ -16,7 +16,7 @@ const EXT_LANG = { py: 'python', js: 'javascript', mjs: 'javascript', ts: 'types
 // content streaming in as chunks) — arguments are just the path. A result
 // JSON string unwraps like arguments do (the "N: {json}" index prefix
 // stripped first — same shape formatToolResult already handles).
-const READ_STYLE = new Set(['read_file', 'glob', 'grep', 'web_search', 'ocr_vision']);
+const READ_STYLE = new Set(['read_file', 'glob', 'grep', 'web_search', 'web_fetch', 'ocr_vision']);
 const RESULT_KEYS = ['stdout', 'content', 'result', 'data', 'output', 'text'];
 // Summary-only tools: their summary line ALREADY carries the whole story
 // ('Todo list updated: 1 pending…', 'Asked you a question "…"') and the raw

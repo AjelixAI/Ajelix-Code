@@ -1,20 +1,22 @@
-//! Hosted capability tools and the local memory store.
+//! Hosted capability tools and local tools (`web_fetch`, `memory`).
 //!
-//! Three tools execute through the hosted Ajelix OpenAI-compatible API with the
-//! signed-in bearer token and optional tenant header:
+//! Hosted tools execute through the Ajelix OpenAI-compatible API with the
+//! signed-in bearer token and optional tenant header (disabled in BYOK mode):
 //!
 //! * `generate_image` — `POST /images/generations` (`ajelix-image`), saved into
 //!   the project workspace under `images/`.
-//! * `transcribe` — `POST /audio/transcriptions` (`ajelix-asr`) multipart.
-//! * `web_search` — API-backed search/fetch. No route is documented today, so a
-//!   missing route surfaces as an explicit `NOT_CONFIGURED` tool error; the
-//!   desktop never scrapes or fetches pages directly.
+//! * `web_search` — API-backed search/fetch when signed into Ajelix Cloud.
+//!
+//! Local tools work identically for both Ajelix Cloud and BYOK/local users:
+//!
+//! * `web_fetch` — SSRF-safe direct HTTP(S) page fetch + HTML-to-text extraction
+//!   (blocks loopback, RFC1918 private networks, link-local/metadata IPs, and
+//!   Tailscale/CGNAT `100.64.0.0/10` on both initial URL and every redirect hop).
+//! * `memory` — local app-data memory store; read-modify-write cycles are
+//!   serialized process-wide.
 //!
 //! Images and PDFs are handled locally inside `read_file` (native text
 //! extraction + pure-Rust page rendering for vision models).
-//!
-//! `memory` is fully local: entries live in app-data, not in the workspace, and
-//! read-modify-write cycles are serialized process-wide.
 //!
 //! Constructors take [`HostedCapabilityConfig`] plus the local dependencies
 //! (`Arc<FileTree>`, `Arc<Storage>`) so the host owns wiring.
@@ -26,10 +28,10 @@ use ajelix_agent::tools::{AgentTool, ToolExecutionContext, ToolResult};
 use ajelix_agent::{AgentError, CancellationToken};
 use async_trait::async_trait;
 use base64::Engine as _;
-use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -37,27 +39,18 @@ use tokio::sync::Mutex as AsyncMutex;
 
 
 pub const IMAGE_MODEL: &str = "ajelix-image";
-pub const TRANSCRIBE_MODEL: &str = "ajelix-asr";
 
 pub const IMAGE_PATH: &str = "images/generations";
-pub const AUDIO_PATH: &str = "audio/transcriptions";
 
-// The hosted API documents no web-search or page-fetch route today, so both
-// start unconfigured and the tool reports `NOT_CONFIGURED` rather than
-// contacting search engines or arbitrary pages from the desktop. The host can
-// supply documented routes later through `HostedCapabilityConfig::with_web_routes`.
 pub const IMAGE_TIMEOUT: Duration = Duration::from_secs(180);
-pub const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(180);
 pub const WEB_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MAX_PROMPT_CHARS: usize = 8_000;
-const MAX_AUDIO_INPUT_BYTES: usize = 20 * 1024 * 1024;
 const MAX_IMAGE_OUTPUT_BYTES: usize = 20 * 1024 * 1024;
 const MAX_IMAGE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_TEXT_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TEXT_OUTPUT_CHARS: usize = 120_000;
 const MAX_FETCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FETCH_OUTPUT_CHARS: usize = 40_000;
+const MAX_FETCH_REDIRECTS: usize = 5;
 const MAX_SEARCH_RESULTS: usize = 10;
 const MAX_SEARCH_SNIPPET_CHARS: usize = 400;
 const MAX_QUERY_CHARS: usize = 2_000;
@@ -209,19 +202,12 @@ async fn send_text(
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-async fn send_bytes(
-    request: reqwest::RequestBuilder,
+async fn read_response_bytes(
+    mut response: reqwest::Response,
     cancellation: &CancellationToken,
     label: &str,
     limit: usize,
-) -> ToolOutcome<(reqwest::StatusCode, Vec<u8>)> {
-    let mut response = tokio::select! {
-        _ = cancellation.cancelled() => return Err(Failure::Cancelled),
-        response = request.send() => response.map_err(|e| {
-            Failure::tool("NETWORK_ERROR", format!("{label} request failed: {e}"))
-        })?,
-    };
-    let status = response.status();
+) -> ToolOutcome<Vec<u8>> {
     let mut body = Vec::new();
     loop {
         let chunk = tokio::select! {
@@ -239,6 +225,23 @@ async fn send_bytes(
         }
         body.extend_from_slice(&chunk);
     }
+    Ok(body)
+}
+
+async fn send_bytes(
+    request: reqwest::RequestBuilder,
+    cancellation: &CancellationToken,
+    label: &str,
+    limit: usize,
+) -> ToolOutcome<(reqwest::StatusCode, Vec<u8>)> {
+    let response = tokio::select! {
+        _ = cancellation.cancelled() => return Err(Failure::Cancelled),
+        response = request.send() => response.map_err(|e| {
+            Failure::tool("NETWORK_ERROR", format!("{label} request failed: {e}"))
+        })?,
+    };
+    let status = response.status();
+    let body = read_response_bytes(response, cancellation, label, limit).await?;
     Ok((status, body))
 }
 
@@ -391,18 +394,6 @@ fn workspace_relative_path(raw: &str) -> ToolOutcome<String> {
         ));
     }
     Ok(parts.join("/"))
-}
-
-fn extension_of(path: &str) -> String {
-    path.rsplit('.')
-        .next()
-        .filter(|ext| !ext.contains('/'))
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
-
-fn file_name_of(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).to_owned()
 }
 
 fn sanitize_kebab(value: &str) -> String {
@@ -704,157 +695,6 @@ impl AgentTool for GenerateImageTool {
 
     fn timeout(&self) -> Option<Duration> {
         Some(IMAGE_TIMEOUT)
-    }
-
-    async fn execute(
-        &self,
-        arguments: Value,
-        context: ToolExecutionContext,
-        cancellation: CancellationToken,
-    ) -> ajelix_agent::Result<ToolResult> {
-        finish(self.run(arguments, &context, &cancellation).await)
-    }
-}
-
-// ------------------------------------------------------------- transcribe
-
-fn audio_media_type(path: &str) -> ToolOutcome<&'static str> {
-    match extension_of(path).as_str() {
-        "mp3" => Ok("audio/mpeg"),
-        "wav" => Ok("audio/wav"),
-        "m4a" | "mp4" => Ok("audio/mp4"),
-        "webm" => Ok("audio/webm"),
-        "ogg" | "oga" => Ok("audio/ogg"),
-        "flac" => Ok("audio/flac"),
-        "aac" => Ok("audio/aac"),
-        "opus" => Ok("audio/opus"),
-        "wma" => Ok("audio/x-ms-wma"),
-        _ => Err(Failure::tool(
-            "TRANSCRIBE_UNSUPPORTED_TYPE",
-            format!("transcribe accepts audio files; '{path}' is not supported"),
-        )),
-    }
-}
-
-pub struct TranscribeTool {
-    client: HostedClient,
-    workspace: Arc<FileTree>,
-}
-
-impl TranscribeTool {
-    pub fn new(config: HostedCapabilityConfig, workspace: Arc<FileTree>) -> AppResult<Self> {
-        Ok(Self {
-            client: HostedClient::new(config)?,
-            workspace,
-        })
-    }
-
-    async fn run(
-        &self,
-        arguments: Value,
-        context: &ToolExecutionContext,
-        cancellation: &CancellationToken,
-    ) -> ToolOutcome<ToolResult> {
-        let raw_path = required_text(&arguments, "path", MAX_URL_CHARS)?;
-        let relative = workspace_relative_path(&raw_path)?;
-        let media_type = audio_media_type(&relative)?;
-        let language = optional_text(&arguments, "language", 16)?;
-        let project_id = context.project_id.to_string();
-        let bytes = tool_error(
-            "TRANSCRIBE_READ_FAILED",
-            self.workspace.read_bytes(&project_id, &relative),
-        )?;
-        if bytes.is_empty() {
-            return Err(Failure::tool(
-                "TRANSCRIBE_READ_FAILED",
-                format!("{relative} is empty"),
-            ));
-        }
-        if bytes.len() > MAX_AUDIO_INPUT_BYTES {
-            return Err(Failure::tool(
-                "TRANSCRIBE_INPUT_TOO_LARGE",
-                format!(
-                    "{relative} is {} bytes; the audio input limit is {MAX_AUDIO_INPUT_BYTES}",
-                    bytes.len()
-                ),
-            ));
-        }
-        let part = Part::bytes(bytes)
-            .file_name(file_name_of(&relative))
-            .mime_str(media_type)
-            .map_err(|e| Failure::tool("INVALID_ARGUMENTS", e.to_string()))?;
-        let mut form = Form::new()
-            .part("file", part)
-            .text("model", TRANSCRIBE_MODEL);
-        if let Some(language) = language {
-            form = form.text("language", language);
-        }
-        let request = self
-            .client
-            .request(reqwest::Method::POST, AUDIO_PATH, TRANSCRIBE_TIMEOUT)
-            .multipart(form);
-        let (status, text) =
-            send_text(request, cancellation, "transcription", MAX_TEXT_RESPONSE_BYTES).await?;
-        ensure_success(status, &text, "transcription")?;
-        let payload = parse_json("transcription", &text)?;
-        let transcript = ["text", "transcript"]
-            .iter()
-            .find_map(|key| payload.get(*key).and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                Failure::tool(
-                    "TRANSCRIBE_EMPTY",
-                    format!(
-                        "the transcription API returned no transcript: {}",
-                        snippet(&text, MAX_ERROR_BODY_CHARS)
-                    ),
-                )
-            })?
-            .to_owned();
-        let (output, truncated) = truncate_chars(&transcript, MAX_TEXT_OUTPUT_CHARS);
-        let output = if truncated {
-            format!("{output}\n\n[output truncated]")
-        } else {
-            output
-        };
-        let mut metadata = Map::new();
-        metadata.insert("model".into(), json!(TRANSCRIBE_MODEL));
-        metadata.insert("path".into(), json!(relative.clone()));
-        metadata.insert("truncated".into(), json!(truncated));
-        Ok(ToolResult::success_with_metadata(output, metadata))
-    }
-}
-
-#[async_trait]
-impl AgentTool for TranscribeTool {
-    fn name(&self) -> &str {
-        "transcribe"
-    }
-
-    fn description(&self) -> &str {
-        "Transcribe an AUDIO file (mp3, wav, m4a, webm, ogg, flac...) to text via speech recognition. Bills per audio second. Use when the user uploads a recording, meeting, voicemail, or podcast and wants its spoken content as text. Pass its workspace-relative path (e.g. `recordings/call.mp3`). For PDFs or images use read_file instead — this is audio only."
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Workspace-relative path of the audio file, e.g. `recordings/call.mp3`. Relative to the project root; absolute paths are rejected."
-                },
-                "language": {
-                    "type": "string",
-                    "description": "Optional ISO-639-1 language code such as en or lv"
-                }
-            },
-            "required": ["path"]
-        })
-    }
-
-    fn timeout(&self) -> Option<Duration> {
-        Some(TRANSCRIBE_TIMEOUT)
     }
 
     async fn execute(
@@ -1372,10 +1212,7 @@ impl AgentTool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web, or read one page. Two modes, each with its own required argument:\n\
-         - search: set mode=\"search\" and query=<what to look for>.\n\
-         - fetch: set mode=\"fetch\" and url=<the full http(s) URL to read>.\n\
-         `query` and `url` are NOT interchangeable: `query` is never treated as a URL, and `url` is never searched. Running a search first and reading a result is the usual pattern."
+        "Search the web for current information, docs, or links by query (set mode=\"search\" and query=<what to look for>). To read a specific known URL, prefer `web_fetch` (which fetches directly without cloud round-trips); `web_search` also supports mode=\"fetch\" with url=<http(s) URL> as a fallback."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1432,6 +1269,283 @@ impl AgentTool for WebSearchTool {
                 .is_some_and(|value| !value.trim().is_empty())
         };
         Ok(has("query") || has("url"))
+    }
+
+    async fn execute(
+        &self,
+        arguments: Value,
+        _context: ToolExecutionContext,
+        cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        finish(self.run(&arguments, &cancellation).await)
+    }
+}
+
+// ------------------------------------------------------------ local web_fetch
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    let is_cgnat = a == 100 && (64..=127).contains(&b);
+    let is_benchmark = a == 198 && (b == 18 || b == 19);
+    let is_reserved = a >= 240;
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || a == 0
+        || is_cgnat
+        || is_benchmark
+        || is_reserved)
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(mapped);
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local)
+        }
+    }
+}
+
+fn validate_public_url(raw: &str) -> ToolOutcome<reqwest::Url> {
+    let normalized = validate_http_url(raw)?;
+    let parsed = reqwest::Url::parse(&normalized)
+        .map_err(|_| Failure::tool("INVALID_URL", format!("'{raw}' is not a valid URL")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| Failure::tool("INVALID_URL", "urls must include a host"))?;
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".arpa")
+    {
+        return Err(Failure::tool(
+            "SSRF_BLOCKED",
+            format!("refusing to fetch private or local host '{host}'"),
+        ));
+    }
+    let ip_literal = lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_literal.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(Failure::tool(
+                "SSRF_BLOCKED",
+                format!("refusing to fetch non-public IP address '{ip}'"),
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+async fn resolve_public_addrs(url: &reqwest::Url) -> ToolOutcome<(String, Vec<SocketAddr>)> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| Failure::tool("INVALID_URL", "urls must include a host"))?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| Failure::tool("NETWORK_ERROR", format!("DNS lookup failed for {host}: {e}")))?;
+    let mut validated = Vec::new();
+    for addr in addrs {
+        if !is_public_ip(addr.ip()) {
+            return Err(Failure::tool(
+                "SSRF_BLOCKED",
+                format!(
+                    "refusing to fetch '{host}': resolves to non-public IP {}",
+                    addr.ip()
+                ),
+            ));
+        }
+        validated.push(addr);
+    }
+    if validated.is_empty() {
+        return Err(Failure::tool(
+            "NETWORK_ERROR",
+            format!("DNS lookup returned no addresses for {host}"),
+        ));
+    }
+    Ok((host.to_owned(), validated))
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start_tag = lower.find("<title")?;
+    let open_end = lower[start_tag..].find('>')? + start_tag + 1;
+    let close = lower[open_end..].find("</title>")? + open_end;
+    let raw = html.get(open_end..close)?;
+    let title = normalize_whitespace(&decode_entities(raw));
+    (!title.is_empty()).then_some(title)
+}
+
+/// Direct, SSRF-safe local HTTP(S) page fetch + HTML-to-text extractor.
+/// Works identically for both Ajelix Cloud and BYOK/local users. Pins validated
+/// public IP addresses per hop to prevent DNS-rebinding TOCTOU attacks.
+pub struct WebFetchTool;
+
+impl WebFetchTool {
+    pub fn new() -> AppResult<Self> {
+        Ok(Self)
+    }
+
+    async fn run(
+        &self,
+        arguments: &Value,
+        cancellation: &CancellationToken,
+    ) -> ToolOutcome<ToolResult> {
+        let raw_url = required_text(arguments, "url", MAX_URL_CHARS)?;
+        let mut current = validate_public_url(&raw_url)?;
+        let mut hops = 0usize;
+
+        let (final_url, status, content_type, body) = loop {
+            let (host, addrs) = resolve_public_addrs(&current).await?;
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(WEB_TIMEOUT)
+                .user_agent("AjelixCode/1.0 (+https://ajelix.com)")
+                .resolve_to_addrs(&host, &addrs)
+                .build()
+                .map_err(|e| {
+                    Failure::tool("NETWORK_ERROR", format!("could not build HTTP client: {e}"))
+                })?;
+
+            let request = client.get(current.clone()).header(
+                reqwest::header::ACCEPT,
+                "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.7, */*;q=0.1",
+            );
+
+            let response = tokio::select! {
+                _ = cancellation.cancelled() => return Err(Failure::Cancelled),
+                result = request.send() => result.map_err(|e| {
+                    let code = if e.is_timeout() { "TIMEOUT" } else { "NETWORK_ERROR" };
+                    Failure::tool(code, format!("web_fetch failed: {e}"))
+                })?,
+            };
+
+            let status = response.status();
+            if status.is_redirection() {
+                let Some(location) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Err(Failure::tool(
+                        "HTTP_ERROR",
+                        format!("redirect ({}) without Location header", status.as_u16()),
+                    ));
+                };
+                if hops >= MAX_FETCH_REDIRECTS {
+                    return Err(Failure::tool(
+                        "TOO_MANY_REDIRECTS",
+                        format!("exceeded {MAX_FETCH_REDIRECTS} redirects while fetching {raw_url}"),
+                    ));
+                }
+                let next = current
+                    .join(location)
+                    .map_err(|_| Failure::tool("INVALID_URL", format!("invalid redirect '{location}'")))?;
+                current = validate_public_url(next.as_str())?;
+                hops += 1;
+                continue;
+            }
+
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            let bytes =
+                read_response_bytes(response, cancellation, "web_fetch", MAX_FETCH_BODY_BYTES)
+                    .await?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            break (current.to_string(), status, content_type, text);
+        };
+
+        if !status.is_success() {
+            return Err(Failure::tool(
+                status_code(status),
+                format!(
+                    "web_fetch failed with HTTP {}: {}",
+                    status.as_u16(),
+                    snippet(&body, MAX_ERROR_BODY_CHARS)
+                ),
+            ));
+        }
+
+        let is_html = content_type.contains("html")
+            || (content_type.is_empty() && body.contains('<') && body.contains('>'));
+        let title = if is_html {
+            extract_html_title(&body)
+        } else {
+            None
+        };
+        let content = if is_html {
+            html_to_text(&body)
+        } else {
+            body.trim().to_owned()
+        };
+        if content.is_empty() {
+            return Err(Failure::tool(
+                "FETCH_EMPTY",
+                format!("{final_url} produced no readable text"),
+            ));
+        }
+        let (content, truncated) = truncate_chars(&content, MAX_FETCH_OUTPUT_CHARS);
+        let mut output = String::new();
+        if let Some(title) = title.as_deref().filter(|t| !t.is_empty()) {
+            output.push_str(&format!("# {title}\n\n"));
+        }
+        output.push_str(&format!("Source: {final_url}\n\n{content}"));
+        if truncated {
+            output.push_str("\n\n[output truncated]");
+        }
+        let mut metadata = Map::new();
+        metadata.insert("url".into(), json!(final_url));
+        metadata.insert("truncated".into(), json!(truncated));
+        Ok(ToolResult::success_with_metadata(output, metadata))
+    }
+}
+
+#[async_trait]
+impl AgentTool for WebFetchTool {
+    fn name(&self) -> &str {
+        "web_fetch"
+    }
+
+    fn description(&self) -> &str {
+        "Fetch a public http(s) web page, documentation URL, raw file, or JSON endpoint directly and return its readable text. Works locally for all providers (including BYOK and local models). Blocks private/local network addresses for safety."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Full public http(s) URL to fetch, e.g. https://docs.rs/tokio/latest/tokio/"
+                }
+            },
+            "required": ["url"]
+        })
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        Some(WEB_TIMEOUT)
     }
 
     async fn execute(
@@ -2162,9 +2276,28 @@ mod tests {
     }
 
     #[test]
-    fn audio_types_are_classified() {
-        assert_eq!(audio_media_type("meeting.m4a").unwrap(), "audio/mp4");
-        assert!(audio_media_type("movie.mkv").is_err());
+    fn web_fetch_ssrf_guard_blocks_private_and_local_targets() {
+        assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 48))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 96, 107, 22))));
+        assert!(!is_public_ip(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)));
+        assert!(!is_public_ip(IpAddr::V6("fe80::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("fd00::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("::ffff:127.0.0.1".parse().unwrap())));
+
+        assert!(validate_public_url("https://docs.rs/hayro").is_ok());
+        assert!(validate_public_url("http://localhost:8080/admin").is_err());
+        assert!(validate_public_url("http://127.0.0.1:6443").is_err());
+        assert!(validate_public_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_public_url("http://10.1.2.48:5432").is_err());
+        assert!(validate_public_url("http://100.96.107.22").is_err());
+        assert!(validate_public_url("http://service.internal/secret").is_err());
+        assert!(validate_public_url("file:///etc/passwd").is_err());
     }
 
     #[test]
@@ -2215,21 +2348,16 @@ mod tests {
             json!(["prompt"])
         );
 
-        let transcribe = TranscribeTool::new(config.clone(), Arc::new(FileTree::new(storage.clone())))
-            .unwrap();
-        assert_eq!(transcribe.name(), "transcribe");
-        assert!(transcribe
-            .description()
-            .starts_with("Transcribe an AUDIO file"));
-        assert_eq!(transcribe.timeout(), Some(TRANSCRIBE_TIMEOUT));
-
         let web = WebSearchTool::new(config).unwrap();
         assert_eq!(web.name(), "web_search");
-        // The description now spells out each mode's required argument; the
-        // old one-liner did not, which is how a model came to send a URL in
-        // `query` with mode=fetch.
-        assert!(web.description().starts_with("Search the web, or read one page"));
+        assert!(web.description().starts_with("Search the web for current information"));
+        assert!(web.description().contains("web_fetch"));
         assert_eq!(web.timeout(), Some(WEB_TIMEOUT));
+
+        let fetch = WebFetchTool::new().unwrap();
+        assert_eq!(fetch.name(), "web_fetch");
+        assert!(fetch.description().contains("Fetch a public http(s) web page"));
+        assert_eq!(fetch.timeout(), Some(WEB_TIMEOUT));
 
         let memory = MemoryTool::new(storage);
         assert_eq!(memory.name(), "memory");

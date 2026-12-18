@@ -1213,15 +1213,12 @@ impl EngineHost {
             ) {
                 registry.register(Arc::new(tool));
             }
-            if let Ok(tool) = crate::capabilities::TranscribeTool::new(
-                hosted_capabilities.clone(),
-                self.workspace.clone(),
-            ) {
-                registry.register(Arc::new(tool));
-            }
             if let Ok(tool) = crate::capabilities::WebSearchTool::new(hosted_capabilities) {
                 registry.register(Arc::new(tool));
             }
+        }
+        if let Ok(tool) = crate::capabilities::WebFetchTool::new() {
+            registry.register(Arc::new(tool));
         }
         registry.register(Arc::new(crate::capabilities::MemoryTool::new(
             self.storage.clone(),
@@ -1985,6 +1982,7 @@ const PLAN_MODE_TOOLS: &[&str] = &[
     "grep",
     "recall",
     "web_search",
+    "web_fetch",
     "question",
     "skill",
     "playbook",

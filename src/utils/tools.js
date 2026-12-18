@@ -10,6 +10,7 @@ const GENERATING_LABELS = {
   read_file: 'Reading file...',
   skill: 'Loading skill...',
   web_search: 'Searching the web...',
+  web_fetch: 'Fetching web page...',
   ocr: 'Analyzing image...',
   generate_image: 'Generating image...',
   playbook: 'Running playbook...',
