@@ -81,6 +81,8 @@ pub struct JobView {
     pub chat_id: String,
     /// Last non-empty line printed so far, so a wait can say what it is waiting on.
     pub last_output: String,
+    /// Seconds elapsed since the job last wrote any output (used to flag hung processes).
+    pub idle_for: Duration,
 }
 
 /// Where a settled job's `(chat_id, summary)` is sent.
@@ -200,6 +202,7 @@ impl JobRegistry {
         chat_id: &str,
         command: &str,
         handed: crate::process::HandedOff,
+        max_remaining: Option<Duration>,
     ) -> Result<String> {
         use std::io::Write;
         use std::sync::Arc;
@@ -247,8 +250,23 @@ impl JobRegistry {
 
         let exit: Arc<Mutex<Option<Option<i32>>>> = Arc::new(Mutex::new(None));
         let exit_slot = exit.clone();
+        let timeout_log = output.clone();
         tokio::spawn(async move {
-            let status = child.wait().await;
+            let status = if let Some(limit) = max_remaining {
+                match tokio::time::timeout(limit, child.wait()).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&timeout_log) {
+                            let _ = writeln!(f, "\n[killed: exceeded remaining timeout of {}s]", limit.as_secs());
+                        }
+                        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "adopted job timed out"))
+                    }
+                }
+            } else {
+                child.wait().await
+            };
             // Let the pipes drain so the log is complete when the status flips,
             // but never wait on a grandchild that keeps them open.
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -434,13 +452,26 @@ impl JobRegistry {
             job.poll();
         }
         jobs.iter()
-            .map(|job| JobView {
-                id: job.id.clone(),
-                command: job.command.clone(),
-                status: job.status.label(),
-                running_for: job.started.elapsed(),
-                chat_id: job.chat_id.clone(),
-                last_output: job.last_line(),
+            .map(|job| {
+                let idle_for = std::fs::metadata(&job.output)
+                    .ok()
+                    .and_then(|m| {
+                        if m.len() == 0 {
+                            None
+                        } else {
+                            m.modified().ok().and_then(|t| t.elapsed().ok())
+                        }
+                    })
+                    .unwrap_or_else(|| job.started.elapsed());
+                JobView {
+                    id: job.id.clone(),
+                    command: job.command.clone(),
+                    status: job.status.label(),
+                    running_for: job.started.elapsed(),
+                    chat_id: job.chat_id.clone(),
+                    last_output: job.last_line(),
+                    idle_for,
+                }
             })
             .collect()
     }
@@ -467,7 +498,7 @@ impl JobRegistry {
                 .collect()
         };
         let deadline = Instant::now() + cap;
-        let initial = watch(self.list());
+        let initial = watch(self.view());
         let running: Vec<String> = initial
             .iter()
             .filter(|view| view.status == "running")
@@ -478,7 +509,7 @@ impl JobRegistry {
         }
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let current = watch(self.list());
+            let current = watch(self.view());
             let settled: Vec<String> = running
                 .iter()
                 .filter(|id| {
@@ -492,6 +523,18 @@ impl JobRegistry {
             let cancelled = cancellation.is_some_and(|token| token.is_cancelled());
             let timed_out = Instant::now() >= deadline;
             if !settled.is_empty() || cancelled || timed_out {
+                // Mark the settled jobs as already notified so the background
+                // supervisor doesn't inject a duplicate "Background job X
+                // finished" notice for a job wait_for_jobs just returned.
+                if !settled.is_empty() {
+                    if let Ok(mut jobs) = self.jobs.lock() {
+                        for job in jobs.iter_mut() {
+                            if settled.iter().any(|id| id == &job.id) {
+                                job.notified = true;
+                            }
+                        }
+                    }
+                }
                 return WaitReport {
                     jobs: current,
                     settled,
@@ -848,7 +891,7 @@ mod tests {
         let crate::process::ShellRun::HandedOff(handed) = run else {
             panic!("a 3-second command must outlive a 700ms hand-off threshold");
         };
-        let id = registry.adopt("chat-1", &command, handed).unwrap();
+        let id = registry.adopt("chat-1", &command, handed, None).unwrap();
 
         let mut status = JobStatus::Running;
         for _ in 0..200 {

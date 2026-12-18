@@ -35,7 +35,7 @@ use ajelix_desktop_lib::error::AppError;
 use ajelix_desktop_lib::mcp::McpService;
 use ajelix_desktop_lib::models::AgentDefinition;
 use ajelix_desktop_lib::products::ProductStore;
-use ajelix_desktop_lib::secrets::KeyringSecrets;
+use ajelix_desktop_lib::secrets::MemorySecrets;
 use ajelix_desktop_lib::storage::Storage;
 use ajelix_desktop_lib::workspace::FileTree;
 
@@ -44,14 +44,32 @@ use ajelix_desktop_lib::workspace::FileTree;
 struct RunConfig {
     base_url: String,
     model: String,
+    #[serde(default)]
+    api_key: Option<String>,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
     #[serde(default)]
-    temperature: f64,
+    temperature: Option<f64>,
     #[serde(default = "default_context_window")]
     context_window: usize,
     #[serde(default = "default_max_turns")]
     max_turns: usize,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct RunMetrics {
+    turns: u64,
+    tool_calls: u64,
+    tool_errors: u64,
+    total_prompt_tokens: u64,
+    total_completion_tokens: u64,
+    total_cached_tokens: u64,
+    total_cost_usd: f64,
+    loop_status: Option<String>,
 }
 
 fn default_max_tokens() -> usize {
@@ -218,7 +236,7 @@ async fn run(args: Args) -> Result<(), String> {
 
     let workspace = Arc::new(FileTree::new(storage.clone()));
     let products = ProductStore::new(storage.clone());
-    let mcp = McpService::new(Arc::new(KeyringSecrets));
+    let mcp = McpService::new(Arc::new(MemorySecrets::default()));
     let auth = Arc::new(ajelix_desktop_lib::auth::AuthManager::new(data_dir.clone()));
     let host = EngineHost::new(
         storage.clone(),
@@ -239,7 +257,13 @@ async fn run(args: Args) -> Result<(), String> {
         mcp_ids: Vec::new(),
         playbook_ids: Vec::new(),
         tools: None,
-        disabled_tools: Vec::new(),
+        // Headless runs have no interactive user for `question`, no UI panel
+        // for `todo_write`, and no image generation needs — omit their schemas.
+        disabled_tools: vec![
+            "question".to_owned(),
+            "todo_write".to_owned(),
+            "generate_image".to_owned(),
+        ],
         enabled: true,
         created_at: chrono::Utc::now().to_rfc3339(),
         updated_at: chrono::Utc::now().to_rfc3339(),
@@ -254,8 +278,19 @@ async fn run(args: Args) -> Result<(), String> {
     context.max_context_tokens = config.context_window;
     context.max_output_tokens = Some(config.max_tokens);
     context.current_agent_id = Some("ajelix".to_owned());
-    if config.temperature > 0.0 {
-        context.temperature = Some(config.temperature);
+    if let Some(temp) = config.temperature {
+        context.temperature = Some(temp);
+    }
+    if let Some(effort) = config.reasoning_effort.as_deref() {
+        let trimmed = effort.trim();
+        if !trimmed.is_empty() {
+            context.reasoning_effort = Some(trimmed.to_owned());
+        }
+    }
+    if let Some(timeout_secs) = config.timeout_seconds {
+        if timeout_secs > 0 {
+            context.state.set("run_timeout_secs", timeout_secs);
+        }
     }
 
     // The token is fixed for the life of the run: the provider takes it at
@@ -275,17 +310,82 @@ async fn run(args: Args) -> Result<(), String> {
         }
     }
 
+    let api_key = config
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            [
+                "AJELIX_API_KEY",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "OPENROUTER_API_KEY",
+            ]
+            .iter()
+            .find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            })
+        })
+        .unwrap_or_else(|| "local-no-auth".to_owned());
+
     let provider_settings = ajelix_desktop_lib::auth::ProviderSettings {
         base_url: config.base_url.clone(),
         model: config.model.clone(),
-        access_token: std::env::var("AJELIX_API_KEY")
-            .unwrap_or_else(|_| "local-no-auth".to_owned()),
+        access_token: api_key,
     };
 
     // Every agent event goes to the trace. A benchmark that cannot explain a
     // failure can only be re-run, and re-running costs the same minutes again.
     let trace_file = events.clone();
+    let metrics = Arc::new(std::sync::Mutex::new(RunMetrics::default()));
+    let metrics_sink = metrics.clone();
     let tracer: Option<Arc<dyn Fn(Value) + Send + Sync>> = Some(Arc::new(move |event: Value| {
+        if let Ok(mut m) = metrics_sink.lock() {
+            match event.get("type").and_then(Value::as_str) {
+                Some("TurnComplete") => {
+                    m.turns += 1;
+                }
+                Some("ToolCallComplete") => {
+                    m.tool_calls += 1;
+                    if event
+                        .get("isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        m.tool_errors += 1;
+                    }
+                }
+                Some("LoopComplete") => {
+                    if let Some(status) = event.get("status").and_then(Value::as_str) {
+                        m.loop_status = Some(status.to_owned());
+                    }
+                    if let Some(usage) = event.get("usage") {
+                        m.total_prompt_tokens = usage
+                            .get("promptTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(m.total_prompt_tokens);
+                        m.total_completion_tokens = usage
+                            .get("completionTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(m.total_completion_tokens);
+                        m.total_cached_tokens = usage
+                            .get("cachedTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(m.total_cached_tokens);
+                        m.total_cost_usd = usage
+                            .get("cost")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(m.total_cost_usd);
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Ok(mut handle) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -320,25 +420,92 @@ async fn run(args: Args) -> Result<(), String> {
         .await;
 
     let elapsed = started.elapsed().as_secs_f64();
+    let m = metrics.lock().unwrap_or_else(|e| e.into_inner());
+    let cache_hit_ratio = if m.total_prompt_tokens > 0 {
+        ((m.total_cached_tokens as f64 / m.total_prompt_tokens as f64) * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    };
+    let is_budget_stop = matches!(
+        m.loop_status.as_deref(),
+        Some("MaxDepthExceeded" | "MaxToolCallsExceeded" | "Timeout")
+    );
+
+    let write_summary = |ok: bool, status: &str, error_msg: Option<&str>| {
+        let summary = json!({
+            "ok": ok,
+            "status": status,
+            "model": config.model,
+            "seconds": (elapsed * 1000.0).round() / 1000.0,
+            "turns": m.turns,
+            "tool_calls": m.tool_calls,
+            "tool_errors": m.tool_errors,
+            "total_prompt_tokens": m.total_prompt_tokens,
+            "total_completion_tokens": m.total_completion_tokens,
+            "total_cached_tokens": m.total_cached_tokens,
+            "cache_hit_ratio": cache_hit_ratio,
+            "total_cost_usd": m.total_cost_usd,
+            "error": error_msg,
+        });
+        let _ = std::fs::write(
+            args.trace.join("summary.json"),
+            serde_json::to_string_pretty(&summary).unwrap_or_else(|_| summary.to_string()),
+        );
+    };
+
     match outcome {
         Ok(answer) => {
+            let status = m.loop_status.as_deref().unwrap_or("Completed");
             emit(
                 &events,
-                json!({"type": "finish", "ok": true, "seconds": elapsed,
-                       "answer_chars": answer.len()}),
+                json!({"type": "finish", "ok": true, "status": status, "seconds": elapsed,
+                       "answer_chars": answer.len(),
+                       "total_prompt_tokens": m.total_prompt_tokens,
+                       "total_completion_tokens": m.total_completion_tokens,
+                       "total_cached_tokens": m.total_cached_tokens,
+                       "cache_hit_ratio": cache_hit_ratio,
+                       "total_cost_usd": m.total_cost_usd}),
             );
+            write_summary(true, status, None);
             // The answer is evidence, not grading input; the runner scores
             // artifacts. Writing it keeps a trajectory reviewable by hand.
             let _ = std::fs::write(args.trace.join("answer.txt"), &answer);
             Ok(())
         }
-        Err(error) => {
+        Err(error) if is_budget_stop => {
+            // Budget caps (max_turns, consecutive-tool guard, timeout) are NOT
+            // harness crashes: exit 0 so Harbor / the benchmark still grades
+            // whatever artifacts the agent produced in the workspace.
+            let status = m.loop_status.as_deref().unwrap_or("Incomplete");
+            let msg = error.to_string();
             emit(
                 &events,
-                json!({"type": "finish", "ok": false, "seconds": elapsed,
-                       "error": error.to_string()}),
+                json!({"type": "finish", "ok": true, "status": status, "seconds": elapsed,
+                       "incomplete_reason": msg,
+                       "total_prompt_tokens": m.total_prompt_tokens,
+                       "total_completion_tokens": m.total_completion_tokens,
+                       "total_cached_tokens": m.total_cached_tokens,
+                       "cache_hit_ratio": cache_hit_ratio,
+                       "total_cost_usd": m.total_cost_usd}),
             );
-            Err(error.to_string())
+            write_summary(true, status, Some(&msg));
+            Ok(())
+        }
+        Err(error) => {
+            let status = m.loop_status.as_deref().unwrap_or("Error");
+            let msg = error.to_string();
+            emit(
+                &events,
+                json!({"type": "finish", "ok": false, "status": status, "seconds": elapsed,
+                       "error": msg,
+                       "total_prompt_tokens": m.total_prompt_tokens,
+                       "total_completion_tokens": m.total_completion_tokens,
+                       "total_cached_tokens": m.total_cached_tokens,
+                       "cache_hit_ratio": cache_hit_ratio,
+                       "total_cost_usd": m.total_cost_usd}),
+            );
+            write_summary(false, status, Some(&msg));
+            Err(msg)
         }
     }
 }

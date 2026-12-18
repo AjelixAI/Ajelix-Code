@@ -148,17 +148,19 @@ impl FileTree {
         self.search_scoped(project_id, query, None, limit, None)
     }
 
-    /// Parallel `.gitignore`-aware, SIMD-accelerated substring search across
-    /// project files. Skips ignored/vendor/build directories, known binary
-    /// extensions, files > 2 MiB, and NUL-byte binaries before scanning, and
-    /// checks `memchr::memmem` on raw bytes so non-matching files skip UTF-8
-    /// validation and line splitting completely.
-    pub fn search_scoped(
+    /// Parallel `.gitignore`-aware, regex & SIMD-accelerated search across
+    /// project files. Supports regex (default, with automatic literal fallback),
+    /// case-insensitive matching, and glob file filters (`include`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_options(
         &self,
         project_id: &str,
         query: &str,
         scope_path: Option<&str>,
         limit: Option<usize>,
+        case_insensitive: bool,
+        include_glob: Option<&str>,
+        use_regex: bool,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Vec<SearchMatch>> {
         if query.is_empty() {
@@ -177,11 +179,56 @@ impl FileTree {
             return Ok(Vec::new());
         }
 
+        // Fast literal path when case-sensitive and no regex metacharacters (or regex=false).
+        let is_plain_literal = !case_insensitive
+            && (!use_regex
+                || !query.chars().any(|c| {
+                    matches!(
+                        c,
+                        '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\'
+                    )
+                }));
+
+        let compiled_regex = if is_plain_literal {
+            None
+        } else {
+            let pattern = if use_regex {
+                query.to_owned()
+            } else {
+                regex::escape(query)
+            };
+            let built = regex::RegexBuilder::new(&pattern)
+                .case_insensitive(case_insensitive)
+                .build()
+                .or_else(|_| {
+                    regex::RegexBuilder::new(&regex::escape(query))
+                        .case_insensitive(case_insensitive)
+                        .build()
+                })
+                .map_err(|e| error(format!("invalid search pattern: {e}")))?;
+            Some(Arc::new(built))
+        };
+
+        let include_pattern = include_glob
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| {
+                if p.contains('/') {
+                    p.to_owned()
+                } else {
+                    format!("**/{p}")
+                }
+            });
+
         // Single-file scope fast path.
         if search_root.is_file() {
-            let finder = memchr::memmem::Finder::new(query.as_bytes());
             let mut hits = Vec::new();
-            scan_file_for_query(&root, &search_root, &finder, limit, &mut hits);
+            if let Some(re) = compiled_regex.as_ref() {
+                scan_file_with_regex(&root, &search_root, re, limit, &mut hits);
+            } else {
+                let finder = memchr::memmem::Finder::new(query.as_bytes());
+                scan_file_for_query(&root, &search_root, &finder, limit, &mut hits);
+            }
             return Ok(hits);
         }
 
@@ -195,6 +242,8 @@ impl FileTree {
             .run(|| {
                 let root = root.clone();
                 let finder = memchr::memmem::Finder::new(&needle).into_owned();
+                let re = compiled_regex.clone();
+                let include_fn = include_pattern.as_deref().map(glob_matcher);
                 let found = Arc::clone(&found);
                 let matches = Arc::clone(&matches);
                 let cancel = cancel.clone();
@@ -214,6 +263,13 @@ impl FileTree {
                     if is_binary_extension(path) {
                         return ignore::WalkState::Continue;
                     }
+                    if let Some(ref matcher) = include_fn {
+                        if let Ok(rel) = relative_display(&root, path) {
+                            if !matcher(&rel) {
+                                return ignore::WalkState::Continue;
+                            }
+                        }
+                    }
                     if let Ok(meta) = entry.metadata() {
                         if meta.len() == 0 || meta.len() > MAX_GREP_FILE_BYTES {
                             return ignore::WalkState::Continue;
@@ -226,7 +282,11 @@ impl FileTree {
                         return ignore::WalkState::Quit;
                     }
                     let mut local_hits = Vec::new();
-                    scan_file_for_query(&root, path, &finder.as_ref(), remaining, &mut local_hits);
+                    if let Some(ref regex) = re {
+                        scan_file_with_regex(&root, path, regex, remaining, &mut local_hits);
+                    } else {
+                        scan_file_for_query(&root, path, &finder.as_ref(), remaining, &mut local_hits);
+                    }
                     if local_hits.is_empty() {
                         return ignore::WalkState::Continue;
                     }
@@ -257,6 +317,26 @@ impl FileTree {
         });
         out.truncate(limit);
         Ok(out)
+    }
+
+    pub fn search_scoped(
+        &self,
+        project_id: &str,
+        query: &str,
+        scope_path: Option<&str>,
+        limit: Option<usize>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Vec<SearchMatch>> {
+        self.search_with_options(
+            project_id,
+            query,
+            scope_path,
+            limit,
+            false,
+            None,
+            false,
+            cancellation,
+        )
     }
 }
 
@@ -363,6 +443,48 @@ fn scan_file_for_query(
     };
     for (line_index, line) in text.lines().enumerate() {
         for byte_column in finder.find_iter(line.as_bytes()) {
+            out.push(SearchMatch {
+                path: rel_path.clone(),
+                line_number: line_index + 1,
+                column: line[..byte_column].chars().count() + 1,
+                line: search_excerpt(line, byte_column),
+            });
+            if out.len() >= limit {
+                return;
+            }
+        }
+    }
+}
+
+fn scan_file_with_regex(
+    root: &Path,
+    file_path: &Path,
+    re: &regex::Regex,
+    limit: usize,
+    out: &mut Vec<SearchMatch>,
+) {
+    let Ok(bytes) = Storage::bounded_read(file_path, MAX_GREP_FILE_BYTES) else {
+        return;
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
+    if memchr::memchr(0, &bytes[..sniff_len]).is_some() {
+        return;
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return;
+    };
+    if !re.is_match(&text) {
+        return;
+    }
+    let Ok(rel_path) = relative_display(root, file_path) else {
+        return;
+    };
+    for (line_index, line) in text.lines().enumerate() {
+        for m in re.find_iter(line) {
+            let byte_column = m.start();
             out.push(SearchMatch {
                 path: rel_path.clone(),
                 line_number: line_index + 1,

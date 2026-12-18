@@ -236,6 +236,29 @@ impl AgentResponseUpdate {
         update
     }
 
+    pub fn turn_complete_with_usage(
+        id: &str,
+        iteration: usize,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cached_tokens: u64,
+        cost: f64,
+    ) -> Self {
+        let mut update = Self::turn_complete(id, iteration);
+        if let Some(meta) = update.metadata.as_mut() {
+            if prompt_tokens > 0 || completion_tokens > 0 || cached_tokens > 0 {
+                meta.insert("promptTokens".into(), serde_json::json!(prompt_tokens));
+                meta.insert(
+                    "completionTokens".into(),
+                    serde_json::json!(completion_tokens),
+                );
+                meta.insert("cachedTokens".into(), serde_json::json!(cached_tokens));
+                meta.insert("cost".into(), serde_json::json!(cost));
+            }
+        }
+        update
+    }
+
     pub fn error_update(
         id: &str,
         message: impl Into<String>,

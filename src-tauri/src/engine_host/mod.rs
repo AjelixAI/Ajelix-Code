@@ -14,10 +14,8 @@ use prompt::{
     build_system_prompt, compact_one_line, sanitize_tool_name, GuardedTool,
 };
 use tools::{
-    ApplyPatchTool, CheckArtifactsTool, FsTool, GitCommitTool, GitReviewTool, JobKillTool,
-    JobListTool, JobOutputTool, JobStartTool, ListAgentsTool, McpTool, PlaybookTool,
-    QuestionTool, SendMessageTool, SkillTool, SubagentTool, TodoTool, WaitAgentTool,
-    WaitJobTool,
+    ApplyPatchTool, FsTool, GitCommitTool, GitReviewTool, McpTool, PlaybookTool, QuestionTool,
+    SkillTool, SubagentTool, TodoTool, UnifiedJobTool,
 };
 
 use crate::auth::{Account, AuthManager};
@@ -799,6 +797,7 @@ impl EngineHost {
             &model,
             &provider_settings,
             &_account,
+            control.is_some(),
         );
 
         // No X-Ajelix-Tenant-Id. The access token already identifies the
@@ -839,11 +838,12 @@ impl EngineHost {
         };
         let is_byok = crate::provider_config::parse_scoped_model(&model).is_some()
             || !provider_settings.base_url.contains("ajelix.com");
-        let request_transform: ajelix_agent::provider::RequestTransform = if is_byok {
-            Arc::new(apply_byok_request_transform)
-        } else {
-            Arc::new(ajelix_agent::provider::apply_prompt_cache_hints)
-        };
+        let request_transform: ajelix_agent::provider::RequestTransform =
+            if is_byok && supports_vllm_chat_template_kwargs(&provider_settings.base_url) {
+                Arc::new(apply_byok_request_transform)
+            } else {
+                Arc::new(ajelix_agent::provider::apply_prompt_cache_hints)
+            };
         let config = ProviderConfig {
             base_url: provider_settings.base_url,
             api_key: provider_settings.access_token,
@@ -866,6 +866,11 @@ impl EngineHost {
         let mut loop_options = ajelix_agent::agent_loop::AgentLoopOptions::default();
         if let Some(turns) = max_turns {
             loop_options.max_depth = Some(turns.max(1));
+        }
+        if let Some(timeout_secs) = context.state.get_cloned::<u64>("run_timeout_secs") {
+            if timeout_secs > 0 {
+                loop_options.timeout = std::time::Duration::from_secs(timeout_secs);
+            }
         }
         let agent_loop = AgentLoop::new(provider.clone(), registry.clone(), executor)
             .with_options(loop_options);
@@ -958,6 +963,7 @@ impl EngineHost {
                     | UpdateType::ToolCallExecuting
                     | UpdateType::ToolCallComplete
                     | UpdateType::TurnComplete
+                    | UpdateType::LoopComplete
                     | UpdateType::RetryingAfterError
                     | UpdateType::StreamReset
             ) {
@@ -965,19 +971,49 @@ impl EngineHost {
                     let call = update.tool_call.as_ref();
                     let result = call.and_then(|c| c.result.clone());
                     let usage = update.metadata.as_ref().and_then(|m| {
-                        let prompt = m.get("promptTokens").or_else(|| m.get("prompt_tokens")).and_then(Value::as_u64)?;
-                        let cached = m.get("cachedTokens").or_else(|| m.get("cached_tokens")).and_then(Value::as_u64).unwrap_or(0);
-                        let completion = m.get("completionTokens").or_else(|| m.get("completion_tokens")).and_then(Value::as_u64).unwrap_or(0);
-                        let cache_hit_ratio = if prompt > 0 { cached as f64 / prompt as f64 } else { 0.0 };
+                        let prompt = m
+                            .get("promptTokens")
+                            .or_else(|| m.get("prompt_tokens"))
+                            .or_else(|| m.get("totalPromptTokens"))
+                            .and_then(Value::as_u64)?;
+                        let cached = m
+                            .get("cachedTokens")
+                            .or_else(|| m.get("cached_tokens"))
+                            .or_else(|| m.get("totalCachedTokens"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let completion = m
+                            .get("completionTokens")
+                            .or_else(|| m.get("completion_tokens"))
+                            .or_else(|| m.get("totalCompletionTokens"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let cost = m
+                            .get("totalCost")
+                            .or_else(|| m.get("cost"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        let cache_hit_ratio = if prompt > 0 {
+                            cached as f64 / prompt as f64
+                        } else {
+                            0.0
+                        };
                         Some(serde_json::json!({
                             "promptTokens": prompt,
                             "completionTokens": completion,
                             "cachedTokens": cached,
+                            "cost": cost,
                             "cacheHitRatio": (cache_hit_ratio * 1000.0).round() / 1000.0,
                         }))
                     });
+                    let status = update
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("status"))
+                        .and_then(Value::as_str);
                     emit(serde_json::json!({
                         "type": format!("{:?}", update.kind),
+                        "status": status,
                         "tool": call.and_then(|c| c.tool_name.clone()),
                         "toolCallId": call.and_then(|c| c.tool_call_id.clone()),
                         "isError": call.map(|c| c.is_error).unwrap_or(false),
@@ -1076,6 +1112,7 @@ impl EngineHost {
         model: &str,
         provider_settings: &crate::auth::ProviderSettings,
         account: &Account,
+        as_subagent: bool,
     ) {
         // The HOST's registry — not a fresh one. See the field comment.
         let shared_jobs = self.jobs.clone();
@@ -1123,34 +1160,39 @@ impl EngineHost {
             })));
         }
         registry.register(Arc::new(RecallTool::new(self.storage.clone())));
-        registry.register(Arc::new(SkillTool {
-            products: self.products.clone(),
-            allowed: definition.skill_ids.clone(),
-            allowed_plugins: definition.plugin_ids.clone(),
-            disabled_plugins: self.products.disabled_plugin_names(),
-        }));
-        registry.register(Arc::new(PlaybookTool {
-            products: self.products.clone(),
-            allowed: definition.playbook_ids.clone(),
-        }));
-        registry.register(Arc::new(TodoTool {
-            app_data: self.storage.root().to_path_buf(),
-            chat_id: chat_id.to_owned(),
-        }));
-        registry.register(Arc::new(QuestionTool));
-        registry.register(Arc::new(CheckArtifactsTool {
-            tools: local_tools.clone(),
-            project_id: project_id.to_owned(),
-        }));
+        // Register skill/playbook tools only when the workspace actually has
+        // skills or playbooks available, avoiding ~450 wasted schema tokens/turn.
+        if !build_skills_prompt_section(&self.products, definition).is_empty() {
+            registry.register(Arc::new(SkillTool {
+                products: self.products.clone(),
+                allowed: definition.skill_ids.clone(),
+                allowed_plugins: definition.plugin_ids.clone(),
+                disabled_plugins: self.products.disabled_plugin_names(),
+            }));
+        }
+        if self
+            .products
+            .playbooks()
+            .map(|list| !list.is_empty())
+            .unwrap_or(false)
+        {
+            registry.register(Arc::new(PlaybookTool {
+                products: self.products.clone(),
+                allowed: definition.playbook_ids.clone(),
+            }));
+        }
+        if !as_subagent {
+            registry.register(Arc::new(TodoTool {
+                app_data: self.storage.root().to_path_buf(),
+                chat_id: chat_id.to_owned(),
+            }));
+            registry.register(Arc::new(QuestionTool));
+        }
         registry.register(wrap(Arc::new(ApplyPatchTool {
             tools: local_tools.clone(),
             workspace: self.workspace.clone(),
             project_id: project_id.to_owned(),
         })));
-        // The subagent tool holds a clone of the host (EngineHost is Clone and
-        // every field inside it is an Arc), so the registry can contain a tool
-        // that builds another registry. That is a reference COUNT, not a cycle
-        // of ownership: the child's registry is constructed fresh per run.
         let git_co_author = self
             .storage
             .load_settings()
@@ -1165,40 +1207,29 @@ impl EngineHost {
             workspace: self.workspace.clone(),
             project_id: project_id.to_owned(),
         }));
-        registry.register(Arc::new(ListAgentsTool {
-            agents: self.agents.clone(),
-        }));
-        registry.register(Arc::new(SendMessageTool {
-            agents: self.agents.clone(),
-        }));
-        registry.register(Arc::new(WaitAgentTool {
-            agents: self.agents.clone(),
-        }));
-        registry.register(Arc::new(SubagentTool {
-            host: self.clone(),
-            project_id: project_id.to_owned(),
-            model: model.to_owned(),
-            provider_settings: Arc::new(crate::auth::ProviderSettings {
-                base_url: provider_settings.base_url.clone(),
-                model: provider_settings.model.clone(),
-                access_token: provider_settings.access_token.clone(),
-            }),
-            account: account.clone(),
-            definition: definition.clone(),
-        }));
-        // Same registry the bash tool hands off to, so a backgrounded command
-        // is visible to job_list/job_output/wait_for_jobs.
+        if !as_subagent {
+            registry.register(Arc::new(SubagentTool {
+                host: self.clone(),
+                project_id: project_id.to_owned(),
+                model: model.to_owned(),
+                provider_settings: Arc::new(crate::auth::ProviderSettings {
+                    base_url: provider_settings.base_url.clone(),
+                    model: provider_settings.model.clone(),
+                    access_token: provider_settings.access_token.clone(),
+                }),
+                account: account.clone(),
+                definition: definition.clone(),
+            }));
+        }
+        // Single consolidated `job` tool (start/wait/output/list/kill) sharing
+        // the same registry the bash tool hands off to.
         if let Some(jobs) = shared_jobs.clone() {
-            registry.register(Arc::new(JobStartTool {
-                jobs: jobs.clone(),
+            registry.register(Arc::new(UnifiedJobTool {
+                jobs,
                 tools: local_tools.clone(),
                 workspace: self.workspace.clone(),
                 project_id: project_id.to_owned(),
             }));
-            registry.register(Arc::new(JobListTool { jobs: jobs.clone() }));
-            registry.register(Arc::new(JobOutputTool { jobs: jobs.clone() }));
-            registry.register(Arc::new(WaitJobTool { jobs: jobs.clone() }));
-            registry.register(Arc::new(JobKillTool { jobs }));
         }
         let is_byok = crate::provider_config::parse_scoped_model(model).is_some()
             || !provider_settings.base_url.contains("ajelix.com");
@@ -1263,6 +1294,7 @@ impl EngineHost {
             &model,
             &provider_settings,
             &account,
+            false,
         );
         if let Err(error) = self.register_mcp_tools(&registry, &definition).await {
             fail_run(&sink, error.to_string()).await;
@@ -1305,11 +1337,12 @@ impl EngineHost {
         } else {
             provider_settings.model.clone()
         };
-        let request_transform: ajelix_agent::provider::RequestTransform = if is_byok {
-            Arc::new(apply_byok_request_transform)
-        } else {
-            Arc::new(ajelix_agent::provider::apply_prompt_cache_hints)
-        };
+        let request_transform: ajelix_agent::provider::RequestTransform =
+            if is_byok && supports_vllm_chat_template_kwargs(&provider_settings.base_url) {
+                Arc::new(apply_byok_request_transform)
+            } else {
+                Arc::new(ajelix_agent::provider::apply_prompt_cache_hints)
+            };
         let config = ProviderConfig {
             base_url: provider_settings.base_url,
             api_key: provider_settings.access_token,
@@ -2105,6 +2138,36 @@ fn agent_to_chat(workspace: &FileTree, project_id: &str, message: &AgentMessage)
         })
         .ok(),
     }
+}
+
+/// Only inject vLLM/SGLang-specific `chat_template_kwargs` for local or
+/// private self-hosted endpoints (or when explicitly opted in via
+/// `AJELIX_ENABLE_CHAT_TEMPLATE_KWARGS=1`). Strict commercial OpenAI-compatible
+/// gateways (OpenAI, Anthropic, OpenRouter, LiteLLM, Azure, etc.) reject
+/// unknown top-level fields with HTTP 400.
+fn supports_vllm_chat_template_kwargs(base_url: &str) -> bool {
+    if std::env::var("AJELIX_ENABLE_CHAT_TEMPLATE_KWARGS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    let lower = base_url.trim().to_ascii_lowercase();
+    let host = lower
+        .split("://")
+        .nth(1)
+        .unwrap_or(&lower)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0" | "::1")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("172.")
+        || host.ends_with(".local")
 }
 
 fn apply_byok_request_transform(

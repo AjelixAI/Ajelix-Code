@@ -58,6 +58,7 @@ tempfile = "3"
 walkdir = "2"
 ignore = "0.4"
 memchr = "2"
+regex = "1"
 # Plugin catalog downloads. GitHub serves repository archives as .tar.gz, and
 # the plugin format is a directory tree, so the archive is the transport.
 flate2 = "1"

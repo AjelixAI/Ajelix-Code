@@ -1,0 +1,23 @@
+# Multi-stage builder that produces a portable Linux `ajelix-run` binary
+# for Harbor / FrontierHarness Eval containers.
+#
+# Usage from repo root:
+#   docker build -f bench/harbor/Dockerfile.linux-build --output bench/bin .
+
+FROM rust:bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY src-tauri ./src-tauri
+
+RUN cargo build --release --no-default-features --manifest-path src-tauri/Cargo.toml --bin ajelix-run \
+    && cp target/release/ajelix-run /ajelix-run-linux
+
+FROM scratch AS export
+COPY --from=builder /ajelix-run-linux /ajelix-run-linux

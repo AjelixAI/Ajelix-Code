@@ -28,3 +28,7 @@ omp_session_*.md
 src-tauri/trusted-signing-metadata.json
 src-tauri/Azure.CodeSigning.*
 src-tauri/*.dll
+
+# Benchmark build outputs & local run results
+bench/bin/
+bench/results/

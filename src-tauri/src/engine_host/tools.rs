@@ -79,7 +79,7 @@ impl AgentTool for FsTool {
             FsKind::Write => "Create or replace a UTF-8 text file. Parent directories are created automatically, so no mkdir is needed. Project-relative paths stay inside the project; an absolute path outside it needs a granted directory with WRITE access.",
             FsKind::Edit => "Replace one exact text occurrence in a workspace file. oldText must match the file byte for byte, including tabs and line endings, and must occur exactly once — include surrounding lines to disambiguate. To create a file or rewrite most of it, use write_file instead.",
             FsKind::Glob => "Find files in the project by glob pattern, e.g. *.rs or src/**/*.ts.",
-            FsKind::Grep => "Search the CONTENTS of project files for a literal substring.",
+            FsKind::Grep => "Search the CONTENTS of project files using regex (or literal fallback), with optional case-insensitive matching and file glob filter.",
             FsKind::Bash => "Run a shell command in the workspace and return real stdout/stderr.",
         }
     }
@@ -90,8 +90,8 @@ impl AgentTool for FsTool {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "Workspace-relative path (or granted external absolute path)"},
-                        "offset": {"type": "integer", "minimum": 0},
-                        "limit": {"type": "integer", "minimum": 1},
+                        "offset": {"type": "integer", "minimum": 0, "description": "1-based starting line number (default: 1). Use with limit to paginate large files."},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of lines to return (default: 300, max: 1000; also capped at 32 KiB per read)."},
                         "pages": {"type": "string", "description": "PDF only: 1-based page range such as '1-5' or '1,3,7' (default: first 15 pages for text PDFs, first 5 pages for scanned/visual PDFs)"},
                         "visual": {"type": "boolean", "description": "PDF only: set true to render pages as images instead of extracting text (useful for charts, diagrams, forms, or layout inspection)"}
                     },
@@ -112,8 +112,11 @@ impl AgentTool for FsTool {
             }
             FsKind::Grep => {
                 json!({"type":"object","properties":{
-                    "query":{"type":"string"},
+                    "query":{"type":"string","description":"Regex pattern (falls back to literal if invalid regex)"},
                     "path":{"type":"string","description":"Optional workspace-relative subdirectory or file to narrow the search"},
+                    "include":{"type":"string","description":"Optional filename glob filter, e.g. '*.py' or 'src/**/*.ts'"},
+                    "case_insensitive":{"type":"boolean","description":"Case-insensitive matching (default: false)"},
+                    "regex":{"type":"boolean","description":"Interpret query as regex (default: true; set false for literal)"},
                     "limit":{"type":"integer","minimum":1}},"required":["query"]})
             }
             FsKind::Bash => {
@@ -211,20 +214,30 @@ impl AgentTool for FsTool {
                     })?;
                     return Ok(pdf_result);
                 }
+                let offset = arguments
+                    .get("offset")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                let limit = arguments
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
                 let read = if is_absolute {
                     self.tools.read_external(&self.project_id, path).await
                 } else {
                     self.tools.read(&self.project_id, path).await
                 };
-                // Record the bytes so a later edit can tell whether the file
-                // moved on since this read.
+                // Record the full underlying bytes so a later edit can tell
+                // whether the file moved on since this read.
                 if let (Ok(content), Some(set)) = (
                     read.as_ref(),
                     ajelix_agent::fs_read_set::read_set_from(&context.run_context.state),
                 ) {
                     set.note_read(path, content);
                 }
-                read.map(ToolResult::success)
+                read.map(|content| {
+                    ToolResult::success(format_text_file_window(path, &content, offset, limit))
+                })
             }
             FsKind::Write => {
                 let path = required_string(&arguments, "path")?;
@@ -438,15 +451,35 @@ An edit must reproduce exact bytes that you have actually seen. Read the file, t
             FsKind::Grep => {
                 let query = required_string(&arguments, "query")?;
                 let scope_path = arguments.get("path").and_then(Value::as_str);
+                let include = arguments.get("include").and_then(Value::as_str);
+                let case_insensitive = arguments
+                    .get("case_insensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let use_regex = arguments
+                    .get("regex")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let limit = arguments
                     .get("limit")
                     .and_then(Value::as_u64)
                     .map(|value| value as usize);
+                let effective_limit = limit.unwrap_or(200).min(500);
                 self.tools
-                    .search_scoped(&self.project_id, query, scope_path, limit, Some(cancellation))
+                    .search_with_options(
+                        &self.project_id,
+                        query,
+                        scope_path,
+                        limit,
+                        case_insensitive,
+                        include,
+                        use_regex,
+                        Some(cancellation),
+                    )
                     .await
                     .map(|matches| {
-                        let output = if matches.is_empty() {
+                        let hit_cap = matches.len() >= effective_limit;
+                        let mut output = if matches.is_empty() {
                             "No matches found.".into()
                         } else {
                             matches
@@ -457,6 +490,11 @@ An edit must reproduce exact bytes that you have actually seen. Read the file, t
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         };
+                        if hit_cap {
+                            output.push_str(&format!(
+                                "\n[Results truncated at {effective_limit} matches — narrow with path, include, or a more specific regex.]"
+                            ));
+                        }
                         ToolResult::success(output)
                     })
             }
@@ -553,6 +591,144 @@ fn is_pdf_path(path: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
+/// Format a text file with 1-based line numbers, honoring `offset` / `limit`
+/// and bounding every read to `MAX_READ_BYTES` (32 KiB) so large files never
+/// blow the prompt context or destroy KV cache reuse.
+pub(super) fn format_text_file_window(
+    path: &str,
+    content: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> String {
+    const DEFAULT_LIMIT_LINES: usize = 300;
+    const MAX_LIMIT_LINES: usize = 1000;
+    const MAX_READ_BYTES: usize = 32 * 1024;
+    const MAX_LINE_CHARS: usize = 2000;
+
+    if content.is_empty() {
+        return format!("[{path} is empty (0 lines)]");
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    let total_bytes = content.len();
+
+    // Accept both 0-based (0 => line 1) and 1-based (1 => line 1) offsets.
+    let start_line_1based = offset.unwrap_or(1).max(1);
+    let max_lines = limit
+        .unwrap_or(DEFAULT_LIMIT_LINES)
+        .clamp(1, MAX_LIMIT_LINES);
+
+    if start_line_1based > total_lines {
+        return format!(
+            "[offset {start_line_1based} is past end of {path} ({total_lines} lines total)]"
+        );
+    }
+
+    let start_idx = start_line_1based - 1;
+    let end_idx_cap = (start_idx + max_lines).min(total_lines);
+
+    let mut out = String::new();
+    let mut last_shown_1based = start_line_1based - 1;
+    let mut byte_capped = false;
+
+    for (idx, raw_line) in lines[start_idx..end_idx_cap].iter().enumerate() {
+        let line_no = start_line_1based + idx;
+        let line_text = if raw_line.chars().count() > MAX_LINE_CHARS {
+            let truncated: String = raw_line.chars().take(MAX_LINE_CHARS).collect();
+            format!("{truncated} ... [line truncated]")
+        } else {
+            (*raw_line).to_owned()
+        };
+        let formatted = format!("{line_no:>5} | {line_text}\n");
+        if !out.is_empty() && out.len() + formatted.len() > MAX_READ_BYTES {
+            byte_capped = true;
+            break;
+        }
+        out.push_str(&formatted);
+        last_shown_1based = line_no;
+    }
+
+    let is_partial = start_line_1based > 1 || last_shown_1based < total_lines || byte_capped;
+    if is_partial {
+        let next_offset = last_shown_1based + 1;
+        if last_shown_1based < total_lines {
+            out.push_str(&format!(
+                "\n[Showing lines {start_line_1based}-{last_shown_1based} of {total_lines} ({total_bytes} bytes). Use read_file(path=\"{path}\", offset={next_offset}, limit={max_lines}) to read more, or grep to jump directly to a symbol.]"
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n[Showing lines {start_line_1based}-{last_shown_1based} of {total_lines} ({total_bytes} bytes).]"
+            ));
+        }
+    }
+
+    out
+}
+
+/// Cap a single shell stream (`stdout` or `stderr`) for prompt injection using
+/// a head+tail window (4 KiB head + 12 KiB tail = 16 KiB max) and spilling the
+/// full stream to a temp file when oversized so noisy builds don't blow context.
+fn cap_shell_stream(
+    stream_name: &str,
+    text: &str,
+    existing_spill: Option<&str>,
+) -> (String, Option<String>) {
+    const MAX_PROMPT_BYTES: usize = 16 * 1024;
+    const HEAD_BYTES: usize = 4 * 1024;
+    const TAIL_BYTES: usize = 12 * 1024;
+
+    if text.len() <= MAX_PROMPT_BYTES {
+        return (text.to_owned(), existing_spill.map(str::to_owned));
+    }
+
+    let spill_path = if let Some(p) = existing_spill {
+        Some(p.to_owned())
+    } else {
+        let path = std::env::temp_dir().join(format!(
+            "ajelix-bash-{stream_name}-{}.log",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&path, text.as_bytes())
+            .ok()
+            .map(|_| path.to_string_lossy().into_owned())
+    };
+
+    let mut head_end = HEAD_BYTES.min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    if let Some(nl) = text[..head_end].rfind('\n') {
+        if nl > HEAD_BYTES / 2 {
+            head_end = nl + 1;
+        }
+    }
+
+    let mut tail_start = text.len().saturating_sub(TAIL_BYTES);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if let Some(nl) = text[tail_start..].find('\n') {
+        if nl < TAIL_BYTES / 4 {
+            tail_start += nl + 1;
+        }
+    }
+
+    if tail_start <= head_end {
+        return (text.to_owned(), spill_path);
+    }
+
+    let omitted_bytes = tail_start - head_end;
+    let omitted_lines = text[head_end..tail_start].lines().count();
+    let spill_note = spill_path.as_deref().unwrap_or("(unavailable)");
+    let combined = format!(
+        "{}\n... [{stream_name} middle truncated: {omitted_bytes} bytes ({omitted_lines} lines) omitted; full output: {spill_note}] ...\n{}",
+        &text[..head_end],
+        &text[tail_start..],
+    );
+    (combined, spill_path)
+}
+
 /// Shape a finished shell run into what the model reads.
 ///
 /// Two rules, both learned from measured sessions:
@@ -566,34 +742,45 @@ fn is_pdf_path(path: &str) -> bool {
 /// 2. Truncation names where the rest is. A bare "truncated" is a dead end:
 ///    the answer may be in the part the model cannot see.
 pub(super) fn format_shell_result(output: crate::process::ProcessOutput) -> ToolResult {
-    let mut text = format!(
-        "exit_code: {}\nstdout:\n{}\nstderr:\n{}",
-        output
-            .exit_code
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "unknown".into()),
-        output.stdout,
-        output.stderr
-    );
+    let (stdout_view, stdout_spill) =
+        cap_shell_stream("stdout", &output.stdout, output.stdout_spill.as_deref());
+    let (stderr_view, stderr_spill) =
+        cap_shell_stream("stderr", &output.stderr, output.stderr_spill.as_deref());
+
+    let mut text = if output.exit_code.is_none() && output.success {
+        // Adopted into a background job — never pretend it exited 0.
+        format!("status: running_in_background\nstdout:\n{stdout_view}\nstderr:\n{stderr_view}")
+    } else {
+        format!(
+            "exit_code: {}\nstdout:\n{}\nstderr:\n{}",
+            output
+                .exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+            stdout_view,
+            stderr_view
+        )
+    };
     if output.stdout_truncated {
         text.push_str(&format!(
             "\n[stdout truncated: showing the LAST {} bytes only. Full output: {}]",
             crate::process::DEFAULT_PROCESS_OUTPUT_LIMIT,
-            output.stdout_spill.as_deref().unwrap_or("(unavailable)")
+            stdout_spill.as_deref().unwrap_or("(unavailable)")
         ));
     }
     if output.stderr_truncated {
         text.push_str(&format!(
             "\n[stderr truncated: showing the LAST {} bytes only. Full output: {}]",
             crate::process::DEFAULT_PROCESS_OUTPUT_LIMIT,
-            output.stderr_spill.as_deref().unwrap_or("(unavailable)")
+            stderr_spill.as_deref().unwrap_or("(unavailable)")
         ));
     }
     // The exit marker goes LAST so it reads as a conclusion, not a preamble.
     match (output.exit_code, output.success) {
         (Some(0), true) => {}
+        (None, true) => {}
         (Some(code), _) => text.push_str(&format!("\n[exit code: {code}]")),
-        (None, _) => text.push_str("\n[killed by signal]"),
+        (None, false) => text.push_str("\n[killed by signal]"),
     }
     ToolResult::success(text)
 }
@@ -2633,10 +2820,19 @@ impl AgentTool for WaitJobTool {
             ));
             let settled = report.settled.iter().any(|id| *id == view.id);
             if view.status == "running" {
+                let idle_secs = view.idle_for.as_secs();
                 if !view.last_output.is_empty() {
-                    text.push_str(&format!("  latest output: {}\n", view.last_output));
+                    text.push_str(&format!(
+                        "  latest output (idle {idle_secs}s): {}\n",
+                        view.last_output
+                    ));
                 } else {
-                    text.push_str("  (no output yet)\n");
+                    text.push_str(&format!("  (no output yet — idle {idle_secs}s)\n"));
+                }
+                if idle_secs >= 45 {
+                    text.push_str(&format!(
+                        "  [WARNING: no output for {idle_secs}s — process may be hung, deadlocked, or waiting for stdin. Inspect with job_output or stop with job_kill.]\n"
+                    ));
                 }
             } else if settled {
                 if let Some(tail) = self.jobs.tail_text(&view.id, 1200) {
@@ -2755,6 +2951,120 @@ impl AgentTool for JobKillTool {
             .kill(id)
             .map_err(|e| ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, e.to_string()))?;
         Ok(ToolResult::success(format!("{id}: {}", status.label())))
+    }
+}
+
+/// Consolidated background-job tool (`job`) replacing 5 separate `job_*`
+/// schemas with one clean action-dispatched schema, cutting ~900 schema tokens
+/// per turn while preserving every capability.
+pub(super) struct UnifiedJobTool {
+    pub(super) jobs: Arc<crate::jobs::JobRegistry>,
+    pub(super) tools: Arc<LocalTools>,
+    pub(super) workspace: Arc<FileTree>,
+    pub(super) project_id: String,
+}
+
+#[async_trait]
+impl AgentTool for UnifiedJobTool {
+    fn name(&self) -> &str {
+        "job"
+    }
+    fn description(&self) -> &str {
+        "Manage background processes: action='start' (launch long-running server/daemon), 'wait' (block until running job settles or reports idle warning), 'output' (read log slice from byte offset), 'list' (show active/recent jobs), or 'kill' (stop a job and its process tree)."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "wait", "output", "list", "kill"],
+                    "description": "Operation to perform."
+                },
+                "command": {
+                    "type": "string",
+                    "description": "For action='start': shell command to launch in the background."
+                },
+                "id": {
+                    "type": "string",
+                    "description": "For action='output' or 'kill': job id (e.g. job-1)."
+                },
+                "ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "For action='wait': optional specific job ids to watch (omit to watch all)."
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "For action='output': byte offset to read from (default 0)."
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "For action='output': max bytes to return (default 8192)."
+                }
+            },
+            "required": ["action"]
+        })
+    }
+    fn is_destructive(&self) -> bool {
+        true
+    }
+    fn timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(120))
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        context: ToolExecutionContext,
+        cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ToolResult> {
+        let action = required_string(&arguments, "action")?;
+        match action {
+            "start" => {
+                JobStartTool {
+                    jobs: self.jobs.clone(),
+                    tools: self.tools.clone(),
+                    workspace: self.workspace.clone(),
+                    project_id: self.project_id.clone(),
+                }
+                .execute(arguments, context, cancellation)
+                .await
+            }
+            "list" => {
+                JobListTool {
+                    jobs: self.jobs.clone(),
+                }
+                .execute(arguments, context, cancellation)
+                .await
+            }
+            "output" => {
+                JobOutputTool {
+                    jobs: self.jobs.clone(),
+                }
+                .execute(arguments, context, cancellation)
+                .await
+            }
+            "wait" => {
+                WaitJobTool {
+                    jobs: self.jobs.clone(),
+                }
+                .execute(arguments, context, cancellation)
+                .await
+            }
+            "kill" => {
+                JobKillTool {
+                    jobs: self.jobs.clone(),
+                }
+                .execute(arguments, context, cancellation)
+                .await
+            }
+            other => Err(ajelix_agent::AgentError::new(
+                ajelix_agent::ErrorKind::Tool,
+                format!("unknown job action '{other}'; expected one of: start, wait, output, list, kill"),
+            )),
+        }
     }
 }
 

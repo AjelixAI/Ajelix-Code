@@ -12,6 +12,50 @@ pub trait SecretStore: Send + Sync {
 #[derive(Debug, Default)]
 pub struct KeyringSecrets;
 
+/// Headless, in-memory secret store for CLI/benchmark runs inside containers
+/// where no OS keyring or D-Bus Secret Service exists.
+#[derive(Debug, Default)]
+pub struct MemorySecrets {
+    entries: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl SecretStore for MemorySecrets {
+    fn get(&self, reference: &str) -> Result<String> {
+        validate_reference(reference)?;
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| error("memory secret store poisoned"))?;
+        guard
+            .get(reference)
+            .cloned()
+            .ok_or_else(|| error(format!("cannot resolve secretRef '{reference}': not found")))
+    }
+
+    fn set(&self, reference: &str, value: &str) -> Result<()> {
+        validate_reference(reference)?;
+        if value.is_empty() {
+            return Err(error("secret value cannot be empty"));
+        }
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| error("memory secret store poisoned"))?;
+        guard.insert(reference.to_owned(), value.to_owned());
+        Ok(())
+    }
+
+    fn delete(&self, reference: &str) -> Result<()> {
+        validate_reference(reference)?;
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| error("memory secret store poisoned"))?;
+        guard.remove(reference);
+        Ok(())
+    }
+}
+
 impl KeyringSecrets {
     /// Returns `Ok(Some(value))` if found, `Ok(None)` if absent, or `Err` on a
     /// real storage failure. On Linux environments without a running D-Bus

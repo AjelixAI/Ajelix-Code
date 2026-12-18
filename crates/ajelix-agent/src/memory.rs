@@ -1168,7 +1168,8 @@ impl SummarizingContextCompactor {
         sum_ctx.current_agent_id = None;
         sum_ctx.allowed_tools = None;
         sum_ctx.run_tools = None;
-        sum_ctx.temperature = Some(0.1);
+        // Omit temperature so reasoning models (o1/o3/gpt-5/thinking) don't 400.
+        sum_ctx.temperature = None;
         sum_ctx.max_output_tokens = Some(4_096);
 
         let response = provider.send_message(req, sum_ctx, cancellation).await?;

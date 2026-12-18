@@ -118,6 +118,8 @@ impl AgentLoop {
             yield message_start(&agent_id, &context, 0, user_message_id);
 
             let mut length_recoveries = 0_u32;
+            let mut reasoning_only_turns = 0_u32;
+            const MAX_REASONING_ONLY_TURNS: u32 = 3;
             const MAX_LENGTH_RECOVERIES: u32 = 3;
             const MAX_CONTEXT_PRUNES_PER_TURN: u32 = 3;
 
@@ -147,6 +149,30 @@ impl AgentLoop {
                     {
                         state.status = LoopStatus::Completed;
                         break;
+                    }
+                    // Proactive mid-loop compaction for long single-prompt runs:
+                    // only fires when estimated history crosses 75% of the
+                    // context window so normal runs keep 100% KV prefix reuse,
+                    // while 50-150 turn runs never balloon into 400s/timeouts.
+                    if context.max_context_tokens > 0 {
+                        let approx_tokens: usize = message_list
+                            .iter()
+                            .map(|m| {
+                                let content_len = m
+                                    .content_as_display_text()
+                                    .map(|s| s.len())
+                                    .unwrap_or(0);
+                                let reasoning_len = m
+                                    .reasoning
+                                    .as_deref()
+                                    .map(str::len)
+                                    .unwrap_or(0);
+                                (content_len + reasoning_len) / 4 + 16
+                            })
+                            .sum();
+                        if approx_tokens > (context.max_context_tokens * 75) / 100 {
+                            prune_messages_for_overflow(&mut message_list, 0);
+                        }
                     }
                     state.reset();
                     yield message_start(&agent_id, &context, state.iteration, user_message_id);
@@ -316,6 +342,10 @@ impl AgentLoop {
                 }
 
                 state.finalize_tool_calls();
+                let iter_prompt_tokens = state.iteration_prompt_tokens;
+                let iter_completion_tokens = state.iteration_completion_tokens;
+                let iter_cached_tokens = state.iteration_cached_tokens;
+                let iter_cost = state.iteration_cost;
                 flush_costs(&mut state, &mut context);
                 if matches!(state.status, LoopStatus::Error | LoopStatus::Timeout | LoopStatus::Cancelled) { break; }
 
@@ -435,7 +465,14 @@ impl AgentLoop {
                                 state.last_tool_call_hash = Some(progress_hash);
                             }
                             yield AgentResponseUpdate::tool_calls_end(&agent_id, None);
-                            yield AgentResponseUpdate::turn_complete(&agent_id, state.iteration);
+                            yield AgentResponseUpdate::turn_complete_with_usage(
+                                &agent_id,
+                                state.iteration,
+                                iter_prompt_tokens,
+                                iter_completion_tokens,
+                                iter_cached_tokens,
+                                iter_cost,
+                            );
 
                             // STEERING: a message queued for THIS run is appended
                             // to the live conversation as a user turn, which is
@@ -447,9 +484,10 @@ impl AgentLoop {
                             }
 
                             // ASYNC RESULTS: work that finished while we were
-                            // busy. Delivered as a TOOL-role message, not user:
-                            // the user did not say this, a job or a subagent
-                            // did, and the model should read it as a result.
+                            // busy. Delivered as a clearly tagged user-role
+                            // system update (never an orphan `role: "tool"`
+                            // message without a matching `assistant.tool_calls`,
+                            // which strict OpenAI/Anthropic gateways reject with 400).
                             if let Some(results) = context
                                 .state
                                 .get_cloned::<crate::injection::AsyncResults>(
@@ -457,13 +495,12 @@ impl AgentLoop {
                                 )
                             {
                                 for summary in results.drain() {
-                                    message_list.push(AgentMessage::tool(
-                                        format!("async-{}", uuid::Uuid::new_v4()),
-                                        "background",
-                                        summary,
-                                    ));
+                                    message_list.push(AgentMessage::user(format!(
+                                        "[Background job update]\n{summary}"
+                                    )));
                                 }
                             }
+                            reasoning_only_turns = 0;
                         }
                         Err(error) if error.kind == ErrorKind::Cancelled || loop_token.is_cancelled() => {
                             state.status = if cancellation.is_cancelled() { LoopStatus::Cancelled } else { LoopStatus::Timeout };
@@ -482,11 +519,16 @@ impl AgentLoop {
                 } else if !state.content.is_empty() {
                     state.status = LoopStatus::Completed;
                 } else if !state.reasoning.is_empty() {
-                    state.status = LoopStatus::Continue;
+                    reasoning_only_turns += 1;
                     let mut assistant = AgentMessage::assistant("");
                     assistant.reasoning = Some(state.reasoning.clone());
                     assistant.model = (!context.model.is_empty()).then(|| context.model.clone());
                     message_list.push(assistant);
+                    if reasoning_only_turns >= MAX_REASONING_ONLY_TURNS {
+                        state.status = LoopStatus::Completed;
+                    } else {
+                        state.status = LoopStatus::Continue;
+                    }
                 } else {
                     state.empty_response_count += 1;
                     if state.empty_response_count <= this.options.max_empty_responses {

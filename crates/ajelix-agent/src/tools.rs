@@ -750,40 +750,80 @@ impl ToolExecutor {
             if cancellation.is_cancelled() {
                 return Err(AgentError::cancelled());
             }
+            let resolve_tool = |name: &str| {
+                context
+                    .run_tools
+                    .as_ref()
+                    .and_then(|tools| {
+                        tools
+                            .iter()
+                            .find(|tool| tool.name().eq_ignore_ascii_case(name))
+                            .cloned()
+                    })
+                    .or_else(|| self.registry.try_get(name))
+            };
             let call = &calls[index];
-            let tool = context
-                .run_tools
-                .as_ref()
-                .and_then(|tools| {
-                    tools
-                        .iter()
-                        .find(|tool| tool.name().eq_ignore_ascii_case(&call.function.name))
-                        .cloned()
-                })
-                .or_else(|| self.registry.try_get(&call.function.name));
-            let parallel = tool
+            let tool = resolve_tool(&call.function.name);
+            let is_readonly_parallel = tool
                 .as_ref()
                 .is_some_and(|tool| !tool.is_destructive() && !tool.is_proxy());
-            if parallel {
+            let extract_file_path = |c: &AgentToolCall| -> Option<String> {
+                if !matches!(c.function.name.as_str(), "edit_file" | "write_file") {
+                    return None;
+                }
+                serde_json::from_str::<Value>(&c.function.arguments)
+                    .ok()
+                    .and_then(|v| v.get("path").and_then(Value::as_str).map(|s| s.trim().to_owned()))
+                    .filter(|s| !s.is_empty())
+            };
+            let is_subagent = call.function.name == "subagent";
+
+            if is_readonly_parallel {
                 let mut end = index + 1;
                 while end < calls.len() {
                     let next = &calls[end];
-                    let tool = context
-                        .run_tools
-                        .as_ref()
-                        .and_then(|tools| {
-                            tools
-                                .iter()
-                                .find(|tool| tool.name().eq_ignore_ascii_case(&next.function.name))
-                                .cloned()
-                        })
-                        .or_else(|| self.registry.try_get(&next.function.name));
-                    if !tool
+                    let next_tool = resolve_tool(&next.function.name);
+                    if !next_tool
                         .as_ref()
                         .is_some_and(|tool| !tool.is_destructive() && !tool.is_proxy())
                     {
                         break;
                     }
+                    end += 1;
+                }
+                let jobs = calls[index..end]
+                    .iter()
+                    .map(|call| self.execute_one(call, context, cancellation.clone()));
+                let group = join_all(jobs).await;
+                for execution in group {
+                    completed.push(execution?);
+                }
+                index = end;
+            } else if let Some(first_path) = extract_file_path(call) {
+                // Allow parallel `edit_file` / `write_file` across DISTINCT file paths.
+                let mut seen_paths = std::collections::HashSet::from([first_path]);
+                let mut end = index + 1;
+                while end < calls.len() {
+                    let Some(next_path) = extract_file_path(&calls[end]) else {
+                        break;
+                    };
+                    if !seen_paths.insert(next_path) {
+                        break;
+                    }
+                    end += 1;
+                }
+                let jobs = calls[index..end]
+                    .iter()
+                    .map(|call| self.execute_one(call, context, cancellation.clone()));
+                let group = join_all(jobs).await;
+                for execution in group {
+                    completed.push(execution?);
+                }
+                index = end;
+            } else if is_subagent {
+                // Allow multiple independent `subagent` delegations in parallel.
+                let mut end = index + 1;
+                while end < calls.len() && calls[end].function.name == "subagent" {
                     end += 1;
                 }
                 let jobs = calls[index..end]

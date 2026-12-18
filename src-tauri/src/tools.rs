@@ -125,6 +125,38 @@ impl LocalTools {
         self.search_scoped(project_id, query, None, limit, None).await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_with_options(
+        &self,
+        project_id: &str,
+        query: &str,
+        scope_path: Option<&str>,
+        limit: Option<usize>,
+        case_insensitive: bool,
+        include_glob: Option<&str>,
+        use_regex: bool,
+        cancellation: Option<CancellationToken>,
+    ) -> Result<Vec<SearchMatch>> {
+        let workspace = self.workspace.clone();
+        let project_id = project_id.to_owned();
+        let query = query.to_owned();
+        let scope_path = scope_path.map(str::to_owned);
+        let include_glob = include_glob.map(str::to_owned);
+        run_blocking(move || {
+            workspace.search_with_options(
+                &project_id,
+                &query,
+                scope_path.as_deref(),
+                limit,
+                case_insensitive,
+                include_glob.as_deref(),
+                use_regex,
+                cancellation.as_ref(),
+            )
+        })
+        .await
+    }
+
     pub async fn search_scoped(
         &self,
         project_id: &str,
@@ -243,7 +275,7 @@ impl LocalTools {
         // the turn and becomes a job the model can collect with
         // `wait_for_jobs`. The LIVE process is handed over — it is never
         // killed and restarted, so no work is lost or repeated.
-        const AUTO_BACKGROUND_AFTER: Duration = Duration::from_secs(60);
+        const AUTO_BACKGROUND_AFTER: Duration = Duration::from_secs(120);
         let out = match self.job_registry() {
             // Only when a registry exists and the deadline is long enough to
             // matter: backgrounding a 2-second command adds latency for nothing.
@@ -306,15 +338,16 @@ impl LocalTools {
         match run {
             crate::process::ShellRun::Done(output) => Ok(output),
             crate::process::ShellRun::HandedOff(handed) => {
-                let id = jobs.adopt(chat_id, command, handed)?;
+                let remaining = timeout.checked_sub(after).filter(|d| !d.is_zero());
+                let id = jobs.adopt(chat_id, command, handed, remaining)?;
                 let recent = jobs.tail_text(&id, 600).unwrap_or_default();
                 let recent = recent.trim();
                 let mut message = format!(
                     "[still running after {}s — moved to the background as {id}]\n\
                      The command was NOT restarted and nothing was lost; it keeps running. \
-                     Call wait_for_jobs to collect it (it returns as soon as it finishes, or \
-                     with a progress report), job_output to read what it has printed, or \
-                     job_kill to stop it.",
+                     Call job(action=\"wait\") to collect it (returns as soon as it finishes, or \
+                     with a progress/idle report), job(action=\"output\", id=\"{id}\") to read logs, or \
+                     job(action=\"kill\", id=\"{id}\") to stop it.",
                     after.as_secs()
                 );
                 if !recent.is_empty() {
@@ -323,7 +356,7 @@ impl LocalTools {
                 }
                 Ok(ProcessOutput {
                     success: true,
-                    exit_code: Some(0),
+                    exit_code: None,
                     stdout: message,
                     stderr: String::new(),
                     stdout_truncated: false,
