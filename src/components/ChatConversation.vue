@@ -199,43 +199,128 @@ const liveStatus = computed(() => {
 });
 const showLiveLine = computed(() => liveStatus.value !== null);
 
-// ── Auto-peeking composer thought drawer ──
-// Anchored inside the composer's top status tray so the developer can follow
-// the model's reasoning without scrolling up in a long session. Glides open
-// to a calm 2–3 line scroll-pinned peek (zero reflow jitter) while reasoning,
-// and glides shut the moment tools execute or prose begins.
-const composerThoughtActive = computed(() => {
+// ── Fixed-height status bar + calm 2.5s thought summary + floating panel ──
+// Layout stability invariant: the composer's top status bar NEVER changes height
+// during a run. When actively thinking, a clean markdown-stripped 1-line summary
+// crossfades gently at most once every 2.5s; clicking "Thinking" opens a floating
+// overlay docked above the composer with zero layout shift.
+const hasStreamReasoning = computed(() =>
+  chat.isStreaming && (chat.streamReasoning || '').trim().length >= 16
+);
+const isActivelyThinking = computed(() => {
   const p = chat.currentPlaceholder;
-  if (!chat.isStreaming || !p) return false;
-  const raw = (chat.streamReasoning || '').trim();
-  if (raw.length < 16) return false;
+  if (!hasStreamReasoning.value || !p) return false;
   const hasRunningTool = (p.tools || []).some(t => t.status === 'executing' || t.status === 'pending');
   if (hasRunningTool || p.generatingTool) return false;
-  // Once prose is streaming without an active next-turn think, tuck away.
   if ((chat.streamContent || '').length > 0 && !p.awaitingNextTurn) return false;
   return true;
 });
-// 'peek' (2–3 faded lines) -> 'expanded' (full ~220px scroll) -> 'collapsed' (1 line)
-const composerThoughtMode = ref('peek');
-const composerThoughtEl = ref(null);
-function cycleComposerThought() {
-  composerThoughtMode.value =
-    composerThoughtMode.value === 'peek' ? 'expanded'
-      : composerThoughtMode.value === 'expanded' ? 'collapsed'
-        : 'peek';
+
+function extractCleanThought(raw) {
+  const cleaned = String(raw || '')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/[*_~]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length < 18) return '';
+  const tail = cleaned.length > 260 ? cleaned.slice(-260) : cleaned;
+  // Prefer the latest complete sentence so the summary reads cleanly.
+  const sentences = tail.split(/(?<=[.!?])\s+/)
+    .map(s => s.replace(/^[-#*\d.)\s]+/, '').trim())
+    .filter(s => s.length >= 18);
+  let pick = '';
+  if (sentences.length >= 2) {
+    const last = sentences[sentences.length - 1];
+    pick = /[.!?]$/.test(last) ? last : sentences[sentences.length - 2];
+  } else if (sentences.length === 1) {
+    pick = sentences[0];
+  } else {
+    pick = tail.replace(/^[-#*\d.)\s]+/, '').trim();
+  }
+  if (pick.length > 92) pick = pick.slice(0, 91).replace(/\s+\S*$/, '') + '…';
+  return pick;
 }
-function pinComposerThought() {
-  const el = composerThoughtEl.value;
-  if (!el || composerThoughtMode.value !== 'peek') return;
+
+const thoughtSummary = ref('');
+const thoughtFading = ref(false);
+let lastThoughtAt = 0;
+let thoughtTimer = null;
+let thoughtFadeTimer = null;
+
+function commitThoughtSummary() {
+  thoughtTimer = null;
+  lastThoughtAt = Date.now();
+  const next = extractCleanThought(chat.streamReasoning);
+  if (!next || next === thoughtSummary.value) return;
+  if (!thoughtSummary.value) {
+    thoughtSummary.value = next;
+    return;
+  }
+  thoughtFading.value = true;
+  if (thoughtFadeTimer) clearTimeout(thoughtFadeTimer);
+  thoughtFadeTimer = setTimeout(() => {
+    thoughtSummary.value = next;
+    thoughtFading.value = false;
+    thoughtFadeTimer = null;
+  }, 150);
+}
+
+watch(() => chat.streamReasoning, (val) => {
+  if (!val) {
+    thoughtSummary.value = '';
+    thoughtFading.value = false;
+    if (thoughtTimer) { clearTimeout(thoughtTimer); thoughtTimer = null; }
+    if (thoughtFadeTimer) { clearTimeout(thoughtFadeTimer); thoughtFadeTimer = null; }
+    return;
+  }
+  if (!thoughtSummary.value) {
+    commitThoughtSummary();
+    return;
+  }
+  const elapsed = Date.now() - lastThoughtAt;
+  if (elapsed >= 2500) {
+    commitThoughtSummary();
+  } else if (!thoughtTimer) {
+    thoughtTimer = setTimeout(commitThoughtSummary, 2500 - elapsed);
+  }
+});
+
+// Floating overlay panel for full live reasoning (position: absolute above composer).
+const floatingThoughtOpen = ref(false);
+const floatingThoughtEl = ref(null);
+let floatingThoughtStick = true;
+function onFloatingThoughtScroll(e) {
+  const el = e.target;
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  if (dist > 36) floatingThoughtStick = false;
+  if (dist <= 24) floatingThoughtStick = true;
+}
+function pinFloatingThought() {
+  const el = floatingThoughtEl.value;
+  if (!el || !floatingThoughtStick) return;
   el.scrollTop = el.scrollHeight;
 }
-watch(() => chat.isStreaming, (live) => {
-  if (live) composerThoughtMode.value = 'peek';
-});
-watch([() => chat.streamReasoning, composerThoughtActive, composerThoughtMode], () => {
-  if (composerThoughtActive.value && composerThoughtMode.value === 'peek') {
-    nextTick(pinComposerThought);
+function toggleFloatingThought() {
+  floatingThoughtOpen.value = !floatingThoughtOpen.value;
+  if (floatingThoughtOpen.value) {
+    floatingThoughtStick = true;
+    nextTick(pinFloatingThought);
   }
+}
+watch(() => chat.isStreaming, (live) => {
+  if (!live) floatingThoughtOpen.value = false;
+});
+watch(() => chat.streamReasoning, () => {
+  if (floatingThoughtOpen.value) nextTick(pinFloatingThought);
+});
+function onFloatingEsc(e) {
+  if (e.key === 'Escape' && floatingThoughtOpen.value) floatingThoughtOpen.value = false;
+}
+onMounted(() => window.addEventListener('keydown', onFloatingEsc));
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onFloatingEsc);
+  if (thoughtTimer) clearTimeout(thoughtTimer);
+  if (thoughtFadeTimer) clearTimeout(thoughtFadeTimer);
 });
 
 // Older-page preload with scroll-position preservation: prepending shifts
@@ -395,44 +480,58 @@ onMounted(() => nextTick(scrollToBottom));
     </div>
 
     <!-- Composer: mockup .input-footer — hairline-topped band, centered -->
-    <div class="flex-shrink-0 px-6 pt-3 pb-5 composer-safe border-t" style="border-color: var(--ws-hairline); background: var(--ws-surface)">
-      <div class="max-w-2xl mx-auto">
+    <div class="flex-shrink-0 px-6 pt-3 pb-4 composer-safe border-t" style="border-color: var(--ws-hairline); background: var(--ws-surface)">
+      <div class="max-w-2xl mx-auto relative">
+        <!-- FLOATING THINKING OVERLAY: docked directly above the composer via
+             position:absolute so opening/closing it NEVER shifts the composer
+             or chat scroll by even 1px. -->
+        <Transition name="thought-popover">
+          <div v-if="floatingThoughtOpen && hasStreamReasoning"
+               class="composer-thought-pop" role="region" aria-label="Live thinking process">
+            <div class="composer-thought-pop-head">
+              <span class="composer-thought-pop-label">Thinking</span>
+              <button type="button" class="composer-thought-pop-close"
+                      aria-label="Close thinking panel" @click="floatingThoughtOpen = false">
+                <WsIcon name="times" :size="12" />
+              </button>
+            </div>
+            <div ref="floatingThoughtEl"
+                 class="composer-thought-pop-body ws-scroll-thin"
+                 @scroll.passive="onFloatingThoughtScroll">{{ chat.streamReasoning }}</div>
+          </div>
+        </Transition>
+
         <ChatComposer ref="pendingComposer">
           <template #status>
-            <!-- LIVE STATUS TRAY: fused into the composer card via the named
-                 slot — the agent's current action and (when actively reasoning)
-                 a calm 2–3 line auto-peeking thought drawer live right where
-                 the user's eyes already are. -->
+            <!-- FIXED-HEIGHT LIVE STATUS BAR (34px): never resizes during a run.
+                 Shows crisp state + calm 2.5s crossfaded 1-line thought summary
+                 when thinking + button to open the floating thinking panel. -->
             <div v-if="showLiveLine"
-                 class="w-full bg-main-50/60 dark:bg-[#1f2024] border-b border-gray-100 dark:border-[#27282d]">
-              <div class="w-full flex items-center gap-2.5 px-4 pt-2.5 pb-2">
-                <button type="button" @click="jumpToBottom"
-                        class="flex items-center gap-2.5 flex-1 min-w-0 text-left cursor-pointer group/live"
-                        aria-label="Jump to the agent's live activity">
-                  <span class="w-4 h-4 flex items-center justify-center flex-shrink-0" aria-hidden="true">
-                    <UiSpinner :size="12" />
-                  </span>
-                  <span class="text-[12px] text-gray-600 dark:text-gray-300 truncate flex-1">{{ liveStatus }}</span>
-                  <span class="text-[12px] text-main-600 dark:text-main-400 opacity-0 group-hover/live:opacity-100 transition-opacity flex-shrink-0">view live</span>
-                </button>
-                <button v-if="composerThoughtActive" type="button"
-                        @click.stop="cycleComposerThought"
-                        class="composer-think-toggle flex items-center gap-1 text-[11px] flex-shrink-0 cursor-pointer"
-                        :aria-expanded="String(composerThoughtMode !== 'collapsed')"
-                        :title="composerThoughtMode === 'peek' ? 'Expand full thinking' : composerThoughtMode === 'expanded' ? 'Hide thinking preview' : 'Show thinking preview'">
-                  <span>{{ composerThoughtMode === 'expanded' ? 'Hide' : composerThoughtMode === 'collapsed' ? 'Show' : 'Expand' }}</span>
-                  <WsIcon name="chevron-right" :size="11" class="ws-chev" :data-open="String(composerThoughtMode === 'expanded')" />
-                </button>
-              </div>
-              <Transition name="composer-thought">
-                <div v-if="composerThoughtActive && composerThoughtMode !== 'collapsed'"
-                     class="px-4 pb-2.5">
-                  <div ref="composerThoughtEl"
-                       class="composer-think-body ws-scroll-thin"
-                       :class="{ 'composer-think-body--open': composerThoughtMode === 'expanded' }"
-                       @click="composerThoughtMode === 'peek' && (composerThoughtMode = 'expanded')">{{ chat.streamReasoning }}</div>
-                </div>
-              </Transition>
+                 class="w-full h-[34px] flex items-center gap-2 px-4 bg-main-50/60 dark:bg-[#1f2024] border-b border-gray-100 dark:border-[#27282d]">
+              <button type="button" @click="jumpToBottom"
+                      class="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer group/live"
+                      aria-label="Jump to the agent's live activity">
+                <span class="w-4 h-4 flex items-center justify-center flex-shrink-0" aria-hidden="true">
+                  <UiSpinner :size="12" />
+                </span>
+                <span class="text-[12px] font-medium text-gray-700 dark:text-gray-200 flex-shrink-0">
+                  {{ isActivelyThinking && thoughtSummary ? 'Thinking' : liveStatus }}
+                </span>
+                <span v-if="isActivelyThinking && thoughtSummary"
+                      class="composer-thought-summary text-[12px] truncate flex-1 min-w-0"
+                      :class="{ 'is-fading': thoughtFading }">
+                  · {{ thoughtSummary }}
+                </span>
+              </button>
+              <button v-if="hasStreamReasoning" type="button"
+                      @click.stop="toggleFloatingThought"
+                      class="composer-think-pill flex items-center gap-1 text-[11px] font-medium flex-shrink-0 cursor-pointer"
+                      :class="{ 'is-open': floatingThoughtOpen }"
+                      :aria-expanded="String(floatingThoughtOpen)"
+                      title="Inspect full live thinking">
+                <span>Thinking</span>
+                <WsIcon name="chevron-right" :size="10" class="composer-think-chev" :data-open="String(floatingThoughtOpen)" />
+              </button>
             </div>
             <div v-else-if="showInterruptedBanner"
                  class="w-full flex items-center gap-2.5 px-4 py-2 bg-amber-50/70 dark:bg-amber-950/30 border-b border-amber-200/60 dark:border-amber-500/20"
@@ -523,42 +622,79 @@ onMounted(() => nextTick(scrollToBottom));
   .queued-leave-to { opacity: 0; transform: scale(.97); }
   @media (prefers-reduced-motion: reduce) { .queued-enter-active, .queued-leave-active { transition: none; } }
 
-  /* Composer auto-peeking thought drawer: calm scroll-pinned 2–3 line view
-     with native ThinkingBlock left rail and soft top fade mask. */
-  .composer-think-toggle {
-    background: none; border: 0; padding: 2px 4px; border-radius: var(--ws-radius-sm, 4px);
-    color: var(--ws-muted); transition: color 140ms ease, background 140ms ease;
+  /* Fixed-height composer status bar + floating thinking overlay (zero layout shift). */
+  .composer-thought-summary {
+    color: var(--ws-muted);
+    transition: opacity 150ms ease;
   }
-  .composer-think-toggle:hover { color: var(--ws-ink); background: var(--ws-surface-100); }
-  .composer-think-body {
+  .composer-thought-summary.is-fading { opacity: .2; }
+  .composer-think-pill {
+    background: none; border: 1px solid transparent;
+    padding: 2px 7px; border-radius: var(--ws-radius-md, 6px);
+    color: var(--ws-muted);
+    transition: color 140ms ease, background 140ms ease, border-color 140ms ease;
+  }
+  .composer-think-pill:hover, .composer-think-pill.is-open {
+    color: var(--ws-ink);
+    background: var(--ws-surface-100);
+    border-color: var(--ws-border);
+  }
+  .composer-think-chev {
+    transform: rotate(-90deg);
+    transition: transform 160ms ease;
+  }
+  .composer-think-chev[data-open="true"] { transform: rotate(90deg); }
+
+  .composer-thought-pop {
+    position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 40;
+    background: var(--ws-surface);
+    border: 1px solid var(--ws-border);
+    border-radius: var(--ws-radius-xl, 12px);
+    box-shadow: var(--ws-shadow-menu);
+    padding: 10px 14px 12px 14px;
+  }
+  .composer-thought-pop-head {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 8px;
+  }
+  .composer-thought-pop-label {
+    font: 500 var(--ws-fs-12, 12px)/1 var(--ws-font-ui, inherit);
+    letter-spacing: .08em; text-transform: uppercase;
+    color: transparent;
+    background: linear-gradient(90deg, var(--ws-faint) 0%, var(--ws-muted) 50%, var(--ws-faint) 100%);
+    background-size: 200% 100%;
+    -webkit-background-clip: text; background-clip: text;
+    animation: composerThinkShimmer 1.6s linear infinite;
+  }
+  @keyframes composerThinkShimmer {
+    from { background-position: 200% 0; }
+    to { background-position: -200% 0; }
+  }
+  .composer-thought-pop-close {
+    background: none; border: 0; padding: 3px; border-radius: var(--ws-radius-sm, 4px);
+    color: var(--ws-muted); cursor: pointer; display: grid; place-items: center;
+    transition: color 140ms ease, background 140ms ease;
+  }
+  .composer-thought-pop-close:hover { color: var(--ws-ink); background: var(--ws-surface-100); }
+  .composer-thought-pop-body {
     border-left: 1.5px solid var(--ws-border);
-    padding-left: 10px;
+    padding-left: 12px;
     font-size: var(--ws-fs-12, 12px);
-    line-height: 1.55;
+    line-height: 1.6;
     color: var(--ws-muted);
     white-space: pre-wrap;
     word-break: break-word;
-    max-height: 4.65em;
-    overflow: hidden;
-    cursor: pointer;
-    -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, .25) 0%, #000 38%, #000 100%);
-    mask-image: linear-gradient(to bottom, rgba(0, 0, 0, .25) 0%, #000 38%, #000 100%);
-    transition: max-height 220ms ease;
-  }
-  .composer-think-body--open {
-    max-height: 220px;
+    max-height: 240px;
     overflow-y: auto;
-    cursor: text;
-    -webkit-mask-image: none;
-    mask-image: none;
   }
-  .composer-thought-enter-active, .composer-thought-leave-active {
-    transition: opacity 200ms ease, max-height 220ms ease;
+  .thought-popover-enter-active, .thought-popover-leave-active {
+    transition: opacity 160ms ease, transform 160ms ease;
   }
-  .composer-thought-enter-from, .composer-thought-leave-to {
-    opacity: 0;
+  .thought-popover-enter-from, .thought-popover-leave-to {
+    opacity: 0; transform: translateY(4px);
   }
   @media (prefers-reduced-motion: reduce) {
-    .composer-think-body, .composer-thought-enter-active, .composer-thought-leave-active { transition: none; }
+    .composer-thought-summary, .composer-thought-pop-label,
+    .thought-popover-enter-active, .thought-popover-leave-active { animation: none; transition: none; }
   }
 </style>
