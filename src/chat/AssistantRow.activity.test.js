@@ -17,7 +17,7 @@ const stubs = {
 };
 
 describe('AssistantRow single thinking surface', () => {
-  it('omits duplicate loader and ThinkingBlock while streaming (composer owns live thinking)', () => {
+  it('omits duplicate loader and ThinkingBlock while streaming, showing Ghost Ink Lines instead', () => {
     const w = mount(AssistantRow, {
       props: {
         msg: { tools: [], isStreaming: true, reasoning: 'Planning the fix carefully.' },
@@ -28,6 +28,20 @@ describe('AssistantRow single thinking surface', () => {
     });
     expect(w.find('.pre-token').exists()).toBe(false);
     expect(w.find('.stub-thinking').exists()).toBe(false);
+    expect(w.find('.ghost-presence').exists()).toBe(true);
+    w.unmount();
+  });
+
+  it('hides Ghost Ink Lines while a tool is actively running or composing', () => {
+    const w = mount(AssistantRow, {
+      props: {
+        msg: { tools: [{ id: 't1', name: 'apply_patch', status: 'pending' }], isStreaming: true },
+        streaming: true,
+        contentText: '',
+      },
+      global: { stubs },
+    });
+    expect(w.find('.ghost-presence').exists()).toBe(false);
     w.unmount();
   });
 

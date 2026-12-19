@@ -45,6 +45,19 @@ const displayText = computed(() => props.contentText.replace(/<source url="[^"]+
 
 const reasoningText = computed(() => (props.streaming ? chat.streamReasoning : props.msg.reasoning) || '');
 
+// Wordless editorial "Ghost Ink Lines" presence indicator: sits right where
+// the next output will land (below the user bubble on send, or below the last
+// tool card while the model thinks between steps). Hides the instant a tool is
+// composing/executing or prose is actively streaming.
+const showGhostPresence = computed(() => {
+  if (!props.streaming) return false;
+  const tools = (props.msg && props.msg.tools) || [];
+  const hasActiveTool = tools.some(t => t.status === 'executing' || t.status === 'pending');
+  if (hasActiveTool || props.msg?.generatingTool) return false;
+  if (displayText.value && !props.msg?.awaitingNextTurn) return false;
+  return true;
+});
+
 // Generated images: extract image paths from completed tool results (the
 // generate_image tool's result text carries /mnt/workspace/images/…). Each
 // entry carries `at` = the tool's imageInsertAfter stamp (prose length at
@@ -188,6 +201,17 @@ function onImgKeydown(e, g) {
              @click="openPreview(g)" @keydown="onImgKeydown($event, g)" />
       </div>
 
+      <!-- Wordless Ghost Ink Lines: shows live processing right where the next
+           content will appear, using ThinkingBlock's exact 1.5px left rail. -->
+      <Transition name="ghost-fade">
+        <div v-if="showGhostPresence" class="ghost-presence" role="status" aria-label="Processing">
+          <div class="ghost-rail" aria-hidden="true">
+            <span class="ghost-line ghost-line--1" />
+            <span class="ghost-line ghost-line--2" />
+          </div>
+        </div>
+      </Transition>
+
       <!-- Footer: v-show (branch-less) — the single-renderer invariant. -->
       <div v-show="!streaming && contentText" class="assistant-foot">
         <MessageActions :msg="msg" variant="assistant" :streaming="streaming" :run-active="chat.isStreaming"
@@ -208,6 +232,30 @@ function onImgKeydown(e, g) {
   border: 1px solid var(--ws-border); cursor: zoom-in; object-fit: contain; display: block;
 }
 .assistant-foot { padding: 10px 14px; }
+.ghost-presence { padding: 12px 14px 4px 14px; }
+.ghost-rail {
+  display: flex; flex-direction: column; gap: 7px;
+  border-left: 1.5px solid var(--ws-border);
+  padding: 2px 0 2px 14px;
+}
+.ghost-line {
+  display: block; height: 7px; border-radius: 999px;
+  background: linear-gradient(90deg, var(--ws-surface-100) 0%, var(--ws-border) 50%, var(--ws-surface-100) 100%);
+  background-size: 220% 100%;
+  animation: ghostSweep 2s ease-in-out infinite;
+}
+.ghost-line--1 { width: 168px; }
+.ghost-line--2 { width: 108px; animation-delay: .15s; }
+@keyframes ghostSweep {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+.ghost-fade-enter-active, .ghost-fade-leave-active { transition: opacity 180ms ease; }
+.ghost-fade-enter-from, .ghost-fade-leave-to { opacity: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .ghost-line { animation: none; }
+  .ghost-fade-enter-active, .ghost-fade-leave-active { transition: none; }
+}
 .toolgroup-host { padding: 12px 14px 0 14px; }
 /* No host padding: StepStream owns its own insets so prose, cards and
    the legacy grouped card all agree on the left edge. */
