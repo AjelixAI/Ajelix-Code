@@ -13,7 +13,7 @@
 <script setup>
 import { computed, ref } from 'vue';
 import { WsStatusIcon, WsIcon, WsChip } from '../ui/index.js';
-import { verbFor, targetFor, metaFor, diffStats } from '../utils/toolVerbs.js';
+import { verbFor, targetFor, metaFor, diffStats, composingMetaFor } from '../utils/toolVerbs.js';
 import ToolBodyView from './ToolBodyView.vue';
 
 const props = defineProps({
@@ -95,7 +95,7 @@ function onKey(e) {
 
       <span class="step-spacer" />
       <span v-if="preview" class="step-preview" :title="preview">{{ preview }}</span>
-      <span v-if="tool.status === 'pending'" class="step-meta">composing…</span>
+      <span v-if="tool.status === 'pending'" class="step-meta tabular-nums">{{ composingMetaFor(tool) }}</span>
       <span v-else-if="tool.status === 'executing'" class="step-meta">running…</span>
       <span v-else-if="tool.status === 'cancelled'" class="step-meta">stopped</span>
       <span v-if="duration" class="step-dur">{{ duration }}</span>

@@ -14,8 +14,6 @@
 import { computed } from 'vue';
 import { useChatStore } from '../stores/chat.js';
 import { formatModelName } from '../utils/tools.js';
-import WsStatusIcon from '../ui/WsStatusIcon.vue';
-import { liveVerbFor, targetFor } from '../utils/toolVerbs.js';
 import ThinkingBlock from './ThinkingBlock.vue';
 import ToolGroup from './ToolGroup.vue';
 import StepStream from './StepStream.vue';
@@ -35,26 +33,6 @@ const chat = useChatStore();
 // markers; they are STRIPPED from the displayed text (parity with the old
 // row; the stacked source chips were render-unused in the old template —
 // the sources computed there was dead code and is intentionally not ported).
-/**
- * One short line naming what the agent is doing right now.
- *
- * Order is by concreteness: an EXECUTING tool is a fact, a pending one is the
- * model's chosen next action, reasoning is thought, and the rest is prefill.
- * Never blank — an empty status row reads as a frozen app.
- */
-const activityLabel = computed(() => {
-  const tools = (props.msg && props.msg.tools) || [];
-  const executing = tools.filter((t) => t.status === 'executing');
-  const active = executing.length ? executing[0] : tools.find((t) => t.status === 'pending');
-  if (active) {
-    // Reuse the row's own phrasing so the status line and the card agree.
-    const verb = liveVerbFor(active) || 'Working';
-    const target = targetFor(active);
-    const extra = executing.length > 1 ? ` +${executing.length - 1} more` : '';
-    return target ? `${verb} ${target}${extra}` : `${verb}${extra}`;
-  }
-  return 'Thinking';
-});
 
 // True when this turn's tools carry ordering stamps, i.e. it can be rendered
 // as a chronological transcript. A turn with tools but no stamps is a legacy
@@ -159,24 +137,14 @@ function onImgKeydown(e, g) {
        stalled) — everything that announces (status, tool cards, prose)
        lives inside this wrapper. -->
   <div class="assistant-col" :aria-live="msg.isStreaming || msg.isStalled ? 'polite' : 'off'">
-    <!-- LIVE ACTIVITY: name the actual work instead of a generic "Thinking".
-         Measured on a real 89-turn session: the agent read, wrote, tested and
-         fixed for eleven minutes while the only status was one word, so a
-         stuck run and a busy one looked identical. Tool verbs are already
-         computed for the cards, so this adds no new event stream. -->
-    <div v-if="streaming && !contentText && activityLabel" class="pre-token" role="status"
-         :aria-label="activityLabel">
-      <WsStatusIcon state="running" :size="14" class="pre-token-spin" />
-      <span class="pre-token-label">{{ activityLabel }}</span>
-    </div>
     <div class="assistant-inner">
-      <!-- Keep ThinkingBlock collapsed while streaming because the composer's
-           live thought drawer owns the active reasoning view (one thinking
-           surface at a time — never duplicated in two places). Users can still
-           click THINKING > here at any time to inspect the full transcript. -->
-      <div class="thinking-host">
-        <ThinkingBlock :msg="msg" :streaming="false" :reasoning-text="reasoningText"
-                       :shimmer="streaming && !contentText" />
+      <!-- Live status & reasoning live exclusively in the composer's fixed
+           status bar + floating thinking overlay while streaming (zero
+           duplicate "Thinking" indicators in the chat). Once the turn
+           finalizes, ThinkingBlock appears here as a clean collapsed
+           disclosure for reading history. -->
+      <div v-if="!streaming && reasoningText && reasoningText.length > 5" class="thinking-host">
+        <ThinkingBlock :msg="msg" :streaming="false" :reasoning-text="reasoningText" :shimmer="false" />
       </div>
       <!-- CHRONOLOGICAL transcript: prose and steps in the order the turn
            produced them. Before this, every turn rendered as reasoning ->
@@ -231,21 +199,6 @@ function onImgKeydown(e, g) {
 
 <style scoped>
 .assistant-col { width: 100%; }
-.pre-token {
-  padding: 12px 14px 4px 14px; display: inline-flex; align-items: center; gap: 8px;
-}
-.pre-token-spin { color: var(--ws-primary); }
-.pre-token-label {
-  font-size: var(--ws-fs-13); font-weight: 500; color: var(--ws-muted);
-  animation: preTokenShimmer 1.6s ease-in-out infinite;
-}
-@keyframes preTokenShimmer {
-  0%, 100% { opacity: .55; }
-  50% { opacity: 1; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .pre-token-label { animation: none; }
-}
 .assistant-inner { display: flex; flex-direction: column; }
 .thinking-host { padding: 12px 14px 0 14px; }
 .prose-wrap { padding: 14px 14px 4px 14px; min-width: 0; }

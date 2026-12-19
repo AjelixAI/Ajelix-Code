@@ -18,7 +18,7 @@
 <script setup>
 import { useId } from 'vue';
 import { WsIcon, WsStatusIcon, WsCollapse, WsChip } from '../ui/index.js';
-import { verbFor, targetFor, metaFor, liveVerbFor, diffStats } from '../utils/toolVerbs.js';
+import { verbFor, targetFor, metaFor, liveVerbFor, diffStats, composingMetaFor } from '../utils/toolVerbs.js';
 import ToolBodyView from './ToolBodyView.vue';
 import { useToolGroupState } from './useToolGroupState.js';
 
@@ -105,7 +105,7 @@ function onLiveWheel(t, e) {
             <span v-else-if="metaFor(t)" class="tcg-meta">{{ metaFor(t) }}</span>
             <span v-else-if="t.status === 'executing'" class="tcg-meta">running…</span>
             <span class="tcg-spacer"></span>
-            <span v-if="t.status === 'pending'" class="tcg-meta">composing…</span>
+            <span v-if="t.status === 'pending'" class="tcg-meta tabular-nums">{{ composingMetaFor(t) }}</span>
             <span v-else-if="t.status === 'cancelled'" class="tcg-meta">stopped</span>
             <span v-if="s.toolDuration(t)" class="tcg-dur">{{ s.toolDuration(t) }}</span>
             <WsIcon v-if="t.status !== 'pending' && s.toolHasDetail(t)" name="chevron-right" :size="14" class="tcg-chev ws-chev" :data-open="String(s.isRowOpen(t))" />

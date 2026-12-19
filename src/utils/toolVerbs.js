@@ -78,6 +78,33 @@ export function liveVerbFor(t) {
   return toolLabel(t);
 }
 
+/**
+ * Live progress label for a tool call while the model is still streaming its
+ * arguments (`status === 'pending'`). Replaces the static "composing…" with
+ * live line/file/size counts so long apply_patch / write_file calls feel alive.
+ */
+export function composingMetaFor(t) {
+  const raw = typeof t?.arguments === 'string' ? t.arguments : '';
+  if (raw.length < 24) return 'composing…';
+  const name = t?.name || '';
+  const escapedNl = (raw.match(/\\n/g) || []).length;
+  const literalNl = (raw.match(/\n/g) || []).length;
+  const lines = escapedNl + literalNl;
+
+  if (name === 'apply_patch') {
+    const files = (raw.match(/\*\*\*\s+(?:Add|Update|Delete)\s+File:/g) || []).length;
+    if (files > 1 && lines > 0) return `${files} files · ${lines} lines`;
+    if (lines > 0) return `${lines} line${lines === 1 ? '' : 's'}`;
+  }
+  if (['write_file', 'edit_file', 'create_file'].includes(name) && lines > 0) {
+    return `${lines} line${lines === 1 ? '' : 's'}`;
+  }
+  if (lines >= 2) return `${lines} lines`;
+  if (raw.length >= 1024) return `${(raw.length / 1024).toFixed(1)} KB`;
+  if (raw.length >= 40) return `${raw.length} chars`;
+  return 'composing…';
+}
+
 /** First line of a command: the row shows what ran, not a multi-line script. */
 function firstLine(command) {
   const line = String(command || '').split('\n')[0].trim();
@@ -125,6 +152,15 @@ export function targetFor(t) {
       const list = Array.isArray(obj) ? obj : (Array.isArray(obj?.todos) ? obj.todos : []);
       return list.length ? `${list.length} task${list.length === 1 ? '' : 's'}` : '';
     } catch { return ''; }
+  }
+  if (name === 'apply_patch') {
+    const raw = typeof t.arguments === 'string' ? t.arguments : JSON.stringify(t.arguments ?? {});
+    const matches = [...raw.matchAll(/\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*([^\r\n\\"]+)/g)];
+    if (matches.length) {
+      const first = baseName(matches[0][1].trim());
+      return matches.length > 1 ? `${first} +${matches.length - 1}` : first;
+    }
+    return '';
   }
   if (['write_file', 'edit_file', 'read_file'].includes(name)) {
     try {

@@ -529,7 +529,7 @@ onMounted(() => nextTick(scrollToBottom));
                       :class="{ 'is-open': floatingThoughtOpen }"
                       :aria-expanded="String(floatingThoughtOpen)"
                       title="Inspect full live thinking">
-                <span>Thinking</span>
+                <span>{{ floatingThoughtOpen ? 'Hide' : (isActivelyThinking ? 'Details' : 'Thinking') }}</span>
                 <WsIcon name="chevron-right" :size="10" class="composer-think-chev" :data-open="String(floatingThoughtOpen)" />
               </button>
             </div>
