@@ -174,45 +174,6 @@ function jumpToBottom() {
 // the agent is doing (reasoning, tool calls, message content live at the
 // bottom). The dock is the answer: the current status + progress summary
 // float above the composer; one click jumps to the live row.
-// Calm, throttled reasoning headline for the composer status strip: extracts
-// the latest readable clause from `chat.streamReasoning` at most once every
-// ~1.2s so the developer can follow the agent's current idea without jitter.
-const liveThoughtHeadline = ref('');
-let lastHeadlineAt = 0;
-let headlineTimer = null;
-function extractThoughtHeadline(raw) {
-  const clean = String(raw || '').replace(/\s+/g, ' ').trim();
-  if (clean.length < 16) return '';
-  // Prefer the latest sentence/clause boundary so we show a coherent idea.
-  const tail = clean.length > 220 ? clean.slice(-220) : clean;
-  const sentences = tail.split(/(?<=[.!?])\s+/).filter(s => s.length >= 12);
-  let pick = sentences.length >= 2 ? sentences[sentences.length - 1] : tail;
-  if (pick.length < 18 && sentences.length >= 2) pick = sentences[sentences.length - 2];
-  pick = pick.replace(/^[`#*\-\s]+/, '').trim();
-  if (pick.length > 88) pick = pick.slice(0, 87).replace(/\s+\S*$/, '') + '…';
-  return pick;
-}
-watch(() => chat.streamReasoning, (val) => {
-  if (!val) {
-    liveThoughtHeadline.value = '';
-    if (headlineTimer) { clearTimeout(headlineTimer); headlineTimer = null; }
-    return;
-  }
-  const now = Date.now();
-  const apply = () => {
-    lastHeadlineAt = Date.now();
-    headlineTimer = null;
-    const h = extractThoughtHeadline(chat.streamReasoning);
-    if (h) liveThoughtHeadline.value = h;
-  };
-  if (now - lastHeadlineAt >= 1200) {
-    apply();
-  } else if (!headlineTimer) {
-    headlineTimer = setTimeout(apply, 1200 - (now - lastHeadlineAt));
-  }
-});
-onBeforeUnmount(() => { if (headlineTimer) clearTimeout(headlineTimer); });
-
 const liveStatus = computed(() => {
   const p = chat.currentPlaceholder;
   if (!chat.isStreaming || !p) return null;
@@ -227,24 +188,55 @@ const liveStatus = computed(() => {
     const label = formatGeneratingLabel(p.generatingTool).replace(/\.\.\.$/, '');
     return `${label}${p.generatingFileName ? ` — ${p.generatingFileName.split('/').pop()}` : ''}...`;
   }
-  if (p.awaitingNextTurn) {
-    return liveThoughtHeadline.value ? `Thinking · ${liveThoughtHeadline.value}` : 'Thinking about results...';
-  }
+  if (p.awaitingNextTurn) return 'Thinking about results...';
   const exec = (p.tools || []).filter(t => t.status === 'executing').length;
   const done = (p.tools || []).filter(t => t.status === 'completed').length;
   if (exec) return `Running ${exec} action${exec > 1 ? 's' : ''}...`;
-  if (done) {
-    return liveThoughtHeadline.value
-      ? `Thinking · ${liveThoughtHeadline.value}`
-      : `${done} action${done > 1 ? 's' : ''} completed — next step...`;
-  }
+  if (done) return `${done} action${done > 1 ? 's' : ''} completed — next step...`;
   if (chat.streamContent?.length) return 'Writing response...';
-  if (chat.streamReasoning?.length) {
-    return liveThoughtHeadline.value ? `Thinking · ${liveThoughtHeadline.value}` : 'Thinking...';
-  }
+  if (chat.streamReasoning?.length) return 'Thinking...';
   return 'Working...';
 });
 const showLiveLine = computed(() => liveStatus.value !== null);
+
+// ── Auto-peeking composer thought drawer ──
+// Anchored inside the composer's top status tray so the developer can follow
+// the model's reasoning without scrolling up in a long session. Glides open
+// to a calm 2–3 line scroll-pinned peek (zero reflow jitter) while reasoning,
+// and glides shut the moment tools execute or prose begins.
+const composerThoughtActive = computed(() => {
+  const p = chat.currentPlaceholder;
+  if (!chat.isStreaming || !p) return false;
+  const raw = (chat.streamReasoning || '').trim();
+  if (raw.length < 16) return false;
+  const hasRunningTool = (p.tools || []).some(t => t.status === 'executing' || t.status === 'pending');
+  if (hasRunningTool || p.generatingTool) return false;
+  // Once prose is streaming without an active next-turn think, tuck away.
+  if ((chat.streamContent || '').length > 0 && !p.awaitingNextTurn) return false;
+  return true;
+});
+// 'peek' (2–3 faded lines) -> 'expanded' (full ~220px scroll) -> 'collapsed' (1 line)
+const composerThoughtMode = ref('peek');
+const composerThoughtEl = ref(null);
+function cycleComposerThought() {
+  composerThoughtMode.value =
+    composerThoughtMode.value === 'peek' ? 'expanded'
+      : composerThoughtMode.value === 'expanded' ? 'collapsed'
+        : 'peek';
+}
+function pinComposerThought() {
+  const el = composerThoughtEl.value;
+  if (!el || composerThoughtMode.value !== 'peek') return;
+  el.scrollTop = el.scrollHeight;
+}
+watch(() => chat.isStreaming, (live) => {
+  if (live) composerThoughtMode.value = 'peek';
+});
+watch([() => chat.streamReasoning, composerThoughtActive, composerThoughtMode], () => {
+  if (composerThoughtActive.value && composerThoughtMode.value === 'peek') {
+    nextTick(pinComposerThought);
+  }
+});
 
 // Older-page preload with scroll-position preservation: prepending shifts
 // content down by the page height, so after DOM paint we compensate by
@@ -407,18 +399,41 @@ onMounted(() => nextTick(scrollToBottom));
       <div class="max-w-2xl mx-auto">
         <ChatComposer ref="pendingComposer">
           <template #status>
-            <!-- LIVE STATUS LINE: fused into the composer card via the named
-                 slot — the agent's current action is always visible where the
-                 user already is. Click = jump to the live row. -->
-            <button v-if="showLiveLine" type="button" @click="jumpToBottom"
-                    class="w-full flex items-center gap-2.5 px-4 pt-2.5 pb-1.5 text-left cursor-pointer bg-main-50/60 dark:bg-[#1f2024] border-b border-gray-100 dark:border-[#27282d] group/live"
-                    aria-label="Jump to the agent's live activity">
-              <span class="w-4 h-4 flex items-center justify-center flex-shrink-0" aria-hidden="true">
-                <UiSpinner :size="12" />
-              </span>
-              <span class="text-[12px] text-gray-600 dark:text-gray-300 truncate flex-1">{{ liveStatus }}</span>
-              <span class="text-[12px] text-main-600 dark:text-main-400 opacity-0 group-hover/live:opacity-100 transition-opacity flex-shrink-0">view live</span>
-            </button>
+            <!-- LIVE STATUS TRAY: fused into the composer card via the named
+                 slot — the agent's current action and (when actively reasoning)
+                 a calm 2–3 line auto-peeking thought drawer live right where
+                 the user's eyes already are. -->
+            <div v-if="showLiveLine"
+                 class="w-full bg-main-50/60 dark:bg-[#1f2024] border-b border-gray-100 dark:border-[#27282d]">
+              <div class="w-full flex items-center gap-2.5 px-4 pt-2.5 pb-2">
+                <button type="button" @click="jumpToBottom"
+                        class="flex items-center gap-2.5 flex-1 min-w-0 text-left cursor-pointer group/live"
+                        aria-label="Jump to the agent's live activity">
+                  <span class="w-4 h-4 flex items-center justify-center flex-shrink-0" aria-hidden="true">
+                    <UiSpinner :size="12" />
+                  </span>
+                  <span class="text-[12px] text-gray-600 dark:text-gray-300 truncate flex-1">{{ liveStatus }}</span>
+                  <span class="text-[12px] text-main-600 dark:text-main-400 opacity-0 group-hover/live:opacity-100 transition-opacity flex-shrink-0">view live</span>
+                </button>
+                <button v-if="composerThoughtActive" type="button"
+                        @click.stop="cycleComposerThought"
+                        class="composer-think-toggle flex items-center gap-1 text-[11px] flex-shrink-0 cursor-pointer"
+                        :aria-expanded="String(composerThoughtMode !== 'collapsed')"
+                        :title="composerThoughtMode === 'peek' ? 'Expand full thinking' : composerThoughtMode === 'expanded' ? 'Hide thinking preview' : 'Show thinking preview'">
+                  <span>{{ composerThoughtMode === 'expanded' ? 'Hide' : composerThoughtMode === 'collapsed' ? 'Show' : 'Expand' }}</span>
+                  <WsIcon name="chevron-right" :size="11" class="ws-chev" :data-open="String(composerThoughtMode === 'expanded')" />
+                </button>
+              </div>
+              <Transition name="composer-thought">
+                <div v-if="composerThoughtActive && composerThoughtMode !== 'collapsed'"
+                     class="px-4 pb-2.5">
+                  <div ref="composerThoughtEl"
+                       class="composer-think-body ws-scroll-thin"
+                       :class="{ 'composer-think-body--open': composerThoughtMode === 'expanded' }"
+                       @click="composerThoughtMode === 'peek' && (composerThoughtMode = 'expanded')">{{ chat.streamReasoning }}</div>
+                </div>
+              </Transition>
+            </div>
             <div v-else-if="showInterruptedBanner"
                  class="w-full flex items-center gap-2.5 px-4 py-2 bg-amber-50/70 dark:bg-amber-950/30 border-b border-amber-200/60 dark:border-amber-500/20"
                  role="status">
@@ -440,7 +455,6 @@ onMounted(() => nextTick(scrollToBottom));
           </template>
         </ChatComposer>
       </div>
-      <p class="text-center text-[12px] text-gray-500 dark:text-gray-400 mt-1.5">AI can make mistakes. Verify important information.</p>
     </div>
 
     <!-- Singleton image lightbox (rows emit 'zoom') -->
@@ -508,4 +522,43 @@ onMounted(() => nextTick(scrollToBottom));
   .queued-enter-from { opacity: 0; transform: translateY(4px); }
   .queued-leave-to { opacity: 0; transform: scale(.97); }
   @media (prefers-reduced-motion: reduce) { .queued-enter-active, .queued-leave-active { transition: none; } }
+
+  /* Composer auto-peeking thought drawer: calm scroll-pinned 2–3 line view
+     with native ThinkingBlock left rail and soft top fade mask. */
+  .composer-think-toggle {
+    background: none; border: 0; padding: 2px 4px; border-radius: var(--ws-radius-sm, 4px);
+    color: var(--ws-muted); transition: color 140ms ease, background 140ms ease;
+  }
+  .composer-think-toggle:hover { color: var(--ws-ink); background: var(--ws-surface-100); }
+  .composer-think-body {
+    border-left: 1.5px solid var(--ws-border);
+    padding-left: 10px;
+    font-size: var(--ws-fs-12, 12px);
+    line-height: 1.55;
+    color: var(--ws-muted);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 4.65em;
+    overflow: hidden;
+    cursor: pointer;
+    -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, .25) 0%, #000 38%, #000 100%);
+    mask-image: linear-gradient(to bottom, rgba(0, 0, 0, .25) 0%, #000 38%, #000 100%);
+    transition: max-height 220ms ease;
+  }
+  .composer-think-body--open {
+    max-height: 220px;
+    overflow-y: auto;
+    cursor: text;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  .composer-thought-enter-active, .composer-thought-leave-active {
+    transition: opacity 200ms ease, max-height 220ms ease;
+  }
+  .composer-thought-enter-from, .composer-thought-leave-to {
+    opacity: 0;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .composer-think-body, .composer-thought-enter-active, .composer-thought-leave-active { transition: none; }
+  }
 </style>
