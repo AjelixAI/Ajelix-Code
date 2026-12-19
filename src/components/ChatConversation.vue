@@ -174,6 +174,45 @@ function jumpToBottom() {
 // the agent is doing (reasoning, tool calls, message content live at the
 // bottom). The dock is the answer: the current status + progress summary
 // float above the composer; one click jumps to the live row.
+// Calm, throttled reasoning headline for the composer status strip: extracts
+// the latest readable clause from `chat.streamReasoning` at most once every
+// ~1.2s so the developer can follow the agent's current idea without jitter.
+const liveThoughtHeadline = ref('');
+let lastHeadlineAt = 0;
+let headlineTimer = null;
+function extractThoughtHeadline(raw) {
+  const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (clean.length < 16) return '';
+  // Prefer the latest sentence/clause boundary so we show a coherent idea.
+  const tail = clean.length > 220 ? clean.slice(-220) : clean;
+  const sentences = tail.split(/(?<=[.!?])\s+/).filter(s => s.length >= 12);
+  let pick = sentences.length >= 2 ? sentences[sentences.length - 1] : tail;
+  if (pick.length < 18 && sentences.length >= 2) pick = sentences[sentences.length - 2];
+  pick = pick.replace(/^[`#*\-\s]+/, '').trim();
+  if (pick.length > 88) pick = pick.slice(0, 87).replace(/\s+\S*$/, '') + '…';
+  return pick;
+}
+watch(() => chat.streamReasoning, (val) => {
+  if (!val) {
+    liveThoughtHeadline.value = '';
+    if (headlineTimer) { clearTimeout(headlineTimer); headlineTimer = null; }
+    return;
+  }
+  const now = Date.now();
+  const apply = () => {
+    lastHeadlineAt = Date.now();
+    headlineTimer = null;
+    const h = extractThoughtHeadline(chat.streamReasoning);
+    if (h) liveThoughtHeadline.value = h;
+  };
+  if (now - lastHeadlineAt >= 1200) {
+    apply();
+  } else if (!headlineTimer) {
+    headlineTimer = setTimeout(apply, 1200 - (now - lastHeadlineAt));
+  }
+});
+onBeforeUnmount(() => { if (headlineTimer) clearTimeout(headlineTimer); });
+
 const liveStatus = computed(() => {
   const p = chat.currentPlaceholder;
   if (!chat.isStreaming || !p) return null;
@@ -188,13 +227,21 @@ const liveStatus = computed(() => {
     const label = formatGeneratingLabel(p.generatingTool).replace(/\.\.\.$/, '');
     return `${label}${p.generatingFileName ? ` — ${p.generatingFileName.split('/').pop()}` : ''}...`;
   }
-  if (p.awaitingNextTurn) return 'Thinking about results...';
+  if (p.awaitingNextTurn) {
+    return liveThoughtHeadline.value ? `Thinking · ${liveThoughtHeadline.value}` : 'Thinking about results...';
+  }
   const exec = (p.tools || []).filter(t => t.status === 'executing').length;
   const done = (p.tools || []).filter(t => t.status === 'completed').length;
   if (exec) return `Running ${exec} action${exec > 1 ? 's' : ''}...`;
-  if (done) return `${done} action${done > 1 ? 's' : ''} completed — next step...`;
+  if (done) {
+    return liveThoughtHeadline.value
+      ? `Thinking · ${liveThoughtHeadline.value}`
+      : `${done} action${done > 1 ? 's' : ''} completed — next step...`;
+  }
   if (chat.streamContent?.length) return 'Writing response...';
-  if (chat.streamReasoning?.length) return 'Thinking...';
+  if (chat.streamReasoning?.length) {
+    return liveThoughtHeadline.value ? `Thinking · ${liveThoughtHeadline.value}` : 'Thinking...';
+  }
   return 'Working...';
 });
 const showLiveLine = computed(() => liveStatus.value !== null);

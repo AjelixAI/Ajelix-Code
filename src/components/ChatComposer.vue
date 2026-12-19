@@ -868,14 +868,18 @@ function closeCtxPop() {
             </svg>
             <span class="ws-ctx-pct">{{ contextMeter.pct }}%</span>
             <Teleport to="body">
-              <div v-if="ctxPopOpen" class="ws-ctx-popover" :style="ctxPopStyle" role="tooltip">
+              <div v-if="ctxPopOpen" class="ws-ctx-popover" :class="`ws-ctx-popover--${contextMeter.level}`" :style="ctxPopStyle" role="tooltip">
                 <div class="ws-ctx-pop-row">
-                  <span>Context window</span>
-                  <strong>{{ contextMeter.usedLabel }} / {{ contextMeter.limitLabel }} ({{ contextMeter.pct }}%)</strong>
+                  <span class="ws-ctx-pop-k">Context</span>
+                  <span class="ws-ctx-pop-v">{{ contextMeter.usedLabel }} / {{ contextMeter.limitLabel }} <span class="ws-ctx-pop-pct">({{ contextMeter.pct }}%)</span></span>
+                </div>
+                <div class="ws-ctx-bar" aria-hidden="true">
+                  <div class="ws-ctx-bar-fill" :style="{ width: `${contextMeter.pct}%` }" />
+                  <div class="ws-ctx-bar-tick" />
                 </div>
                 <div v-if="contextMeter.cachedLabel" class="ws-ctx-pop-row">
-                  <span>Prompt cache</span>
-                  <span>{{ contextMeter.cachePct }}% hit ({{ contextMeter.cachedLabel }})</span>
+                  <span class="ws-ctx-pop-k">Prompt cache</span>
+                  <span class="ws-ctx-pop-v">{{ contextMeter.cachePct }}% <span class="ws-ctx-pop-pct">({{ contextMeter.cachedLabel }})</span></span>
                 </div>
                 <div class="ws-ctx-pop-hint">Auto-compacts at 75%</div>
               </div>
@@ -1140,22 +1144,45 @@ function closeCtxPop() {
 <style>
 .ws-ctx-popover {
   z-index: 9999;
-  min-width: 220px; padding: 8px 10px;
+  min-width: 232px; padding: 10px 12px;
   background: var(--ws-surface);
   border: 1px solid var(--ws-border);
-  border-radius: var(--ws-radius-lg);
-  box-shadow: var(--ws-shadow-md, 0 8px 24px rgba(0, 0, 0, .14));
-  color: var(--ws-ink); font-family: var(--ws-font-sans, inherit); font-size: 12px;
+  border-radius: var(--ws-radius-xl);
+  box-shadow: var(--ws-shadow-menu);
+  color: var(--ws-ink);
+  font-family: var(--ws-font, 'Switzer', system-ui, sans-serif);
+  font-size: var(--ws-fs-12);
   pointer-events: none;
 }
 .ws-ctx-pop-row {
-  display: flex; justify-content: space-between; align-items: center; gap: 14px;
+  display: flex; justify-content: space-between; align-items: baseline; gap: 16px;
   line-height: 1.5; white-space: nowrap;
 }
-.ws-ctx-pop-row span:first-child { color: var(--ws-muted); }
+.ws-ctx-pop-k { color: var(--ws-muted); font-weight: 400; }
+.ws-ctx-pop-v {
+  color: var(--ws-ink); font-weight: 500;
+  font-family: var(--ws-mono, 'Geist Mono', ui-monospace, monospace);
+  font-size: var(--ws-fs-11); font-variant-numeric: tabular-nums;
+}
+.ws-ctx-pop-pct { color: var(--ws-muted); font-weight: 400; }
+.ws-ctx-bar {
+  position: relative; height: 3px; margin: 7px 0 8px 0;
+  border-radius: 999px; background: var(--ws-surface-150); overflow: visible;
+}
+.ws-ctx-bar-fill {
+  height: 100%; border-radius: 999px;
+  background: var(--ws-primary);
+  transition: width 220ms ease;
+}
+.ws-ctx-popover--warn .ws-ctx-bar-fill { background: #d97706; }
+.ws-ctx-popover--high .ws-ctx-bar-fill { background: var(--ws-error); }
+.ws-ctx-bar-tick {
+  position: absolute; left: 75%; top: -2px; bottom: -2px; width: 1px;
+  background: var(--ws-faint); opacity: .65;
+}
 .ws-ctx-pop-hint {
-  margin-top: 5px; padding-top: 5px;
+  margin-top: 7px; padding-top: 6px;
   border-top: 1px solid var(--ws-border);
-  font-size: 11px; color: var(--ws-muted);
+  font-size: var(--ws-fs-11); color: var(--ws-muted);
 }
 </style>

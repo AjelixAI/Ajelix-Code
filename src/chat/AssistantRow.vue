@@ -11,9 +11,10 @@
   aria-live polite only while THIS row streams or is stalled.
 -->
 <script setup>
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useChatStore } from '../stores/chat.js';
 import { formatModelName } from '../utils/tools.js';
+import WsIcon from '../ui/WsIcon.vue';
 import WsStatusIcon from '../ui/WsStatusIcon.vue';
 import { liveVerbFor, targetFor } from '../utils/toolVerbs.js';
 import ThinkingBlock from './ThinkingBlock.vue';
@@ -66,6 +67,25 @@ const hasTimeline = computed(() =>
 const displayText = computed(() => props.contentText.replace(/<source url="[^"]+"\s+snippet="[^"]*"\s*\/>/g, '').trim());
 
 const reasoningText = computed(() => (props.streaming ? chat.streamReasoning : props.msg.reasoning) || '');
+
+// Fluid bottom-anchored live thought preview: while a multi-turn run is
+// actively reasoning (after tools have already run, so the top ThinkingBlock
+// is scrolled out of view), surface a calm 3-line faded preview right at the
+// bottom of the timeline where the developer's eyes already are.
+const hasToolsOrTimeline = computed(() => hasTimeline.value || (props.msg.tools?.length ?? 0) > 0);
+const liveThoughtTail = computed(() => {
+  if (!props.streaming || !hasToolsOrTimeline.value) return '';
+  const hasRunningTool = (props.msg.tools || []).some(t => t.status === 'executing' || t.status === 'pending');
+  if (hasRunningTool || props.msg.generatingTool) return '';
+  const raw = reasoningText.value.trim();
+  if (raw.length < 16) return '';
+  // Take the trailing ~340 chars and clean into up to 3 readable lines.
+  const slice = raw.length > 340 ? raw.slice(-340) : raw;
+  const trimmed = raw.length > 340 ? slice.replace(/^\S*\s+/, '') : slice;
+  return trimmed.trim();
+});
+const liveThoughtExpanded = ref(false);
+watch(() => props.streaming, (s) => { if (!s) liveThoughtExpanded.value = false; });
 
 // Generated images: extract image paths from completed tool results (the
 // generate_image tool's result text carries /mnt/workspace/images/…). Each
@@ -216,6 +236,27 @@ function onImgKeydown(e, g) {
              @click="openPreview(g)" @keydown="onImgKeydown($event, g)" />
       </div>
 
+      <!-- Fluid bottom-anchored live thought preview (multi-turn runs only):
+           matches ThinkingBlock's native visual grammar (shimmering uppercase
+           THINKING > header + 1.5px left rail, zero card chrome), showing the
+           latest ~3 lines with a soft top fade and gliding out once the next
+           tool or reply begins. -->
+      <Transition name="thought-glide">
+        <div v-if="liveThoughtTail" class="live-thought">
+          <button type="button" class="live-think-head"
+                  :aria-expanded="String(liveThoughtExpanded)"
+                  @click="liveThoughtExpanded = !liveThoughtExpanded">
+            <span class="live-think-label shimmer">Thinking</span>
+            <WsIcon name="chevron-right" :size="12" class="ws-chev" :data-open="String(liveThoughtExpanded)" />
+          </button>
+          <div class="live-think-body ws-scroll-thin"
+               :class="{ 'live-think-body--open': liveThoughtExpanded }"
+               @click="!liveThoughtExpanded && (liveThoughtExpanded = true)">
+            {{ liveThoughtExpanded ? reasoningText : liveThoughtTail }}
+          </div>
+        </div>
+      </Transition>
+
       <!-- Footer: v-show (branch-less) — the single-renderer invariant. -->
       <div v-show="!streaming && contentText" class="assistant-foot">
         <MessageActions :msg="msg" variant="assistant" :streaming="streaming" :run-active="chat.isStreaming"
@@ -251,6 +292,57 @@ function onImgKeydown(e, g) {
   border: 1px solid var(--ws-border); cursor: zoom-in; object-fit: contain; display: block;
 }
 .assistant-foot { padding: 10px 14px; }
+.live-thought {
+  padding: 12px 14px 4px 14px;
+}
+.live-think-head {
+  display: inline-flex; align-items: center; gap: 4px;
+  background: none; border: 0; padding: 0; cursor: pointer;
+  font: 500 var(--ws-fs-12)/1 var(--ws-font-ui); letter-spacing: .08em; text-transform: uppercase;
+  color: var(--ws-muted); font-family: inherit;
+  transition: color var(--ws-dur-fast) ease;
+}
+.live-think-head:focus-visible {
+  outline: 2px solid var(--ws-primary); outline-offset: 2px; border-radius: var(--ws-radius-sm);
+}
+.live-think-head .ws-chev { color: var(--ws-muted); }
+.live-think-label.shimmer {
+  color: transparent;
+  background: linear-gradient(90deg, var(--ws-faint) 0%, var(--ws-muted) 50%, var(--ws-faint) 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text; background-clip: text;
+  animation: liveThinkShimmer 1.6s linear infinite;
+}
+@keyframes liveThinkShimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-think-label.shimmer { animation: none; color: var(--ws-muted); background: none; }
+}
+.live-think-body {
+  margin-top: 8px;
+  border-left: 1.5px solid var(--ws-border);
+  padding-left: 14px;
+  font-size: var(--ws-fs-12); line-height: 1.6; color: var(--ws-muted);
+  white-space: pre-wrap; word-break: break-word;
+  max-height: 4.8em; overflow: hidden;
+  cursor: pointer;
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, .28) 0%, #000 36%, #000 100%);
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, .28) 0%, #000 36%, #000 100%);
+  transition: max-height 220ms ease;
+}
+.live-think-body--open {
+  max-height: 240px; overflow-y: auto;
+  cursor: text;
+  -webkit-mask-image: none; mask-image: none;
+}
+.thought-glide-enter-active, .thought-glide-leave-active {
+  transition: opacity 220ms ease, transform 220ms ease;
+}
+.thought-glide-enter-from, .thought-glide-leave-to {
+  opacity: 0; transform: translateY(4px);
+}
 .toolgroup-host { padding: 12px 14px 0 14px; }
 /* No host padding: StepStream owns its own insets so prose, cards and
    the legacy grouped card all agree on the left edge. */
