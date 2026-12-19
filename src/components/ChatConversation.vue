@@ -59,6 +59,30 @@ const displayRows = computed(() => {
   return rows;
 });
 
+// ── Live DOM sliding window ──
+// Keeps at most `windowSize` (default 40) most-recent turns mounted in the DOM
+// even during multi-day continuous sessions. Scrolling near the top expands the
+// window smoothly (+30 rows at a time, preserving scroll position) before paging
+// older server history.
+const INITIAL_WINDOW = 40;
+const WINDOW_STEP = 30;
+const windowSize = ref(INITIAL_WINDOW);
+const hiddenRowCount = computed(() => Math.max(0, displayRows.value.length - windowSize.value));
+const visibleRows = computed(() => {
+  const all = displayRows.value;
+  if (all.length <= windowSize.value) return all;
+  return all.slice(all.length - windowSize.value);
+});
+async function revealEarlierRows() {
+  if (hiddenRowCount.value <= 0) return false;
+  const c = scroller.value;
+  const prevHeight = c ? c.scrollHeight : 0;
+  windowSize.value += WINDOW_STEP;
+  await nextTick();
+  if (c) c.scrollTop += (c.scrollHeight - prevHeight);
+  return true;
+}
+
 // ── Follow the bottom, in one rule ──
 //
 // `stick` = "the user wants to be at the bottom". Two things set it:
@@ -329,11 +353,19 @@ onBeforeUnmount(() => {
 // the reading position stays visually anchored.
 let preloading = false;
 async function preloadOlder() {
-  if (preloading || !chat.hasMoreAtStart) return;
+  if (preloading) return;
+  if (hiddenRowCount.value > 0) {
+    preloading = true;
+    await revealEarlierRows();
+    preloading = false;
+    return;
+  }
+  if (!chat.hasMoreAtStart) return;
   preloading = true;
   const c = scroller.value;
   const prevHeight = c ? c.scrollHeight : 0;
   await chat.loadOlder();
+  windowSize.value += WINDOW_STEP;
   await nextTick();
   if (c) c.scrollTop += (c.scrollHeight - prevHeight);
   preloading = false;
@@ -352,10 +384,21 @@ async function preloadOlder() {
 // viewport on an old turn (2026-11-09). An event cannot outlive its guess.
 let contentObserver = null;
 const contentEl = ref(null);
+let resizeRaf = 0;
 function onContentResize() {
   if (!stick.value) return;
-  const c = scroller.value;
-  if (c) c.scrollTop = c.scrollHeight - c.clientHeight;
+  if (typeof requestAnimationFrame === 'undefined') {
+    const c = scroller.value;
+    if (c) c.scrollTop = c.scrollHeight - c.clientHeight;
+    return;
+  }
+  if (resizeRaf) return;
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0;
+    if (!stick.value) return;
+    const c = scroller.value;
+    if (c) c.scrollTop = c.scrollHeight - c.clientHeight;
+  });
 }
 onMounted(() => {
   if (typeof ResizeObserver === 'undefined') return;   // happy-dom / older engines
@@ -363,13 +406,15 @@ onMounted(() => {
   if (contentEl.value) contentObserver.observe(contentEl.value);
 });
 onBeforeUnmount(() => {
+  if (resizeRaf && typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(resizeRaf);
+  resizeRaf = 0;
   contentObserver?.disconnect();
   contentObserver = null;
 });
 // Chat switch: stick described the PREVIOUS chat, so a run starting in the new
 // one did not pin and the FAB showed while already at the bottom.
 const dismissedInterruptedKey = ref(null);
-watch(() => chat.chatId, () => { stick.value = true; lastScrollTop = 0; dismissedInterruptedKey.value = null; });
+watch(() => chat.chatId, () => { stick.value = true; lastScrollTop = 0; windowSize.value = INITIAL_WINDOW; dismissedInterruptedKey.value = null; });
 const interruptedKey = computed(() => {
   const last = displayRows.value[displayRows.value.length - 1]?.m;
   if (!last) return null;
@@ -415,8 +460,17 @@ onMounted(() => nextTick(scrollToBottom));
     <div class="relative flex-1 min-h-0">
       <div ref="scroller" class="absolute inset-0 overflow-y-auto" @scroll.passive="onScroll" @wheel.passive="onUserIntent" @wheel.capture="onTableWheel" @touchstart.passive="onTouchStart" @touchmove.passive="onUserIntent" @touchmove.capture="onTableTouchMove" @keydown="onUserIntent">
         <div ref="contentEl" class="max-w-2xl mx-auto py-6 px-4 conversation-rows">
-          <template v-for="row in displayRows" :key="row.id">
-            <ChatMessageRow :msg="row.m" :live-streaming="chat.isStreaming" @zoom="lightboxSrc = $event" />
+          <div v-if="hiddenRowCount > 0" class="flex justify-center pb-3">
+            <button type="button" class="earlier-pill" @click="revealEarlierRows">
+              Show earlier messages ({{ hiddenRowCount }} hidden)
+            </button>
+          </div>
+          <template v-for="row in visibleRows" :key="row.id">
+            <ChatMessageRow
+              v-memo="[row.m, chat.isStreaming && chat.currentPlaceholder === row.m]"
+              :msg="row.m"
+              :live-streaming="chat.isStreaming && chat.currentPlaceholder === row.m"
+              @zoom="lightboxSrc = $event" />
           </template>
         </div>
       </div>
@@ -621,6 +675,18 @@ onMounted(() => nextTick(scrollToBottom));
   .queued-enter-from { opacity: 0; transform: translateY(4px); }
   .queued-leave-to { opacity: 0; transform: scale(.97); }
   @media (prefers-reduced-motion: reduce) { .queued-enter-active, .queued-leave-active { transition: none; } }
+
+  /* Sliding-window "Show earlier messages" pill */
+  .earlier-pill {
+    padding: 4px 12px; border-radius: 999px;
+    border: 1px solid var(--ws-border);
+    background: var(--ws-surface);
+    color: var(--ws-muted);
+    font-size: var(--ws-fs-12, 12px); font-weight: 500;
+    cursor: pointer;
+    transition: color 140ms ease, background 140ms ease, border-color 140ms ease;
+  }
+  .earlier-pill:hover { color: var(--ws-ink); background: var(--ws-surface-100); }
 
   /* Fixed-height composer status bar + floating thinking overlay (zero layout shift). */
   .composer-thought-summary {

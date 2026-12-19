@@ -3,7 +3,7 @@ import { useQuestions } from '../composables/useQuestions.js';
 import { useArtifacts } from '../composables/useArtifacts.js';
 import { useAttachments } from '../composables/useAttachments.js';
 import { pick } from '../utils/format.js';
-import { ref, computed, watch } from 'vue';
+import { ref, computed, watch, markRaw } from 'vue';
 import { api as apiFetch, ApiUnauthorized, friendlyError, liveAgents as liveAgentsCommand } from '../utils/api.js';
 import { artifactOf } from '../utils/markdown.js';
 import * as history from '../utils/history.js';
@@ -1887,7 +1887,9 @@ export const useChatStore = defineStore('chat', () => {
       // restore earlier tool rows immediately while the current placeholder
       // and any live-only rows keep their newer state.
       const streamingNow = isStreaming.value && chatId.value === targetId;
-      const restored = history.loadHistoryRows(data.messages || []);
+      // Historical finalized rows are immutable — markRaw() avoids creating
+      // hundreds of thousands of deep Vue reactive Proxies on multi-MB chats.
+      const restored = history.loadHistoryRows(data.messages || []).map(r => (r && !r.isStreaming ? markRaw(r) : r));
       messages.value = streamingNow
         ? history.mergeHistoryWithLiveRows(restored, messages.value)
         : restored;
@@ -1982,7 +1984,7 @@ export const useChatStore = defineStore('chat', () => {
       const url = `/api/chats/${chatId.value}?before=${encodeURIComponent(new Date(cur).toISOString())}&limit=200`;
       const data = await apiFetch(url);
       if (seq !== historySeq) return;
-      const rows = history.loadHistoryRows(data.messages || []);
+      const rows = history.loadHistoryRows(data.messages || []).map(r => (r && !r.isStreaming ? markRaw(r) : r));
       if (rows.length) messages.value.unshift(...rows);
       hasMoreAtStart.value = data.hasMore === true;
     } catch { /* fail-soft — the already-loaded page stays usable */ }

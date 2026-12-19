@@ -80,7 +80,7 @@ const formattedCheckpoint = computed(() => {
 </script>
 
 <template>
-  <div class="msg-row" :class="isNotice ? 'row-notice' : isUser ? 'row-user' : 'row-assistant'">
+  <div class="msg-row" :class="[isNotice ? 'row-notice' : isUser ? 'row-user' : 'row-assistant', { 'row-live': streaming }]">
     <div v-if="isNotice" class="notice-row" role="note">
       <span class="notice-dot" aria-hidden="true"></span>
       <span class="notice-text">{{ contentText }}</span>
@@ -111,6 +111,14 @@ const formattedCheckpoint = computed(() => {
 
 <style scoped>
 .msg-row { display: flex; width: 100%; animation: rowIn var(--ws-dur-base) var(--ws-ease-out); }
+/* Native off-screen layout/paint skipping for finalized history rows: WebView2
+   skips layout, style recalc, and paint for rows outside the viewport while
+   remembering each row's measured height via contain-intrinsic-size: auto. */
+.msg-row:not(.row-live) {
+  content-visibility: auto;
+  contain: layout style paint;
+  contain-intrinsic-size: auto 240px;
+}
 .row-user { justify-content: flex-end; }
 @keyframes rowIn {
   from { opacity: 0; transform: translateY(3px); }
