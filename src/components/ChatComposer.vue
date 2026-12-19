@@ -662,7 +662,9 @@ const contextMeter = computed(() => {
   const ratio = Math.min(1, usage.promptTokens / limit);
   const pct = Math.min(100, Math.round((usage.promptTokens / limit) * 100));
   const cached = usage.cachedTokens || 0;
-  const cachePct = cached > 0 ? Math.round((cached / usage.promptTokens) * 100) : 0;
+  const cachePct = cached > 0
+    ? (cached >= usage.promptTokens ? '100' : ((cached / usage.promptTokens) * 100).toFixed(1))
+    : null;
   const level = pct >= 75 ? 'high' : pct >= 55 ? 'warn' : 'ok';
   const dashOffset = CTX_RING_C * (1 - ratio);
   return {
@@ -675,6 +677,23 @@ const contextMeter = computed(() => {
     cachePct,
   };
 });
+const ctxMeterRef = useTemplateRef('ctxMeterRef');
+const ctxPopOpen = ref(false);
+const ctxPopStyle = ref({});
+function openCtxPop() {
+  const el = ctxMeterRef.value;
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  ctxPopStyle.value = {
+    position: 'fixed',
+    right: `${Math.max(8, window.innerWidth - r.right)}px`,
+    bottom: `${window.innerHeight - r.top + 8}px`,
+  };
+  ctxPopOpen.value = true;
+}
+function closeCtxPop() {
+  ctxPopOpen.value = false;
+}
 </script>
 
 <template>
@@ -831,11 +850,16 @@ const contextMeter = computed(() => {
         <div class="ws-actions-group">
           <!-- Live context-window fill ring (only shown once the chat has usage) -->
           <div v-if="contextMeter"
+               ref="ctxMeterRef"
                class="ws-ctx-meter"
                :class="`ws-ctx-meter--${contextMeter.level}`"
                tabindex="0"
                role="status"
-               :aria-label="`Context ${contextMeter.pct}% full: ${contextMeter.usedLabel} of ${contextMeter.limitLabel} tokens`">
+               :aria-label="`Context ${contextMeter.pct}% full: ${contextMeter.usedLabel} of ${contextMeter.limitLabel} tokens`"
+               @mouseenter="openCtxPop"
+               @mouseleave="closeCtxPop"
+               @focus="openCtxPop"
+               @blur="closeCtxPop">
             <svg class="ws-ctx-ring" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
               <circle class="ws-ctx-ring-track" cx="8" cy="8" :r="CTX_RING_R" />
               <circle class="ws-ctx-ring-fill" cx="8" cy="8" :r="CTX_RING_R"
@@ -843,17 +867,19 @@ const contextMeter = computed(() => {
                       :stroke-dashoffset="contextMeter.dashOffset" />
             </svg>
             <span class="ws-ctx-pct">{{ contextMeter.pct }}%</span>
-            <div class="ws-ctx-popover" role="tooltip">
-              <div class="ws-ctx-pop-row">
-                <span>Context window</span>
-                <strong>{{ contextMeter.usedLabel }} / {{ contextMeter.limitLabel }} ({{ contextMeter.pct }}%)</strong>
+            <Teleport to="body">
+              <div v-if="ctxPopOpen" class="ws-ctx-popover" :style="ctxPopStyle" role="tooltip">
+                <div class="ws-ctx-pop-row">
+                  <span>Context window</span>
+                  <strong>{{ contextMeter.usedLabel }} / {{ contextMeter.limitLabel }} ({{ contextMeter.pct }}%)</strong>
+                </div>
+                <div v-if="contextMeter.cachedLabel" class="ws-ctx-pop-row">
+                  <span>Prompt cache</span>
+                  <span>{{ contextMeter.cachePct }}% hit ({{ contextMeter.cachedLabel }})</span>
+                </div>
+                <div class="ws-ctx-pop-hint">Auto-compacts at 75%</div>
               </div>
-              <div v-if="contextMeter.cachedLabel" class="ws-ctx-pop-row">
-                <span>Prompt cache</span>
-                <span>{{ contextMeter.cachePct }}% hit ({{ contextMeter.cachedLabel }})</span>
-              </div>
-              <div class="ws-ctx-pop-hint">Auto-compacts at 75%</div>
-            </div>
+            </Teleport>
           </div>
           <!-- Dictation: Ajelix Cloud realtime speech only. Hidden in BYOK mode. -->
           <Transition v-if="isCloudSignedIn" name="eq-fade">
@@ -1081,32 +1107,6 @@ const contextMeter = computed(() => {
 }
 .ws-ctx-meter--warn { color: #d97706; }
 .ws-ctx-meter--high { color: var(--ws-error, #dc2626); }
-.ws-ctx-popover {
-  position: absolute; right: 0; bottom: calc(100% + 8px);
-  z-index: var(--ws-z-dropdown, 40);
-  min-width: 210px; padding: 8px 10px;
-  background: var(--ws-surface);
-  border: 1px solid var(--ws-border);
-  border-radius: var(--ws-radius-lg);
-  box-shadow: var(--ws-shadow-md, 0 8px 24px rgba(0, 0, 0, .14));
-  color: var(--ws-ink); font-family: var(--ws-font-sans, inherit); font-size: 12px;
-  opacity: 0; pointer-events: none; transform: translateY(4px);
-  transition: opacity 130ms ease, transform 130ms ease;
-}
-.ws-ctx-meter:hover .ws-ctx-popover,
-.ws-ctx-meter:focus-visible .ws-ctx-popover {
-  opacity: 1; transform: translateY(0);
-}
-.ws-ctx-pop-row {
-  display: flex; justify-content: space-between; align-items: center; gap: 12px;
-  line-height: 1.5; white-space: nowrap;
-}
-.ws-ctx-pop-row span:first-child { color: var(--ws-muted); }
-.ws-ctx-pop-hint {
-  margin-top: 5px; padding-top: 5px;
-  border-top: 1px solid var(--ws-border);
-  font-size: 11px; color: var(--ws-muted);
-}
 
 /* Equalizer ↔ mic handoff: quick scale+opacity cross-fade */
 .eq-fade-enter-active, .eq-fade-leave-active { transition: opacity 160ms ease, transform 160ms ease; }
@@ -1134,5 +1134,28 @@ const contextMeter = computed(() => {
 /* Touch: ≥44px tap targets on the send/stop slot */
 @media (hover: none) {
   .ws-send { width: 36px; height: 36px; }
+}
+</style>
+
+<style>
+.ws-ctx-popover {
+  z-index: 9999;
+  min-width: 220px; padding: 8px 10px;
+  background: var(--ws-surface);
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius-lg);
+  box-shadow: var(--ws-shadow-md, 0 8px 24px rgba(0, 0, 0, .14));
+  color: var(--ws-ink); font-family: var(--ws-font-sans, inherit); font-size: 12px;
+  pointer-events: none;
+}
+.ws-ctx-pop-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 14px;
+  line-height: 1.5; white-space: nowrap;
+}
+.ws-ctx-pop-row span:first-child { color: var(--ws-muted); }
+.ws-ctx-pop-hint {
+  margin-top: 5px; padding-top: 5px;
+  border-top: 1px solid var(--ws-border);
+  font-size: 11px; color: var(--ws-muted);
 }
 </style>

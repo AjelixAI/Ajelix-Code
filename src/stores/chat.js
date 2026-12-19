@@ -1390,6 +1390,10 @@ export const useChatStore = defineStore('chat', () => {
     const src = new EventSource(`/api/agent/${chatIdForStream}/stream?${query}`);
     src.ajRunId = session.runId;
     session.eventSource = src;
+    session.isStreaming = true;
+    if (chatIdForStream === chatId.value) {
+      isStreaming.value = true;
+    }
     // Run-identity hygiene: drop PENDING delta slots from any previous run
     // (a chat switch mid-compose can leave them on the new placeholder) —
     // a replayed tool_executing from the OLD run must never mutate THIS
@@ -1936,8 +1940,11 @@ export const useChatStore = defineStore('chat', () => {
         // mid-run left the run unstoppable from the UI (the run kept going
         // server-side while the composer showed Send).
         isStreaming.value = true;
-    startAgentPolling();
+        startAgentPolling();
         openEventStream(chatId.value, snapshot?.runId);
+      } else if (runIsActive && alreadyStreaming && chatId.value) {
+        isStreaming.value = true;
+        startAgentPolling();
       } else if ((snapshot && TERMINAL_RUN_STATES.has(snapshot.state))
         || (!snapshot && (!currentRun || currentRun.runId == null) && data.isActive === false)) {
         // Run over (or never started): any snapshot question card for THIS chat can no longer be answered — the agent already timed out.

@@ -18,6 +18,8 @@ try {
   const pref = saved?.theme || 'system';
   const dark = pref === 'dark' || (pref === 'system' && window.matchMedia?.('(prefers-color-scheme: dark)').matches);
   document.documentElement.classList.toggle('app-dark', !!dark);
+  document.documentElement.classList.toggle('dark', !!dark);
+  document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
 } catch { /* ignore storage errors */ }
 
 const app = createApp(App);

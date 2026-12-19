@@ -300,7 +300,7 @@ onMounted(() => nextTick(scrollToBottom));
            runs and the user has scrolled away, the LIVE ACTIVITY DOCK replaces
            it — current status + progress + jump-to-live in one affordance. -->
       <button v-show="!stick" type="button"
-              class="absolute bottom-4 right-4 w-9 h-9 rounded-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-white/15 shadow-md text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center justify-center transition-colors press-dip focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#715cf7]"
+              class="absolute bottom-4 right-4 w-9 h-9 rounded-full bg-white dark:bg-[#1f2024] border border-gray-200 dark:border-[#2e2f36] shadow-md text-gray-600 dark:text-gray-200 hover:text-gray-900 dark:hover:text-white hover:bg-gray-50 dark:hover:bg-[#2a2b32] flex items-center justify-center transition-colors press-dip focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#715cf7]"
               aria-label="Jump to latest" @click="jumpToBottom">
         <WsIcon name="chevron-down" :size="14" />
       </button>
@@ -364,7 +364,7 @@ onMounted(() => nextTick(scrollToBottom));
                  slot — the agent's current action is always visible where the
                  user already is. Click = jump to the live row. -->
             <button v-if="showLiveLine" type="button" @click="jumpToBottom"
-                    class="w-full flex items-center gap-2.5 px-4 pt-2.5 pb-1 text-left cursor-pointer bg-main-50/60 dark:bg-main-950/40 border-b border-gray-100 dark:border-white/10 group/live"
+                    class="w-full flex items-center gap-2.5 px-4 pt-2.5 pb-1.5 text-left cursor-pointer bg-main-50/60 dark:bg-[#1f2024] border-b border-gray-100 dark:border-[#27282d] group/live"
                     aria-label="Jump to the agent's live activity">
               <span class="w-4 h-4 flex items-center justify-center flex-shrink-0" aria-hidden="true">
                 <UiSpinner :size="12" />

@@ -53,7 +53,10 @@ export function createShellState() {
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', e => { prefersDark.value = e.matches; });
   const resolvedTheme = computed(() => theme.value === 'system' ? (prefersDark.value ? 'dark' : 'light') : theme.value);
   watch(resolvedTheme, t => {
-    document.documentElement.classList.toggle('app-dark', t === 'dark');
+    const isDark = t === 'dark';
+    document.documentElement.classList.toggle('app-dark', isDark);
+    document.documentElement.classList.toggle('dark', isDark);
+    document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
   }, { immediate: true });
   watch(theme, t => { prefs.value = { ...prefs.value, theme: t }; });
   function setTheme(t) { theme.value = t; }
