@@ -582,6 +582,19 @@ pub async fn chat_rewind(
 }
 
 #[tauri::command]
+pub async fn chat_compact(
+    chat_id: String,
+    model: Option<String>,
+    state: State<'_, HostedState>,
+) -> CommandResult<crate::engine_host::CompactChatOutcome> {
+    state
+        .engine
+        .compact_chat(&chat_id, model)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn settings_get(state: State<'_, HostedState>) -> CommandResult<Settings> {
     let state = state.inner().clone();
     blocking(move || state.storage.load_settings()).await
@@ -598,6 +611,20 @@ pub async fn settings_save(
         Ok(settings)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn notification_test(
+    app: AppHandle,
+    state: State<'_, HostedState>,
+) -> CommandResult<()> {
+    let settings = state.storage.load_settings().unwrap_or_default();
+    crate::notifications::send_test(
+        &app,
+        settings.notify_on_complete_enabled(),
+        settings.notify_taskbar_badge_enabled(),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -826,6 +853,17 @@ pub async fn fs_search(
 ) -> CommandResult<Vec<crate::workspace::SearchMatch>> {
     let workspace = state.workspace.clone();
     blocking(move || workspace.search(&project_id, &query, limit)).await
+}
+
+#[tauri::command]
+pub async fn fs_find_files(
+    project_id: String,
+    query: String,
+    limit: Option<usize>,
+    state: State<'_, HostedState>,
+) -> CommandResult<Vec<crate::workspace::WorkspaceEntry>> {
+    let workspace = state.workspace.clone();
+    blocking(move || workspace.find_files(&project_id, &query, limit)).await
 }
 
 #[tauri::command]

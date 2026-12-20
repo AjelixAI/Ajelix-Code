@@ -118,6 +118,14 @@ export function useQuestions({ apiFetch }) {
     delete pendingQuestionSentinel.value[entry.requestId];   // question resolved
   }
 
+  // Local-only dismiss for expired cards: the server already timed out and
+  // moved on, so just drop the stale card + sentinel without a pointless POST.
+  function dismissQuestion(entry) {
+    if (!entry) return;
+    pendingQuestions.value = pendingQuestions.value.filter(p => p.requestId !== entry.requestId);
+    delete pendingQuestionSentinel.value[entry.requestId];
+  }
+
   // Resolve a shell command approval card ('approve' | 'approve_always' | null)
   // and remove it from pendingQuestions immediately once delivered so answered
   // cards never linger as disabled zombies.
@@ -224,7 +232,7 @@ export function useQuestions({ apiFetch }) {
 
   return {
     pendingQuestions, pendingQuestionSentinel,
-    submitProxyToolResult, answerQuestion, skipQuestion, resolveShellApproval, toggleQuestionOption,
+    submitProxyToolResult, answerQuestion, skipQuestion, dismissQuestion, resolveShellApproval, toggleQuestionOption,
     trackSentinels, rehydrate, pruneFor,
   };
 }

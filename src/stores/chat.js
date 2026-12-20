@@ -121,6 +121,7 @@ export const useChatStore = defineStore('chat', () => {
   const error = ref(null);
   const chats = ref([]);
   const loadingHistory = ref(false);
+  const compacting = ref(false);
   const chatsLoading = ref(false);
   const chatsError = ref('');
   // Authoritative run identity/state, keyed by chat. Terminal state is
@@ -2169,7 +2170,7 @@ export const useChatStore = defineStore('chat', () => {
   });
   return {
     chatId, activeRunState, activeContextUsage, activeContextWindow, messages, displayMessages, selectedVersions, selectVersion, restoreSelectedVersions, versionsOf, currentVersion, currentVersionIndex, goToVersion, model, modelOverride, setModelOverride, isStreaming, streamContent, streamReasoning,
-    projectsLoaded, pendingFiles, error, chats, chatsLoading, chatsError, loadingHistory, previewFile, reasoningEffort, runMode, setRunMode, toggleRunMode, checkpoints, loadCheckpoints, rewindToCheckpoint, todos, liveAgents, startAgentPolling, stopAgentPolling, currentPlaceholder, activeTopic, toggleStar, renameChat, deleteChat, loadModelCatalog,
+    projectsLoaded, pendingFiles, error, chats, chatsLoading, chatsError, loadingHistory, compacting, previewFile, reasoningEffort, runMode, setRunMode, toggleRunMode, checkpoints, loadCheckpoints, rewindToCheckpoint, todos, liveAgents, startAgentPolling, stopAgentPolling, currentPlaceholder, activeTopic, toggleStar, renameChat, deleteChat, loadModelCatalog,
     resumeDeadStreams, installResumeWatchers,
     sendMessage, cancelStream, loadHistory, loadOlder, loadingOlder, hasMoreAtStart, loadChats, newChat, newChatForPath, openArtifact, saveArtifactToWorkspace, artifactSaving, shareFile, unshareFile,
     pendingQuestions,
@@ -2182,6 +2183,7 @@ export const useChatStore = defineStore('chat', () => {
     answerQuestion: (e) => questions.answerQuestion(e, (msg) => sendMessage(msg)),
     todosSaving, addTodo, toggleTodo, removeTodo,
     skipQuestion: questions.skipQuestion,
+    dismissQuestion: questions.dismissQuestion,
     toggleQuestionOption: questions.toggleQuestionOption,
     projectId, activeProject, projects, homeDir, agents, activeAgent, activeAgentTools, attachTool, loadProjects, loadAgents, switchProject, switchAgent, createChat, createChatIn,
     acceptFiles: attachments.acceptFiles,

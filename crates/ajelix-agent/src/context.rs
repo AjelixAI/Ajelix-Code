@@ -142,6 +142,7 @@ pub struct AgentRunContext {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
     pub max_context_tokens: usize,
+    pub auto_compaction_percent: usize,
     pub max_output_tokens: Option<usize>,
     pub reasoning_effort: Option<String>,
     pub current_agent_id: Option<String>,
@@ -188,6 +189,7 @@ impl Default for AgentRunContext {
             temperature: None,
             top_p: None,
             max_context_tokens: defaults::provider::MAX_CONTEXT_TOKENS,
+            auto_compaction_percent: defaults::memory::COMPACTION_TRIGGER_PERCENT,
             max_output_tokens: None,
             reasoning_effort: None,
             current_agent_id: None,
@@ -256,6 +258,7 @@ impl AgentRunContext {
             "ProjectId": self.project_id, "Model": self.model,
             "WebSearchEnabled": self.web_search_enabled, "Temperature": self.temperature,
             "TopP": self.top_p, "MaxContextTokens": self.max_context_tokens,
+            "AutoCompactionPercent": self.auto_compaction_percent,
             "MaxOutputTokens": self.max_output_tokens, "ReasoningEffort": self.reasoning_effort,
             "CurrentAgentId": self.current_agent_id, "ParentAgentId": self.parent_agent_id,
             "CompletedAgentIds": self.completed_agent_ids, "State": self.state.to_json(),
@@ -284,6 +287,16 @@ impl AgentRunContext {
             .and_then(Value::as_u64)
             .unwrap_or(defaults::provider::MAX_CONTEXT_TOKENS as u64)
             as usize;
+        context.auto_compaction_percent = value
+            .get("AutoCompactionPercent")
+            .and_then(Value::as_u64)
+            .map(|v| {
+                (v as usize).clamp(
+                    defaults::memory::COMPACTION_TRIGGER_MIN_PERCENT,
+                    defaults::memory::COMPACTION_TRIGGER_MAX_PERCENT,
+                )
+            })
+            .unwrap_or(defaults::memory::COMPACTION_TRIGGER_PERCENT);
         context.max_output_tokens = value
             .get("MaxOutputTokens")
             .and_then(Value::as_u64)

@@ -129,7 +129,7 @@ export function defuseFilenameAutolinks(raw) {
 // dock, which shows its own not-found state for a miss.
 // Combined matcher: absolute /mnt/… OR workspace-relative, one pass.
 // Absolute first so the relative branch never claims its tail.
-const KNOWN_EXT = '(?:png|jpe?g|gif|webp|svg|pdf|csv|tsv|xlsx?|xlsm|docx?|pptx?|ppt|odt|ods|odp|json|xml|ya?ml|toml|md|txt|html?|css|js|jsx|ts|tsx|mjs|py|ipynb|sql|sh|zip)';
+const KNOWN_EXT = '(?:png|jpe?g|gif|webp|svg|pdf|csv|tsv|xlsx?|xlsm|docx?|pptx?|ppt|odt|ods|odp|json|xml|ya?ml|toml|md|txt|html?|css|scss|sass|less|js|jsx|ts|tsx|mjs|cjs|vue|svelte|py|ipynb|rs|go|cs|csproj|sln|c|cc|cpp|cxx|h|hh|hpp|hxx|cu|cuh|java|kt|kts|swift|rb|php|sql|sh|bash|zsh|ps1|bat|cmd|graphql|gql|proto|tf|hcl|zig|lua|dart|ex|exs|scala|gradle|cmake|ini|cfg|conf|zip)';
 // Workspace-relative body: dir-prefixed filename with a known extension.
 // The combined pass below alternates it with absolute /mnt/… paths.
 //

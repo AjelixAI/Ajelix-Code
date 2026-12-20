@@ -15,6 +15,7 @@ import { keyedPersisted } from '../utils/persist.js';
 import { usePromptLibrary, filterPrompts } from '../composables/usePromptLibrary.js';
 import { parseSlashInput, findSlashCommand, filterSlashCommands, resolveEffortArg, resolveModelArg } from '../utils/slashCommands.js';
 import { isDesktopNative, pickNativeFiles } from '../utils/api.js';
+import { invoke } from '@tauri-apps/api/core';
 import { nativeDragState } from '../composables/useNativeFileDrop.js';
 
 const props = defineProps({
@@ -522,6 +523,43 @@ async function executeSlashCommand(name, args) {
       toast.add({ severity: 'info', summary: 'Reasoning effort', detail: `Set to ${effortLabel.value}.`, life: 2500 });
       return { handled: true };
     }
+    case 'compact': {
+      if (!chat.chatId) {
+        toast.add({ severity: 'info', summary: 'Nothing to compact', detail: 'Start a conversation before compacting context.', life: 3000 });
+        return { handled: true };
+      }
+      if (chat.isStreaming || chat.compacting) {
+        toast.add({ severity: 'info', summary: chat.compacting ? 'Compacting…' : 'Run in progress', detail: 'Wait for the current action to finish before compacting.', life: 3500 });
+        return { handled: true };
+      }
+      chat.compacting = true;
+      try {
+        const res = await invoke('chat_compact', { chatId: chat.chatId, model: chat.model || null });
+        if (res?.compacted) {
+          await chat.loadHistory(chat.chatId);
+          if (res.afterTokens > 0) {
+            chat.activeContextUsage = {
+              ...(chat.activeContextUsage || {}),
+              promptTokens: res.afterTokens,
+              cachedTokens: 0,
+            };
+          }
+          toast.add({
+            severity: 'success',
+            summary: 'Context compacted',
+            detail: `${formatCompactTokens(res.beforeTokens)} → ${formatCompactTokens(res.afterTokens)} tokens (${res.messagesCompacted} turns summarized).`,
+            life: 4500,
+          });
+        } else {
+          toast.add({ severity: 'info', summary: 'Nothing to compact', detail: res?.reason || 'Conversation is already compact.', life: 3000 });
+        }
+      } catch (e) {
+        toast.add({ severity: 'error', summary: 'Compaction failed', detail: typeof e === 'string' ? e : (e?.message || 'Could not compact context.'), life: 5000 });
+      } finally {
+        chat.compacting = false;
+      }
+      return { handled: true };
+    }
     case 'rewind': {
       if (!chat.chatId) {
         toast.add({ severity: 'info', summary: 'No checkpoints', detail: 'Start a session with edits before rewinding.', life: 3000 });
@@ -572,7 +610,7 @@ function onPromptPick(entry) {
 }
 
 async function submit() {
-  if (sending.value) return;
+  if (sending.value || props.disabled || chat.compacting) return;
   if (!text.value.trim() && chat.pendingFiles.length === 0) return;
   sending.value = true;
   let t = text.value;
@@ -661,14 +699,16 @@ const contextMeter = computed(() => {
   const limit = chat.activeContextWindow || 200_000;
   const ratio = Math.min(1, usage.promptTokens / limit);
   const pct = Math.min(100, Math.round((usage.promptTokens / limit) * 100));
+  const compactAt = shell?.autoCompactionPercent?.value ?? 90;
   const cached = usage.cachedTokens || 0;
   const cachePct = cached > 0
     ? (cached >= usage.promptTokens ? '100' : ((cached / usage.promptTokens) * 100).toFixed(1))
     : null;
-  const level = pct >= 75 ? 'high' : pct >= 55 ? 'warn' : 'ok';
+  const level = pct >= compactAt ? 'high' : pct >= Math.max(40, compactAt - 20) ? 'warn' : 'ok';
   const dashOffset = CTX_RING_C * (1 - ratio);
   return {
     pct,
+    compactAt,
     level,
     dashOffset,
     usedLabel: formatCompactTokens(usage.promptTokens),
@@ -875,13 +915,13 @@ function closeCtxPop() {
                 </div>
                 <div class="ws-ctx-bar" aria-hidden="true">
                   <div class="ws-ctx-bar-fill" :style="{ width: `${contextMeter.pct}%` }" />
-                  <div class="ws-ctx-bar-tick" />
+                  <div class="ws-ctx-bar-tick" :style="{ left: `${contextMeter.compactAt}%` }" />
                 </div>
                 <div v-if="contextMeter.cachedLabel" class="ws-ctx-pop-row">
                   <span class="ws-ctx-pop-k">Prompt cache</span>
                   <span class="ws-ctx-pop-v">{{ contextMeter.cachePct }}% <span class="ws-ctx-pop-pct">({{ contextMeter.cachedLabel }})</span></span>
                 </div>
-                <div class="ws-ctx-pop-hint">Auto-compacts at 75%</div>
+                <div class="ws-ctx-pop-hint">Auto-compacts at {{ contextMeter.compactAt }}%</div>
               </div>
             </Teleport>
           </div>

@@ -613,9 +613,7 @@ impl SummarizingContextCompactor {
             current_tokens = self.tokenizer.count_messages(messages) as u64;
         }
 
-        let trigger_at = ((max_tokens as u128
-            * defaults::memory::COMPACTION_TRIGGER_PERCENT as u128)
-            / 100) as u64;
+        let trigger_at = compaction_trigger_tokens_at(max_tokens, context.auto_compaction_percent);
         if current_tokens < trigger_at {
             return Ok(if pruned {
                 CompactionResult::success(
@@ -1722,7 +1720,17 @@ pub fn trim_to_input_budget(
     flatten(&pinned, &turns, keep_from)
 }
 
+/// ARC trigger computed from the same usable input budget as the hard trim,
+/// using a caller-specified percentage clamped to the safe `[50, 95]` range.
+pub fn compaction_trigger_tokens_at(input_budget: u64, percent: usize) -> u64 {
+    let pct = percent.clamp(
+        defaults::memory::COMPACTION_TRIGGER_MIN_PERCENT,
+        defaults::memory::COMPACTION_TRIGGER_MAX_PERCENT,
+    );
+    ((input_budget as u128 * pct as u128) / 100) as u64
+}
+
 /// ARC trigger computed from the same usable input budget as the hard trim.
 pub fn compaction_trigger_tokens(input_budget: u64) -> u64 {
-    ((input_budget as u128 * defaults::memory::COMPACTION_TRIGGER_PERCENT as u128) / 100) as u64
+    compaction_trigger_tokens_at(input_budget, defaults::memory::COMPACTION_TRIGGER_PERCENT)
 }

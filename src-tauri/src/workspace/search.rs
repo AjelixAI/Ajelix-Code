@@ -139,6 +139,64 @@ impl FileTree {
             .collect())
     }
 
+    /// Fast case-insensitive filename/path search backed by the cached
+    /// [`PathArena`], used by the desktop Workspace panel search bar.
+    pub fn find_files(
+        &self,
+        project_id: &str,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<WorkspaceEntry>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needle = trimmed.replace('\\', "/").to_lowercase();
+        let max_results = limit.unwrap_or(100).clamp(1, 500);
+        let root = self.project_root(project_id)?;
+        let arena = self.get_or_build_path_arena(&root, None);
+        let mut hits: Vec<(u8, String)> = arena
+            .match_paths(None, usize::MAX, |path| path.to_lowercase().contains(&needle))
+            .into_iter()
+            .map(|path| {
+                let name_lower = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&path)
+                    .to_lowercase();
+                let rank = if name_lower == needle {
+                    0
+                } else if name_lower.starts_with(&needle) {
+                    1
+                } else if name_lower.contains(&needle) {
+                    2
+                } else {
+                    3
+                };
+                (rank, path)
+            })
+            .collect();
+        hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        hits.truncate(max_results);
+
+        Ok(hits
+            .into_iter()
+            .map(|(_, path)| {
+                let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                let size = std::fs::metadata(root.join(&path))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                WorkspaceEntry {
+                    name,
+                    path,
+                    is_directory: false,
+                    is_symlink: false,
+                    size,
+                }
+            })
+            .collect())
+    }
+
     pub fn search(
         &self,
         project_id: &str,

@@ -1,6 +1,6 @@
 [package]
 name = "ajelix-code"
-version = "0.15.22"
+version = "0.15.23"
 description = "AjelixCode local-first agent desktop host"
 # Two binaries now ship: the Tauri desktop app and the headless `ajelix-run`
 # console mode. Without this Tauri cannot tell which is the app and the
@@ -23,7 +23,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # the console binary still links the whole desktop stack, which needs GTK and
 # WebKit and therefore cannot be built in a slim Linux task image.
 default = ["desktop"]
-desktop = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-updater", "dep:tauri-build"]
+desktop = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-notification", "dep:tauri-plugin-updater", "dep:tauri-build"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [], optional = true }
@@ -31,6 +31,7 @@ tauri-build = { version = "2", features = [], optional = true }
 [dependencies]
 tauri = { version = "2", features = ["unstable"], optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-notification = { version = "2", optional = true }
 tauri-plugin-updater = { version = "2", optional = true }
 ajelix-agent = { path = "../crates/ajelix-agent" }
 zip = { version = "9", default-features = false, features = ["deflate"] }

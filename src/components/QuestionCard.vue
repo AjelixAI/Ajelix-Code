@@ -154,13 +154,26 @@ function skipThis() {
         <span class="qc-kicker">
           {{ props.entry.questions.length > 1 ? `Question ${qIdx + 1} of ${props.entry.questions.length}` : 'Question' }}
         </span>
-        <span v-if="!expired" class="qc-countdown" :class="expiringSoon ? 'qc-countdown--soon' : ''" role="timer">
-          <WsIcon name="clock" :size="12" aria-hidden="true" />
-          {{ timeLeftLabel }} to answer
-        </span>
-        <span v-if="multiple && !expired" class="qc-hint">pick any</span>
+        <div class="qc-topline-right">
+          <span v-if="!expired" class="qc-countdown" :class="expiringSoon ? 'qc-countdown--soon' : ''" role="timer">
+            <WsIcon name="clock" :size="12" aria-hidden="true" />
+            {{ timeLeftLabel }} to answer
+          </span>
+          <span v-if="multiple && !expired" class="qc-hint">pick any</span>
+          <WsIconButton
+            icon="times"
+            :size="12"
+            small
+            :label="expired ? 'Dismiss expired question' : 'Dismiss question'"
+            class="qc-dismiss"
+            @click="expired ? chat.dismissQuestion(props.entry) : chat.skipQuestion(props.entry)"
+          />
+        </div>
       </div>
-      <p v-if="expired" class="qc-expired-note">This question expired — the agent moved on. Skip the card; answer in the chat if it's still relevant.</p>
+      <div v-if="expired" class="qc-expired-row">
+        <p class="qc-expired-note">This question expired — the agent moved on. Dismiss this card and answer in the chat if it's still relevant.</p>
+        <WsButton variant="secondary" size="sm" class="qc-dismiss-btn" @click="chat.dismissQuestion(props.entry)">Dismiss</WsButton>
+      </div>
       <template v-else>
       <p v-if="currentQuestion?.header || currentQuestion?.Header" class="qc-header">{{ currentQuestion.header || currentQuestion.Header }}</p>
       <p :id="qid" class="qc-question">{{ currentQuestion?.question || currentQuestion?.Question }}</p>
@@ -253,10 +266,13 @@ function skipThis() {
   overflow: hidden;
 }
 .question-card--soon { border-color: var(--ws-error); }
-.question-card--expired { border-color: var(--ws-border); opacity: .6; }
+.question-card--expired { border-color: var(--ws-border); }
+.qc-expired-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.qc-dismiss-btn { flex: none; }
 
 .qc-head { padding: 12px 16px 8px; border-bottom: 1px solid var(--ws-border); }
 .qc-topline { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.qc-topline-right { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
 .qc-kicker {
   font-size: var(--ws-fs-11); font-weight: 500;
   text-transform: uppercase; letter-spacing: .05em;
@@ -273,6 +289,7 @@ function skipThis() {
 .qc-countdown--soon { color: var(--ws-error); }
 .qc-hint { font-size: var(--ws-fs-11); color: var(--ws-muted); flex: none; }
 .qc-expired-note { margin: 0; font-size: var(--ws-fs-12); color: var(--ws-muted); }
+.qc-dismiss { margin-left: auto; }
 .qc-header { margin: 0 0 2px; font-size: var(--ws-fs-11); color: var(--ws-muted); }
 .qc-question { margin: 0; font-size: var(--ws-fs-13); font-weight: 600; color: var(--ws-ink); line-height: 1.4; }
 

@@ -103,10 +103,32 @@ function onScroll() {
   // Direction, not distance, is intent: a small upward nudge inside the
   // 30px band must release, and scrolling back down to the bottom re-arms.
   if (movedUp) stick.value = false;
-  else if (dist <= AT_BOTTOM_PX) stick.value = true;
+  else if (dist <= AT_BOTTOM_PX) {
+    stick.value = true;
+    // Reclaim expanded older rows once the user returns to the bottom so DOM
+    // stays bounded even after scrolling far up into multi-day history.
+    if (windowSize.value > INITIAL_WINDOW) {
+      windowSize.value = INITIAL_WINDOW;
+      nextTick(() => {
+        if (stick.value && scroller.value) {
+          scroller.value.scrollTop = scroller.value.scrollHeight;
+        }
+      });
+    }
+  }
   // Older-history preload: approaching the top pages in ancestors before the
   // browser hits the boundary (800px cushion = faster than scroll-jump).
   if (c.scrollTop < 800) preloadOlder();
+}
+function onScrollerPointerDown(e) {
+  const c = scroller.value;
+  if (!c) return;
+  // Clicking/dragging the native scrollbar track or thumb on the right edge
+  // immediately disengages auto-pin so it never fights the user mid-stream.
+  const rect = c.getBoundingClientRect();
+  if (e.clientX >= rect.right - 20) {
+    stick.value = false;
+  }
 }
 // ── user-intent detection (input events, immune to programmatic scrolls) ──
 // A wheel/key tick is acted on IMMEDIATELY rather than waiting for the scroll
@@ -189,6 +211,13 @@ function scrollToBottom() {
 // consistent — then scroll immediately, bypassing the stick gate.
 function jumpToBottom() {
   stick.value = true;
+  if (windowSize.value > INITIAL_WINDOW) {
+    windowSize.value = INITIAL_WINDOW;
+    nextTick(() => {
+      if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight;
+    });
+    return;
+  }
   const c = scroller.value;
   if (c) c.scrollTop = c.scrollHeight;
 }
@@ -458,7 +487,7 @@ onMounted(() => nextTick(scrollToBottom));
          the scroller stays a plain overflow box (an abs-positioned child of
          the scroll container itself would scroll away with the content). -->
     <div class="relative flex-1 min-h-0">
-      <div ref="scroller" class="absolute inset-0 overflow-y-auto" @scroll.passive="onScroll" @wheel.passive="onUserIntent" @wheel.capture="onTableWheel" @touchstart.passive="onTouchStart" @touchmove.passive="onUserIntent" @touchmove.capture="onTableTouchMove" @keydown="onUserIntent">
+      <div ref="scroller" class="chat-scroller absolute inset-0 overflow-y-auto" @pointerdown.passive="onScrollerPointerDown" @scroll.passive="onScroll" @wheel.passive="onUserIntent" @wheel.capture="onTableWheel" @touchstart.passive="onTouchStart" @touchmove.passive="onUserIntent" @touchmove.capture="onTableTouchMove" @keydown="onUserIntent">
         <div ref="contentEl" class="max-w-2xl mx-auto py-6 px-4 conversation-rows">
           <div v-if="hiddenRowCount > 0" class="flex justify-center pb-3">
             <button type="button" class="earlier-pill" @click="revealEarlierRows">
@@ -555,12 +584,18 @@ onMounted(() => nextTick(scrollToBottom));
           </div>
         </Transition>
 
-        <ChatComposer ref="pendingComposer">
+        <ChatComposer ref="pendingComposer" :disabled="chat.compacting">
           <template #status>
             <!-- FIXED-HEIGHT LIVE STATUS BAR (34px): never resizes during a run.
                  Shows crisp state + calm 2.5s crossfaded 1-line thought summary
                  when thinking + button to open the floating thinking panel. -->
-            <div v-if="showLiveLine"
+            <div v-if="chat.compacting"
+                 class="w-full h-[34px] flex items-center gap-2 px-4 bg-main-50/60 dark:bg-[#1f2024] border-b border-gray-100 dark:border-[#27282d]"
+                 role="status">
+              <UiSpinner :size="12" class="text-main-500 flex-shrink-0" />
+              <span class="text-[12px] font-medium text-gray-600 dark:text-gray-300 truncate">Compacting conversation context…</span>
+            </div>
+            <div v-else-if="showLiveLine"
                  class="w-full h-[34px] flex items-center gap-2 px-4 bg-main-50/60 dark:bg-[#1f2024] border-b border-gray-100 dark:border-[#27282d]">
               <button type="button" @click="jumpToBottom"
                       class="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer group/live"
@@ -623,6 +658,11 @@ onMounted(() => nextTick(scrollToBottom));
 </template>
 
 <style>
+  /* Prevent Chromium/WebView2 native scroll-anchoring from double-adjusting
+     scrollTop alongside our manual height-delta compensation on prepend. */
+  .chat-scroller {
+    overflow-anchor: none;
+  }
 
   /* ── Row rhythm ────────────────────────────────────────────────────────────
      Rows are siblings inside `.conversation-rows`. Spacing is a function of

@@ -42,8 +42,8 @@ function onNav(name) {
             @click="onNav(p.name)">
       <span class="ws-rail-ico" aria-hidden="true">
         <WsIcon :name="p.icon" :size="14" />
-        <!-- live badges: agent working → spinner; open todos → dot -->
-        <span v-if="p.name === 'tasks' && streaming" class="ws-rail-badge ws-rail-badge--spin" aria-hidden="true">
+        <!-- live badges: open todos while streaming → spinner; idle open todos → dot -->
+        <span v-if="p.name === 'tasks' && streaming && pendingTodos" class="ws-rail-badge ws-rail-badge--spin" aria-hidden="true">
           <span class="ws-spin ws-rail-spinner"></span>
         </span>
         <span v-else-if="p.name === 'tasks' && pendingTodos" class="ws-rail-badge ws-rail-badge--dot" aria-hidden="true"></span>

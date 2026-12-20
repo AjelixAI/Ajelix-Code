@@ -1497,11 +1497,15 @@ impl EngineHost {
         let is_plan_mode = mode
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("plan"));
-        let git_co_author = self
-            .storage
-            .load_settings()
+        let loaded_settings = self.storage.load_settings().ok();
+        let git_co_author = loaded_settings
+            .as_ref()
             .map(|s| s.git_co_author_enabled())
             .unwrap_or(true);
+        let auto_compaction_percent = loaded_settings
+            .as_ref()
+            .map(|s| s.auto_compaction_percent())
+            .unwrap_or(ajelix_agent::defaults::memory::COMPACTION_TRIGGER_PERCENT);
         if git_co_author && !is_plan_mode {
             prompt.push_str(
                 "\n\nWhen creating a git commit (via `git_commit` or `bash`), include the trailer:\nCo-Authored-By: Ajelix <noreply@ajelix.com>\n(unless the user asks not to).",
@@ -1569,6 +1573,7 @@ modify files or run mutating commands.\n",
             temperature: agent_temperature,
             top_p: agent_top_p,
             max_context_tokens: reported_window,
+            auto_compaction_percent,
             current_agent_id: Some(definition.id),
             steering: Some(control.steering.clone()),
             ..AgentRunContext::default()
@@ -1661,6 +1666,17 @@ modify files or run mutating commands.\n",
         let completed = outcome == RunState::Completed;
         sink.finish(outcome).await;
         self.finish_run(&run_id, &chat.id).await;
+        #[cfg(feature = "desktop")]
+        if matches!(outcome, RunState::Completed | RunState::Failed) {
+            let settings = self.storage.load_settings().unwrap_or_default();
+            crate::notifications::notify_run_finished(
+                &sink.app,
+                &chat.topic,
+                completed,
+                settings.notify_on_complete_enabled(),
+                settings.notify_taskbar_badge_enabled(),
+            );
+        }
         // Name the chat AFTER the run is fully over, detached: the title is
         // cosmetic, so it must not delay the transcript, hold the run open, or
         // be able to touch the user's messages. It writes the chat SUMMARY and
@@ -1920,6 +1936,107 @@ modify files or run mutating commands.\n",
         }
         remove_matching_run(&mut runs, chat_id, run_id);
     }
+
+    /// Manually compact a chat's model history into a structured checkpoint
+    /// right away (triggered by the `/compact` slash command).
+    pub async fn compact_chat(
+        &self,
+        chat_id: &str,
+        model: Option<String>,
+    ) -> Result<CompactChatOutcome> {
+        if self.runs.lock().await.contains_key(chat_id) {
+            return Err(error("Wait for the current agent run to finish before compacting."));
+        }
+        let history = self.storage.load_chat(chat_id)?;
+        let chat_uuid = Uuid::parse_str(&history.summary.id)
+            .map_err(|_| error("Invalid chat id for compaction."))?;
+        let project_uuid = Uuid::parse_str(&history.summary.project_id).unwrap_or_else(|_| Uuid::nil());
+        let store = Arc::new(LocalMessageStore {
+            storage: self.storage.clone(),
+            workspace: self.workspace.clone(),
+        });
+        let cancel = CancellationToken::new();
+        let messages = store
+            .get_history_for_model("", chat_uuid, cancel.clone())
+            .await
+            .map_err(|e| error(e.to_string()))?;
+
+        if messages.len() <= ajelix_agent::defaults::memory::PROTECTED_RECENT_MESSAGES {
+            return Ok(CompactChatOutcome {
+                compacted: false,
+                before_tokens: 0,
+                after_tokens: 0,
+                messages_compacted: 0,
+                reason: Some("Conversation is already short — nothing to compact.".to_owned()),
+            });
+        }
+
+        let chosen_model = model
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| self.storage.load_settings().ok().and_then(|s| s.default_model))
+            .unwrap_or_else(|| "ajelix-amber".to_owned());
+
+        let mut compactor = SummarizingContextCompactor::new(store.clone())
+            .with_protected_recent_tokens(24_000);
+        let mut upstream_model = chosen_model.clone();
+
+        if let Ok((provider_settings, _is_byok)) =
+            crate::provider_config::resolve_provider_settings(&self.storage, &self.auth, &chosen_model).await
+        {
+            if !provider_settings.model.trim().is_empty() {
+                upstream_model = provider_settings.model.clone();
+            }
+            let mut headers = std::collections::HashMap::new();
+            headers.insert("User-Agent".into(), crate::auth::USER_AGENT.into());
+            let config = ProviderConfig {
+                base_url: provider_settings.base_url,
+                api_key: provider_settings.access_token,
+                default_model: upstream_model.clone(),
+                vision_model: upstream_model.clone(),
+                custom_headers: headers,
+                ..ProviderConfig::default()
+            };
+            let provider = Arc::new(OpenAiCompatibleProvider::new(config, ToolRegistry::new()));
+            compactor = compactor.with_summarizer(provider);
+        }
+
+        let context = AgentRunContext {
+            chat_id: chat_uuid,
+            project_id: project_uuid,
+            model: upstream_model,
+            ..AgentRunContext::default()
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(ajelix_agent::defaults::memory::COMPACTION_TIMEOUT_MS),
+            compactor.force_compact(&messages, &context, cancel),
+        )
+        .await
+        .map_err(|_| error("Compaction timed out — please try again."))?
+        .map_err(|e| error(e.to_string()))?;
+
+        Ok(CompactChatOutcome {
+            compacted: result.was_compacted,
+            before_tokens: result.original_token_count,
+            after_tokens: result.compacted_token_count,
+            messages_compacted: messages.len().saturating_sub(result.compacted_messages.len()),
+            reason: if result.was_compacted {
+                None
+            } else {
+                Some("Conversation is already compact.".to_owned())
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactChatOutcome {
+    pub compacted: bool,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub messages_compacted: usize,
+    pub reason: Option<String>,
 }
 
 /// True when a topic is still a stub, so generating over it loses nothing.

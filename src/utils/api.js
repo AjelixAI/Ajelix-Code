@@ -1067,6 +1067,14 @@ async function dispatch(path, init = {}) {
       files: entries.filter(entry => !entry.isDirectory).map(fileBody),
     });
   }
+  if (pathname === '/api/storage/search') {
+    const scope = query.get('scope') || '';
+    const projectId = scope.startsWith('project:') ? scope.slice('project:'.length) : (await activeProject()).id;
+    const q = (query.get('q') || '').trim();
+    if (!q) return response({ files: [] });
+    const entries = await command('fs_find_files', { projectId, query: q, limit: 100 });
+    return response({ files: entries.map(fileBody) });
+  }
   if (pathname === '/api/storage/download') {
     const path = query.get('path') || '';
     // HONOUR THE SCOPE. This always read from the active project, so any file

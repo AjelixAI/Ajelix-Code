@@ -140,9 +140,10 @@ async function stopAsking() {
       Run automatically for this project
     </button>
 
-    <p v-if="expired" class="shell-expired">
-      Request expired.
-    </p>
+    <div v-if="expired" class="shell-expired-row">
+      <p class="shell-expired">Request expired.</p>
+      <WsButton variant="ghost" size="sm" @click="chat.dismissQuestion(props.entry)">Dismiss</WsButton>
+    </div>
   </div>
 </template>
 
@@ -210,5 +211,6 @@ async function stopAsking() {
 }
 .shell-stop-asking:hover:not(:disabled) { color: var(--ws-text); }
 .shell-stop-asking:disabled { cursor: default; opacity: 0.5; text-decoration: none; }
+.shell-expired-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .shell-expired { margin: 0; font-size: var(--ws-fs-11); color: var(--ws-muted); font-style: italic; }
 </style>

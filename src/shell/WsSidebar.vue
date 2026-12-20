@@ -324,7 +324,13 @@ function isRunning(c) { return runningChatIds.value.has(chatIdOf(c)); }
 // while the user views B. Server truth (no active run) prunes via loadHistory.
 const ATTENTION_WINDOW_MS = 5 * 60 * 1000;
 const attentionChatIds = computed(() => {
-  const ids = new Set(chat.pendingQuestions.filter(q => q.chatId).map(q => q.chatId));
+  const now = Date.now();
+  const QUESTION_WINDOW_MS = 5 * 60 * 1000;
+  const ids = new Set(
+    chat.pendingQuestions
+      .filter(q => q.chatId && (!q.windowStart || (now - q.windowStart) < QUESTION_WINDOW_MS))
+      .map(q => q.chatId)
+  );
   const sentinels = chat.pendingQuestionSentinels || {};
   for (const snap of Object.values(sentinels)) {
     if (snap.chatId && Date.now() - (snap.windowStart || 0) < ATTENTION_WINDOW_MS) ids.add(snap.chatId);

@@ -160,8 +160,12 @@ impl AgentLoop {
                     let cooldown_ok = last_compacted_iteration
                         .is_none_or(|prev| state.iteration.saturating_sub(prev) >= MID_LOOP_COMPACT_COOLDOWN_TURNS);
                     if cooldown_ok && context.max_context_tokens > 0 {
+                        let trigger_pct = context.auto_compaction_percent.clamp(
+                            defaults::memory::COMPACTION_TRIGGER_MIN_PERCENT,
+                            defaults::memory::COMPACTION_TRIGGER_MAX_PERCENT,
+                        );
                         let approx_tokens = estimate_messages_tokens(&message_list);
-                        if approx_tokens > (context.max_context_tokens * 75) / 100 {
+                        if approx_tokens > (context.max_context_tokens * trigger_pct) / 100 {
                             if compact_mid_loop_checkpoint(
                                 &mut message_list,
                                 this.provider.as_ref(),

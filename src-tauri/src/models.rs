@@ -48,6 +48,18 @@ pub struct Settings {
     /// `None` (absent) defaults to `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_co_author: Option<bool>,
+    /// Context fill percentage at which auto-compaction triggers (50..=95).
+    /// `None` (absent) defaults to `90`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compaction_percent: Option<usize>,
+    /// Show a desktop notification when an agent run finishes in the background.
+    /// `None` (absent) defaults to `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_on_complete: Option<bool>,
+    /// Show a small notification dot on the app taskbar/dock icon when finished.
+    /// `None` (absent) defaults to `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_taskbar_badge: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<ProviderEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,6 +71,23 @@ pub struct Settings {
 impl Settings {
     pub fn git_co_author_enabled(&self) -> bool {
         self.git_co_author.unwrap_or(true)
+    }
+
+    pub fn auto_compaction_percent(&self) -> usize {
+        self.auto_compaction_percent
+            .unwrap_or(ajelix_agent::defaults::memory::COMPACTION_TRIGGER_PERCENT)
+            .clamp(
+                ajelix_agent::defaults::memory::COMPACTION_TRIGGER_MIN_PERCENT,
+                ajelix_agent::defaults::memory::COMPACTION_TRIGGER_MAX_PERCENT,
+            )
+    }
+
+    pub fn notify_on_complete_enabled(&self) -> bool {
+        self.notify_on_complete.unwrap_or(true)
+    }
+
+    pub fn notify_taskbar_badge_enabled(&self) -> bool {
+        self.notify_taskbar_badge.unwrap_or(true)
     }
 }
 

@@ -25,6 +25,12 @@ export const SLASH_COMMANDS = Object.freeze([
     description: 'Switch AI model for this chat',
   },
   {
+    name: 'compact',
+    args: '',
+    icon: 'window-minimize',
+    description: 'Compact conversation context now to free up tokens',
+  },
+  {
     name: 'rewind',
     args: '',
     icon: 'undo',

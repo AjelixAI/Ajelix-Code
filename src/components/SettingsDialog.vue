@@ -45,16 +45,90 @@ const SHORTCUTS = [
   { keys: '/', action: 'Slash commands' },
 ];
 
+const COMPACT_MIN = 50;
+const COMPACT_MAX = 95;
+const COMPACT_DEFAULT = 90;
+
 const activeTab = computed(() => TABS.find((t) => t.id === shell.settingsTab.value) || TABS[0]);
 const gitCoAuthor = ref(true);
 const savingCoAuthor = ref(false);
+const notifyOnComplete = ref(true);
+const notifyTaskbarBadge = ref(true);
+const savingNotify = ref(false);
+const testingNotify = ref(false);
+const autoCompactionPercent = ref(COMPACT_DEFAULT);
+const savingCompaction = ref(false);
 
-async function loadGitCoAuthor() {
+const compactionFillPct = computed(() => {
+  const pct = Math.min(COMPACT_MAX, Math.max(COMPACT_MIN, Number(autoCompactionPercent.value) || COMPACT_DEFAULT));
+  return ((pct - COMPACT_MIN) / (COMPACT_MAX - COMPACT_MIN)) * 100;
+});
+
+function clampCompaction(val) {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n)) return COMPACT_DEFAULT;
+  return Math.min(COMPACT_MAX, Math.max(COMPACT_MIN, n));
+}
+
+async function loadGeneralSettings() {
   try {
     const s = await invoke('settings_get');
     gitCoAuthor.value = s?.gitCoAuthor !== false;
+    notifyOnComplete.value = s?.notifyOnComplete !== false;
+    notifyTaskbarBadge.value = s?.notifyTaskbarBadge !== false;
+    const pct = s?.autoCompactionPercent != null
+      ? clampCompaction(s.autoCompactionPercent)
+      : COMPACT_DEFAULT;
+    autoCompactionPercent.value = pct;
+    shell.setAutoCompactionPercent?.(pct);
   } catch {
     gitCoAuthor.value = true;
+    notifyOnComplete.value = true;
+    notifyTaskbarBadge.value = true;
+    autoCompactionPercent.value = COMPACT_DEFAULT;
+  }
+}
+
+async function toggleNotifySetting(key) {
+  if (savingNotify.value) return;
+  const target = key === 'notifyOnComplete' ? notifyOnComplete : notifyTaskbarBadge;
+  const next = !target.value;
+  target.value = next;
+  savingNotify.value = true;
+  try {
+    const current = (await invoke('settings_get').catch(() => ({}))) || {};
+    await invoke('settings_save', { settings: { ...current, [key]: next } });
+  } catch {
+    target.value = !next;
+  } finally {
+    savingNotify.value = false;
+  }
+}
+
+async function sendTestNotification() {
+  if (testingNotify.value) return;
+  testingNotify.value = true;
+  try {
+    await invoke('notification_test');
+  } catch {
+    // ignore if notifications are blocked at OS level
+  } finally {
+    testingNotify.value = false;
+  }
+}
+
+async function saveAutoCompaction(val) {
+  const next = clampCompaction(val);
+  autoCompactionPercent.value = next;
+  shell.setAutoCompactionPercent?.(next);
+  savingCompaction.value = true;
+  try {
+    const current = (await invoke('settings_get').catch(() => ({}))) || {};
+    await invoke('settings_save', { settings: { ...current, autoCompactionPercent: next } });
+  } catch {
+    // keep local display; next open re-reads persisted value
+  } finally {
+    savingCompaction.value = false;
   }
 }
 
@@ -74,7 +148,7 @@ async function toggleGitCoAuthor() {
 }
 
 watch(() => shell.settingsOpen.value, (open) => {
-  if (open) void loadGitCoAuthor();
+  if (open) void loadGeneralSettings();
 }, { immediate: true });
 
 function selectTab(id) {
@@ -133,6 +207,97 @@ function setMode(mode) {
                         @click="setMode(opt.id)">
                   <span class="set-mode-title">{{ opt.label }}</span>
                   <span class="set-mode-desc">{{ opt.desc }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="set-group">
+              <div class="set-group-head">
+                <span class="set-label">Context</span>
+                <button
+                  v-if="autoCompactionPercent !== COMPACT_DEFAULT"
+                  type="button"
+                  class="set-reset-btn"
+                  :disabled="savingCompaction"
+                  @click="saveAutoCompaction(COMPACT_DEFAULT)"
+                >
+                  Reset to {{ COMPACT_DEFAULT }}%
+                </button>
+              </div>
+              <div class="set-slider-card">
+                <div class="set-slider-top">
+                  <div class="set-toggle-copy">
+                    <span class="set-mode-title">Auto-compaction threshold</span>
+                    <span class="set-mode-desc">Summarizes older turns automatically when context reaches this fill level.</span>
+                  </div>
+                  <span class="set-slider-value">{{ autoCompactionPercent }}%</span>
+                </div>
+                <input
+                  type="range"
+                  class="set-range"
+                  :min="COMPACT_MIN"
+                  :max="COMPACT_MAX"
+                  step="5"
+                  :value="autoCompactionPercent"
+                  :style="{ '--fill': compactionFillPct + '%' }"
+                  aria-label="Auto-compaction threshold percentage"
+                  @input="autoCompactionPercent = clampCompaction($event.target.value); shell.setAutoCompactionPercent?.(autoCompactionPercent)"
+                  @change="saveAutoCompaction($event.target.value)"
+                />
+                <div class="set-slider-scale" aria-hidden="true">
+                  <span>50% · Earlier</span>
+                  <span>75%</span>
+                  <span>90% · Default</span>
+                  <span>95%</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="set-group">
+              <div class="set-group-head">
+                <span class="set-label">Notifications</span>
+                <button
+                  v-if="notifyOnComplete || notifyTaskbarBadge"
+                  type="button"
+                  class="set-reset-btn"
+                  :disabled="testingNotify"
+                  @click="sendTestNotification"
+                >
+                  Test
+                </button>
+              </div>
+              <div class="set-toggle-stack">
+                <button
+                  type="button"
+                  role="switch"
+                  :aria-checked="notifyOnComplete"
+                  :disabled="savingNotify"
+                  class="set-toggle-row set-toggle-row--stacked"
+                  @click="toggleNotifySetting('notifyOnComplete')"
+                >
+                  <span class="set-toggle-copy">
+                    <span class="set-mode-title">Desktop notification</span>
+                    <span class="set-mode-desc">Show a system notification when the agent finishes in the background.</span>
+                  </span>
+                  <span class="set-switch" :class="{ active: notifyOnComplete }" aria-hidden="true">
+                    <span class="set-switch-knob" />
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="switch"
+                  :aria-checked="notifyTaskbarBadge"
+                  :disabled="savingNotify"
+                  class="set-toggle-row set-toggle-row--stacked"
+                  @click="toggleNotifySetting('notifyTaskbarBadge')"
+                >
+                  <span class="set-toggle-copy">
+                    <span class="set-mode-title">Taskbar icon badge</span>
+                    <span class="set-mode-desc">Show a notification dot on the app icon until you return to AjelixCode.</span>
+                  </span>
+                  <span class="set-switch" :class="{ active: notifyTaskbarBadge }" aria-hidden="true">
+                    <span class="set-switch-knob" />
+                  </span>
                 </button>
               </div>
             </div>
@@ -401,6 +566,20 @@ function setMode(mode) {
   transition: border-color var(--ws-dur-fast) var(--ws-ease-out), background var(--ws-dur-fast) var(--ws-ease-out);
 }
 .set-toggle-row:hover { background: var(--ws-surface-50); }
+.set-toggle-stack {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius-md);
+  overflow: hidden;
+  background: var(--ws-surface);
+}
+.set-toggle-row--stacked {
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--ws-border);
+}
+.set-toggle-row--stacked:last-child { border-bottom: 0; }
 .set-toggle-copy {
   display: flex;
   flex-direction: column;
@@ -428,6 +607,108 @@ function setMode(mode) {
   transition: transform var(--ws-dur-fast) var(--ws-ease-out);
 }
 .set-switch.active .set-switch-knob { transform: translateX(14px); }
+
+.set-reset-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ws-primary);
+  font-family: inherit;
+  font-size: var(--ws-fs-11);
+  font-weight: 500;
+  cursor: pointer;
+}
+.set-reset-btn:hover { text-decoration: underline; }
+.set-reset-btn:disabled { opacity: 0.5; cursor: default; }
+
+.set-slider-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius-md);
+  background: var(--ws-surface);
+}
+
+.set-slider-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.set-slider-value {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--ws-radius-sm);
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface-50);
+  color: var(--ws-ink);
+  font-family: var(--ws-font-mono);
+  font-size: var(--ws-fs-12);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.set-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  margin: 2px 0;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--ws-primary) 0%,
+    var(--ws-primary) var(--fill, 88.8%),
+    var(--ws-surface-100) var(--fill, 88.8%),
+    var(--ws-surface-100) 100%
+  );
+  outline: none;
+  cursor: pointer;
+}
+
+.set-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--ws-surface);
+  border: 2px solid var(--ws-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+  transition: transform var(--ws-dur-fast) ease, box-shadow var(--ws-dur-fast) ease;
+}
+
+.set-range::-webkit-slider-thumb:hover {
+  transform: scale(1.08);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--ws-primary) 16%, transparent);
+}
+
+.set-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--ws-primary) 24%, transparent);
+}
+
+.set-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--ws-surface);
+  border: 2px solid var(--ws-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+  transition: transform var(--ws-dur-fast) ease, box-shadow var(--ws-dur-fast) ease;
+}
+
+.set-slider-scale {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--ws-fs-11);
+  color: var(--ws-muted);
+  font-variant-numeric: tabular-nums;
+}
 
 @media (max-width: 640px) {
   .set-layout {

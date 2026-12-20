@@ -57,8 +57,10 @@ pub mod resilience {
 }
 
 pub mod memory {
-    /// Compact at 90% of the shared usable input budget.
+    /// Default auto-compaction threshold (% of usable input budget).
     pub const COMPACTION_TRIGGER_PERCENT: usize = 90;
+    pub const COMPACTION_TRIGGER_MIN_PERCENT: usize = 50;
+    pub const COMPACTION_TRIGGER_MAX_PERCENT: usize = 95;
     pub const PROTECTED_RECENT_MESSAGES: usize = 4;
     pub const RESERVED_TOKENS: usize = 16_384;
     pub const COMPACTION_TIMEOUT_MS: u64 = 60_000;

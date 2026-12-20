@@ -2,6 +2,7 @@
 // One composable instance created by WsAppShell and provide()'d as 'ws-shell';
 // children (TopNav, Sidebar, Rail, panels) inject it via useShell().
 import { computed, inject, ref, watch } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 import { persisted } from '../utils/persist.js';
 
 const KEY = 'ws.shell';
@@ -61,6 +62,16 @@ export function createShellState() {
   watch(theme, t => { prefs.value = { ...prefs.value, theme: t }; });
   function setTheme(t) { theme.value = t; }
 
+  // ── auto-compaction threshold (synced with native settings) ──
+  const autoCompactionPercent = ref(90);
+  function setAutoCompactionPercent(pct) {
+    const n = Math.round(Number(pct));
+    if (Number.isFinite(n)) autoCompactionPercent.value = Math.min(95, Math.max(50, n));
+  }
+  invoke('settings_get')
+    .then((s) => { if (s?.autoCompactionPercent != null) setAutoCompactionPercent(s.autoCompactionPercent); })
+    .catch(() => {});
+
   function toggleSidebar() { sidebarOpen.value = !sidebarOpen.value; }
 
   // ── global keys ──
@@ -75,6 +86,7 @@ export function createShellState() {
     dockPanel, openDock, closeDock,
     settingsOpen, settingsTab, openSettings, closeSettings,
     theme, resolvedTheme, setTheme,
+    autoCompactionPercent, setAutoCompactionPercent,
   };
 }
 

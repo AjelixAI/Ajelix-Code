@@ -24,6 +24,8 @@ pub mod image_attachments;
 pub mod mcp;
 pub mod models;
 #[cfg(feature = "desktop")]
+pub mod notifications;
+#[cfg(feature = "desktop")]
 pub mod preview;
 pub mod process;
 pub mod plugins;
@@ -79,7 +81,15 @@ pub fn run() {
     }
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(true) = event {
+                if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                    notifications::clear_badge(&webview);
+                }
+            }
+        })
         .register_uri_scheme_protocol(preview::SCHEME, |context, request| {
             let state = context.app_handle().state::<Arc<AppState>>();
             preview::serve(&state.workspace, &request)
@@ -130,8 +140,10 @@ pub fn run() {
             commands::chat_delete,
             commands::chat_checkpoints,
             commands::chat_rewind,
+            commands::chat_compact,
             commands::settings_get,
             commands::settings_save,
+            commands::notification_test,
             commands::fs_list,
             commands::fs_read,
             commands::fs_read_bytes,
@@ -148,6 +160,7 @@ pub fn run() {
             commands::fs_copy,
             commands::fs_delete,
             commands::fs_search,
+            commands::fs_find_files,
             commands::git_status,
             commands::git_status_summary,
             commands::git_switch_branch,
