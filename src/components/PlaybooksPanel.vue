@@ -81,6 +81,7 @@ function formatRunDuration(ms) {
 function runStatusLabel(status) {
   if (status === 'notified') return 'Alert sent';
   if (status === 'error') return 'Failed';
+  if (status === 'cancelled') return 'Cancelled';
   return 'Completed';
 }
 
@@ -417,8 +418,12 @@ async function play(p) {
       openRunReport(rec);
     }
     toast.add({
-      severity: rec?.status === 'error' ? 'error' : 'success',
-      summary: rec?.status === 'error' ? `${p.name} failed` : `${p.name} finished`,
+      severity: rec?.status === 'error' ? 'error' : rec?.status === 'cancelled' ? 'info' : 'success',
+      summary: rec?.status === 'error'
+        ? `${p.name} failed`
+        : rec?.status === 'cancelled'
+          ? `${p.name} stopped`
+          : `${p.name} finished`,
       detail: rec?.summary || 'Opened full run report.',
       life: 4000,
     });
@@ -430,6 +435,14 @@ async function play(p) {
       life: 5000,
     });
   }
+}
+
+async function stopPlaybook(p) {
+  const id = typeof p === 'string' ? p : p?.id;
+  if (!id) return;
+  try {
+    await invoke('playbook_run_cancel', { id });
+  } catch { /* ignore if already finished */ }
 }
 
 // Explicit interactive run: ALWAYS starts a fresh chat so an existing
@@ -614,8 +627,16 @@ async function viewPlaybook(p) {
                   :class="{ 'act-scheduled': p.schedule?.enabled }"
                   @click.stop="openSchedule(p)"
                 />
-                <WsIconButton icon="play" small :label="isPlaybookRunning(p) ? 'Playbook is running…' : 'Run playbook (isolated)'"
-                              :disabled="busy === p.name || isPlaybookRunning(p)" @click.stop="play(p)" />
+                <WsIconButton
+                  v-if="isPlaybookRunning(p)"
+                  icon="stop"
+                  small
+                  danger
+                  label="Stop running playbook"
+                  @click.stop="stopPlaybook(p)"
+                />
+                <WsIconButton v-else icon="play" small label="Run playbook (isolated)"
+                              :disabled="busy === p.name" @click.stop="play(p)" />
                 <WsIconButton v-if="sourceOf(p) === 'workspace'" icon="trash" small label="Delete playbook" danger
                               class="ws-rc-reveal" :disabled="busy === p.name" @click.stop="remove(p)" />
               </span>
@@ -653,6 +674,7 @@ async function viewPlaybook(p) {
                 <span class="ws-spin pb-row-spin" aria-label="Running" />
               </span>
               <span class="ws-rc-title ws-truncate">{{ rp.name }}</span>
+              <WsIconButton icon="stop" small danger label="Stop run" @click.stop="stopPlaybook(rp.id)" />
             </div>
             <p class="ws-rc-desc row-running">Running in background…</p>
           </div>
@@ -671,6 +693,7 @@ async function viewPlaybook(p) {
               <span class="ws-rc-title ws-truncate" :title="r.playbookName || 'Playbook'">{{ r.playbookName || 'Playbook' }}</span>
               <span v-if="r.status === 'notified'" class="ws-rc-tag ws-rc-tag--primary">Alert</span>
               <span v-else-if="r.status === 'error'" class="ws-rc-tag ws-rc-tag--err">Error</span>
+              <span v-else-if="r.status === 'cancelled'" class="ws-rc-tag">Stopped</span>
             </div>
             <p class="ws-rc-desc">{{ r.summary || r.error || runStatusLabel(r.status) }}</p>
             <div class="ws-rc-foot">
@@ -812,6 +835,7 @@ async function viewPlaybook(p) {
 .run-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--ws-success); flex: none; }
 .run-dot[data-status="notified"] { background: var(--ws-primary); }
 .run-dot[data-status="error"] { background: var(--ws-error); }
+.run-dot[data-status="cancelled"] { background: var(--ws-faint); }
 
 .row-sched {
   display: inline-flex; align-items: center; gap: 4px; padding: 0;
@@ -825,6 +849,7 @@ async function viewPlaybook(p) {
 .row-sched-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--ws-success); flex: none; }
 .row-sched-dot[data-status="notified"] { background: var(--ws-primary); }
 .row-sched-dot[data-status="error"] { background: var(--ws-error); }
+.row-sched-dot[data-status="cancelled"] { background: var(--ws-faint); }
 .row-running { color: var(--ws-primary); font-weight: 500; }
 .pb-row-spin { width: 13px; height: 13px; border-width: 1.75px; }
 .act-scheduled { color: var(--ws-primary); }

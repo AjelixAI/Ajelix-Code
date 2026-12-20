@@ -513,6 +513,7 @@ pub(crate) fn shell_command(
             c.arg("-p").arg(profile).arg("/bin/sh").arg("-c").arg(command);
             c
         };
+        refresh_path_from_environment(&mut cmd);
         crate::sandbox::scrub_environment(&mut cmd, policy);
         Ok(cmd)
     }
@@ -520,6 +521,7 @@ pub(crate) fn shell_command(
     {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(command);
+        refresh_path_from_environment(&mut cmd);
         crate::sandbox::scrub_environment(&mut cmd, policy);
         Ok(cmd)
     }
@@ -980,7 +982,35 @@ fn refresh_path_from_environment(command: &mut Command) {
 }
 
 #[cfg(not(windows))]
-fn refresh_path_from_environment(_command: &mut Command) {}
+fn refresh_path_from_environment(command: &mut Command) {
+    // GUI apps on macOS (Finder/Dock) and many Linux desktop launchers inherit a
+    // minimal `/usr/bin:/bin` PATH that misses Homebrew, cargo, pip/uv, and
+    // user-local tools. Append standard existing developer bin directories once
+    // without spawning an interactive login shell (which can hang on prompts).
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
+    let mut extras: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        extras.push(home.join(".local/bin"));
+        extras.push(home.join(".cargo/bin"));
+        extras.push(home.join("bin"));
+    }
+    extras.push(std::path::PathBuf::from("/opt/homebrew/bin"));
+    extras.push(std::path::PathBuf::from("/opt/homebrew/sbin"));
+    extras.push(std::path::PathBuf::from("/usr/local/bin"));
+    let mut changed = false;
+    for dir in extras {
+        if dir.is_dir() && !entries.iter().any(|existing| existing == &dir) {
+            entries.push(dir);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(joined) = std::env::join_paths(entries) {
+            command.env("PATH", joined);
+        }
+    }
+}
 
 #[cfg(windows)]
 pub(crate) fn hide_console_window(command: &mut Command) {

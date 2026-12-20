@@ -214,6 +214,7 @@ pub fn run() {
             commands::playbook_schedule_save,
             commands::playbook_cron_preview,
             commands::playbook_run_now,
+            commands::playbook_run_cancel,
             commands::playbook_running_list,
             commands::playbook_runs_list,
             commands::playbook_runs_clear,
@@ -276,8 +277,15 @@ pub fn run() {
     app.run(move |app_handle, event| {
         if let tauri::RunEvent::ExitRequested { api, .. } = event {
             if !flushing_exit.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let sched = app_handle
+                    .try_state::<Arc<scheduler::PlaybookScheduler>>()
+                    .map(|s| s.inner().clone());
+                let had_playbook_runs = sched.as_ref().is_some_and(|s| s.has_active_runs());
+                if let Some(ref s) = sched {
+                    s.cancel_all();
+                }
                 if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
-                    if state.engine.has_active_runs() {
+                    if state.engine.has_active_runs() || had_playbook_runs {
                         api.prevent_exit();
                         let state = state.inner().clone();
                         let handle = app_handle.clone();
@@ -289,8 +297,15 @@ pub fn run() {
                                 .engine
                                 .shutdown_and_flush(std::time::Duration::from_secs(3))
                                 .await;
+                            if let Some(s) = sched {
+                                let deadline = std::time::Instant::now()
+                                    + std::time::Duration::from_millis(750);
+                                while s.has_active_runs() && std::time::Instant::now() < deadline {
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                }
+                            }
                             if let Some(diag) = diagnostics {
-                                diag.log("info", "Flushed active agent runs before exit");
+                                diag.log("info", "Flushed active agent and playbook runs before exit");
                             }
                             handle.exit(0);
                         });

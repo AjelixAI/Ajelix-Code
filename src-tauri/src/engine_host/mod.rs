@@ -2057,6 +2057,7 @@ modify files or run mutating commands.\n",
         model_override: Option<String>,
         script_context: Option<String>,
         notify_tool: Arc<dyn AgentTool>,
+        cancel: CancellationToken,
     ) -> Result<String> {
         let root = self.workspace.project_root(project_id)?;
         let account = self
@@ -2260,14 +2261,20 @@ modify files or run mutating commands.\n",
             ajelix_agent::fs_read_set::ReadSet::new(),
         );
 
-        let cancel = CancellationToken::new();
+        let cancel_check = cancel.clone();
         let response = tokio::time::timeout(
             Duration::from_secs(300),
             agent.run(vec![AgentMessage::user(user_prompt)], context, cancel),
         )
         .await
-        .map_err(|_| error("Scheduled playbook timed out after 5 minutes."))?;
+        .map_err(|_| {
+            cancel_check.cancel();
+            error("Scheduled playbook timed out after 5 minutes.")
+        })?;
 
+        if cancel_check.is_cancelled() {
+            return Err(error("Run cancelled by user."));
+        }
         if let Some(err) = response.error_message.as_deref().filter(|e| !e.trim().is_empty()) {
             return Err(error(err.to_owned()));
         }

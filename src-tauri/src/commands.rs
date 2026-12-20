@@ -1755,6 +1755,14 @@ pub async fn playbook_run_now(
 }
 
 #[tauri::command]
+pub async fn playbook_run_cancel(
+    id: String,
+    scheduler: State<'_, Arc<crate::scheduler::PlaybookScheduler>>,
+) -> CommandResult<bool> {
+    Ok(scheduler.cancel_run(&id))
+}
+
+#[tauri::command]
 pub async fn playbook_runs_list(
     id: String,
     limit: Option<usize>,

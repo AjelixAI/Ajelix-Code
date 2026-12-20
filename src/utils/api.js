@@ -1145,7 +1145,13 @@ async function dispatch(path, init = {}) {
         try { return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }); }
         catch { return iso || ''; }
       };
-      const statusLabel = rec.status === 'notified' ? 'Alert sent' : rec.status === 'error' ? 'Failed' : 'Completed';
+      const statusLabel = rec.status === 'notified'
+        ? 'Alert sent'
+        : rec.status === 'error'
+          ? 'Failed'
+          : rec.status === 'cancelled'
+            ? 'Cancelled'
+            : 'Completed';
       const lines = [
         `# ${rec.playbookName || 'Playbook Run'}`,
         '',
