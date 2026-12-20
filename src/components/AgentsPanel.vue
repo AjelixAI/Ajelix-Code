@@ -15,7 +15,7 @@ import { useToast } from '../ui/toast.js';
 import { useChatStore } from '../stores/chat.js';
 import { api } from '../utils/api.js';
 import { usePanelFeed } from '../composables/usePanelFeed.js';
-import { WsChip, WsDialog, WsIcon, WsIconButton } from '../ui/index.js';
+import { WsDialog, WsIcon, WsIconButton } from '../ui/index.js';
 import WsPanel from '../panels/WsPanel.vue';
 import WsPanelEmpty from '../panels/WsPanelEmpty.vue';
 import AgentEditorDialog from './AgentEditorDialog.vue';
@@ -94,6 +94,13 @@ function rowTitle(a) {
   return parts.join(' — ');
 }
 
+function modelLabelOf(modelId) {
+  const id = String(modelId || '').trim();
+  if (!id) return 'Default model';
+  const match = (chat.modelCatalog || []).find(m => m.id === id);
+  return match?.displayName || match?.name || id;
+}
+
 function switchToAgent(a) {
   if (chat.isStreaming) {
     toast.add({ severity: 'info', summary: 'Chat is busy', detail: 'Wait for the current run to finish before switching agents.', life: 3000 });
@@ -135,6 +142,7 @@ function startFromTemplate(o) {
 
 <template>
   <WsPanel v-model:open="open" panel-id="agents" title="Agents" :count="agents.length || null"
+           hint="Focused assistants with their own instructions, model, tools, and skills. Click any agent to use it in the current chat."
            :busy="loading" :error="error" @retry="load" :width="272">
     <template #search>
       <input v-model="query" type="text" placeholder="Search agents" aria-label="Search agents"
@@ -149,47 +157,36 @@ function startFromTemplate(o) {
     <WsPanelEmpty v-else-if="!filteredRows.length" icon="users" label="No agents yet"
                   hint="Build focused assistants — their own model, tools and instructions."
                   cta-label="Create agent" cta-variant="primary" @cta="openCreate" />
-    <template v-else>
-      <!-- Your agents — click the ROW to select it for this chat. The selected
-           state IS the row: tint + primary icon + Active chip. Manage (edit)
-           lives behind the quiet pencil on hover. No Switch: it mirrored the
-           same fact as the row state and read as enabled/disabled. -->
-      <div class="section-label">Your agents</div>
-      <ul class="rows">
-        <li v-for="a in filteredRows" :key="a.key" class="row-item">
-          <div class="row-main" :class="{ active: a.key === chat.activeAgent }" role="button" tabindex="0"
-               :aria-label="`Select agent ${a.displayName || a.key}`"
-               :aria-current="a.key === chat.activeAgent ? 'true' : undefined"
-               :title="rowTitle(a)"
-               @click="switchToAgent(a)" @keydown.enter="switchToAgent(a)" @keydown.space.prevent="switchToAgent(a)">
-            <span class="row-leading">
-              <WsIcon name="users" :size="14" :class="a.key === chat.activeAgent ? 'led-on' : 'led-off'" />
-            </span>
-            <span class="row-body">
-              <span class="row-title-row">
-                <span class="row-title ws-truncate">{{ a.displayName || a.key }}</span>
-                <WsChip v-if="a.key === chat.activeAgent" title="Active in this chat" class="state-chip state-on">Active</WsChip>
-                <WsChip v-if="a.enabled === false" title="Disabled — cannot run" class="state-chip state-off">Disabled</WsChip>
-              </span>
-              <span v-if="a.description" class="row-desc ws-truncate" :title="a.description">{{ a.description }}</span>
-              <!-- Owner: editing is restricted to the creator (and workspace
-                   admins), so a colleague's row must say WHOSE it is — otherwise
-                   it looks editable and the refusal arrives as a surprise. -->
-              <span v-if="a.ownerName || a.ownerEmail" class="row-desc ws-truncate"
-                    :title="a.ownerEmail || a.ownerName">
-                by {{ a.ownerName || a.ownerEmail }}
-              </span>
-            </span>
-            <!-- Edit: quiet pencil on hover (management is one click away,
-                 not the row's primary action). Only on agents this user owns:
-                 the server refuses the rest, so offering it would be a lie. -->
-            <WsIconButton v-if="a.canEdit !== false" icon="pencil" label="Edit agent" small
-                          class="row-act act-reveal" :disabled="busy === a.key"
-                          @click.stop="openEdit(a)" />
+    <ul v-else class="ws-rc-list">
+      <li v-for="a in filteredRows" :key="a.key" class="ws-rc-card"
+          :class="{ 'ws-rc-card--active': a.key === chat.activeAgent }">
+        <div class="ws-rc-main row-main" :class="{ 'row-off': a.enabled === false }"
+             role="button" tabindex="0"
+             :aria-label="`Select agent ${a.displayName || a.key}`"
+             :aria-current="a.key === chat.activeAgent ? 'true' : undefined"
+             :title="rowTitle(a)"
+             @click="switchToAgent(a)" @keydown.enter="switchToAgent(a)" @keydown.space.prevent="switchToAgent(a)">
+          <div class="ws-rc-top">
+            <WsIcon name="users" :size="14" :class="a.key === chat.activeAgent ? 'led-on' : 'led-off'" class="ws-rc-icon" />
+            <span class="ws-rc-title ws-truncate" :title="a.displayName || a.key">{{ a.displayName || a.key }}</span>
+            <span v-if="a.key === chat.activeAgent" title="Active in this chat" class="ws-rc-tag ws-rc-tag--primary">Active</span>
+            <span v-else-if="a.enabled === false" title="Disabled — cannot run" class="ws-rc-tag">Disabled</span>
           </div>
-        </li>
-      </ul>
-    </template>
+          <p v-if="a.description" class="ws-rc-desc" :title="a.description">{{ a.description }}</p>
+          <div class="ws-rc-foot">
+            <span class="ws-rc-meta ws-truncate" :title="a.ownerEmail || a.ownerName || modelLabelOf(a.model)">
+              <template v-if="a.ownerName || a.ownerEmail">by {{ a.ownerName || a.ownerEmail }}</template>
+              <template v-else>{{ modelLabelOf(a.model) }}</template>
+            </span>
+            <span v-if="a.canEdit !== false" class="ws-rc-actions">
+              <WsIconButton icon="pencil" label="Edit agent" small
+                            class="ws-rc-reveal" :disabled="busy === a.key"
+                            @click.stop="openEdit(a)" />
+            </span>
+          </div>
+        </div>
+      </li>
+    </ul>
   </WsPanel>
 
   <!-- New agent: template gallery — official agents as CARDS (clone into
@@ -227,39 +224,8 @@ function startFromTemplate(o) {
 </template>
 
 <style scoped>
-/* Rows: WsRow anatomy inlined (multi-line rows), token measures. */
-.section-label {
-  padding: 10px 16px 4px;
-  font-size: var(--ws-fs-11); font-weight: 600; color: var(--ws-muted);
-  text-transform: uppercase; letter-spacing: .05em;
-}
-.rows { list-style: none; margin: 0; padding: 2px 8px 12px; display: flex; flex-direction: column; gap: 2px; }
-.row-item { border-radius: var(--ws-radius-md); }
-.row-main {
-  display: flex; align-items: flex-start; gap: 10px;
-  min-height: 38px; padding: 6px 8px;
-  border-radius: var(--ws-radius-md); cursor: pointer;
-  color: var(--ws-muted); text-align: left; width: 100%;
-  transition: background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease;
-}
-.row-main:hover, .row-main:focus-visible { background: var(--ws-surface-50); color: var(--ws-ink); }
-.row-main.active, .row-main.active:hover { background: color-mix(in srgb, var(--ws-primary-light) 55%, transparent); }
-.row-main:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: -2px; }
-.row-leading { flex: none; padding-top: 2px; display: inline-grid; place-items: center; }
 .led-on { color: var(--ws-primary); }
 .led-off { color: var(--ws-muted); }
-.row-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.row-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.row-title { font-size: var(--ws-fs-13); font-weight: 500; color: var(--ws-ink); min-width: 0; }
-.state-chip { flex: none; font-family: var(--ws-font-ui); }
-.state-on { color: var(--ws-primary); background: color-mix(in srgb, var(--ws-primary-light) 70%, transparent); }
-.state-off { color: var(--ws-muted); background: var(--ws-surface-100); }
-.row-desc { font-size: var(--ws-fs-12); color: var(--ws-muted); }
-.row-act { flex: none; }
-@media (hover: hover) {
-  .act-reveal { opacity: 0; }
-  .row-item:hover .act-reveal, .row-item:focus-within .act-reveal { opacity: 1; }
-}
 
 .panel-search {
   width: 100%; background: none; border: 0; outline: none;

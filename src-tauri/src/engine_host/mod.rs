@@ -184,6 +184,9 @@ pub struct EngineHost {
     /// their child chat views just like top-level chats.
     #[cfg(feature = "desktop")]
     app: Arc<std::sync::OnceLock<AppHandle>>,
+    /// Hook invoked when the agent creates/updates/deletes a playbook via `PlaybookTool`
+    /// so the UI refreshes immediately and the cron scheduler re-reads schedules.
+    on_playbooks_changed: Arc<std::sync::OnceLock<Arc<dyn Fn(Option<&str>) + Send + Sync>>>,
 }
 
 impl EngineHost {
@@ -212,8 +215,18 @@ impl EngineHost {
             lsp: crate::lsp::LspManager::new(),
             #[cfg(feature = "desktop")]
             app: Arc::new(std::sync::OnceLock::new()),
+            on_playbooks_changed: Arc::new(std::sync::OnceLock::new()),
         };
         engine
+    }
+
+    /// Register a callback invoked whenever `PlaybookTool` creates, updates,
+    /// or deletes a playbook (wakes the cron scheduler & notifies the UI).
+    pub fn set_playbooks_changed_hook<F>(&self, hook: F)
+    where
+        F: Fn(Option<&str>) + Send + Sync + 'static,
+    {
+        let _ = self.on_playbooks_changed.set(Arc::new(hook));
     }
 
     /// Start the supervisor that consumes job completions.
@@ -1287,15 +1300,18 @@ impl EngineHost {
                 disabled_plugins: self.products.disabled_plugin_names(),
             }));
         }
-        if self
+        let has_playbooks = self
             .products
             .playbooks()
             .map(|list| !list.is_empty())
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        if !as_subagent || has_playbooks {
             registry.register(Arc::new(PlaybookTool {
                 products: self.products.clone(),
                 allowed: definition.playbook_ids.clone(),
+                project_id: project_id.to_owned(),
+                allow_mutations: !as_subagent,
+                on_changed: self.on_playbooks_changed.get().cloned(),
             }));
         }
         if !as_subagent {
@@ -2026,6 +2042,236 @@ modify files or run mutating commands.\n",
                 Some("Conversation is already compact.".to_owned())
             },
         })
+    }
+
+    /// Run a playbook headlessly in the background for the cron scheduler
+    /// without creating a sidebar chat. Inherits the bound project's tools
+    /// and permissions, and registers `notify_user` so the agent can alert
+    /// the user only when something significant happens.
+    #[cfg(feature = "desktop")]
+    pub async fn run_scheduled_playbook(
+        &self,
+        playbook: &crate::models::Playbook,
+        project_id: &str,
+        agent_id: Option<String>,
+        model_override: Option<String>,
+        script_context: Option<String>,
+        notify_tool: Arc<dyn AgentTool>,
+    ) -> Result<String> {
+        let root = self.workspace.project_root(project_id)?;
+        let account = self
+            .auth
+            .status()
+            .await
+            .ok()
+            .and_then(|s| s.account)
+            .unwrap_or_else(|| Account {
+                subject: "local-provider".to_owned(),
+                email: None,
+                name: None,
+                org: None,
+                tenant_id: None,
+            });
+
+        let requested_agent = agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let all_agents = self.products.agents().unwrap_or_default();
+        let definition = if let Some(req) = requested_agent {
+            all_agents
+                .into_iter()
+                .find(|a| a.id.eq_ignore_ascii_case(req) || a.name.eq_ignore_ascii_case(req))
+        } else {
+            all_agents.into_iter().find(|a| {
+                a.id.eq_ignore_ascii_case("general-agent")
+                    || a.id.eq_ignore_ascii_case("general")
+                    || a.name.eq_ignore_ascii_case("general agent")
+            })
+        }
+        .unwrap_or_else(|| AgentDefinition {
+            id: requested_agent.unwrap_or("general").to_owned(),
+            name: "General agent".to_owned(),
+            description: String::new(),
+            instructions: String::new(),
+            model: None,
+            tools: None,
+            disabled_tools: Vec::new(),
+            enabled: true,
+            skill_ids: Vec::new(),
+            plugin_ids: Vec::new(),
+            playbook_ids: Vec::new(),
+            mcp_ids: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            extra: Default::default(),
+        });
+
+        let model = model_override
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| definition.model.clone().filter(|m| !m.trim().is_empty()))
+            .or_else(|| self.storage.load_settings().ok().and_then(|s| s.default_model))
+            .unwrap_or_else(|| "ajelix-amber".to_owned());
+
+        let (provider_settings, is_byok) =
+            crate::provider_config::resolve_provider_settings(&self.storage, &self.auth, &model)
+                .await?;
+        let upstream_model = if provider_settings.model.trim().is_empty() {
+            model.clone()
+        } else {
+            provider_settings.model.clone()
+        };
+
+        let ephemeral_chat_id = Uuid::new_v4();
+        let chat_id_str = ephemeral_chat_id.to_string();
+        let registry = ToolRegistry::new();
+        self.build_tools(
+            &registry,
+            project_id,
+            &chat_id_str,
+            &definition,
+            &model,
+            &provider_settings,
+            &account,
+            true,
+        );
+        let _ = self.register_mcp_tools(&registry, &definition).await;
+        registry.register(notify_tool);
+
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("User-Agent".into(), crate::auth::USER_AGENT.into());
+        let auth = self.auth.clone();
+        let rejected = provider_settings.access_token.clone();
+        let on_unauthorized: ajelix_agent::provider::UnauthorizedHandler =
+            std::sync::Arc::new(move || {
+                let auth = auth.clone();
+                let rejected = rejected.clone();
+                Box::pin(async move {
+                    auth.access_token_for_retry(&rejected)
+                        .await
+                        .map_err(|error| {
+                            ajelix_agent::AgentError::new(
+                                ajelix_agent::ErrorKind::Provider,
+                                error.to_string(),
+                            )
+                        })
+                })
+            });
+        let request_transform: ajelix_agent::provider::RequestTransform =
+            if is_byok && supports_vllm_chat_template_kwargs(&provider_settings.base_url) {
+                Arc::new(apply_byok_request_transform)
+            } else {
+                Arc::new(ajelix_agent::provider::apply_prompt_cache_hints)
+            };
+        let config = ProviderConfig {
+            base_url: provider_settings.base_url,
+            api_key: provider_settings.access_token,
+            default_model: upstream_model.clone(),
+            vision_model: upstream_model.clone(),
+            custom_headers: headers,
+            supports_reasoning: true,
+            on_unauthorized: if is_byok { None } else { Some(on_unauthorized) },
+            request_transform: Some(request_transform),
+            ..ProviderConfig::default()
+        };
+        let provider = Arc::new(OpenAiCompatibleProvider::new(config, registry.clone()));
+        let executor = Arc::new(ToolExecutor::new(registry.clone()));
+        let agent_loop = AgentLoop::new(provider.clone(), registry.clone(), executor);
+
+        let workspace_instructions = self.products.workspace().instructions;
+        let mut system_prompt = build_system_prompt(&root, &definition, &workspace_instructions);
+        let skills_section = build_skills_prompt_section(&self.products, &definition);
+        if !skills_section.is_empty() {
+            system_prompt.push('\n');
+            system_prompt.push_str(&skills_section);
+        }
+        system_prompt.push_str(
+            "\n\nSCHEDULED PLAYBOOK RUN (unattended background task):\n\
+             - Execute the playbook instructions thoroughly and concisely using your tools.\n\
+             - Do NOT ask clarifying questions — make reasonable autonomous decisions.\n\
+             - Call the `notify_user` tool ONLY if you discover something significant, urgent, or actionable that the user should be alerted about.\n\
+             - End with a brief 1–3 sentence summary of what you checked and found.",
+        );
+
+        let mut allowed_tools = agent_tool_policy(&definition, &registry);
+        if let Some(ref mut set) = allowed_tools {
+            set.insert("notify_user".to_owned());
+        }
+
+        let mut user_prompt = format!(
+            "Run the scheduled playbook \"{}\" now.\n\n## Playbook Instructions\n{}",
+            playbook.name, playbook.content
+        );
+        if let Some(ctx) = script_context.filter(|s| !s.trim().is_empty()) {
+            user_prompt.push_str(&format!("\n\n## Pre-check Script Output\n```\n{ctx}\n```"));
+        }
+
+        let store = Arc::new(ajelix_agent::memory::InMemoryMessageStore::new(
+            ajelix_agent::tokenizer::Tokenizer::default(),
+        ));
+        let resilience = Arc::new(pipeline_with_circuit(ProviderCircuitBreakerRegistry::new(
+            ResilienceOptions::default(),
+        )));
+        let agent = Agent::new(
+            AgentConfig {
+                id: Some(format!("scheduled:{}", playbook.id)),
+                name: playbook.name.clone(),
+                description: Some(playbook.description.clone()),
+                default_model: Some(upstream_model.clone()),
+                system_prompt,
+                allowed_tools,
+                on_loop_complete: None,
+            },
+            agent_loop,
+            store,
+            Vec::new(),
+            registry,
+            None,
+            Some(resilience),
+            AgentMiddlewarePipeline::default(),
+        );
+
+        let reported_window = crate::provider_config::resolve_model_context_window(
+            &self.storage,
+            &self.auth,
+            &model,
+            &upstream_model,
+        )
+        .await
+        .unwrap_or_else(|| {
+            ajelix_agent::defaults::model_context_windows::resolve(Some(&upstream_model))
+        });
+
+        let project_uuid = Uuid::parse_str(project_id).unwrap_or_else(|_| Uuid::nil());
+        let mut context = AgentRunContext {
+            user_id: account.subject,
+            org_id: account.org.unwrap_or_default(),
+            chat_id: ephemeral_chat_id,
+            project_id: project_uuid,
+            model: upstream_model,
+            max_context_tokens: reported_window,
+            // CRITICAL: `OpenAiCompatibleProvider` only sends `tools` when
+            // `current_agent_id` is `Some(non-empty)`.
+            current_agent_id: Some(definition.id.clone()),
+            ..AgentRunContext::default()
+        };
+        context.state.set(
+            ajelix_agent::fs_read_set::READ_SET_KEY,
+            ajelix_agent::fs_read_set::ReadSet::new(),
+        );
+
+        let cancel = CancellationToken::new();
+        let response = tokio::time::timeout(
+            Duration::from_secs(300),
+            agent.run(vec![AgentMessage::user(user_prompt)], context, cancel),
+        )
+        .await
+        .map_err(|_| error("Scheduled playbook timed out after 5 minutes."))?;
+
+        if let Some(err) = response.error_message.as_deref().filter(|e| !e.trim().is_empty()) {
+            return Err(error(err.to_owned()));
+        }
+        Ok(response.content.trim().to_owned())
     }
 }
 

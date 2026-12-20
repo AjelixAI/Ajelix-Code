@@ -3,6 +3,7 @@
 // children (TopNav, Sidebar, Rail, panels) inject it via useShell().
 import { computed, inject, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { persisted } from '../utils/persist.js';
 
 const KEY = 'ws.shell';
@@ -72,6 +73,17 @@ export function createShellState() {
     .then((s) => { if (s?.autoCompactionPercent != null) setAutoCompactionPercent(s.autoCompactionPercent); })
     .catch(() => {});
 
+  // ── live running scheduled playbooks (shared by WsRail + PlaybooksPanel) ──
+  const runningPlaybookIds = ref([]);
+  invoke('playbook_running_list')
+    .then((ids) => { if (Array.isArray(ids)) runningPlaybookIds.value = ids; })
+    .catch(() => {});
+  listen('playbook-run-state', ({ payload }) => {
+    if (Array.isArray(payload?.runningIds)) {
+      runningPlaybookIds.value = payload.runningIds;
+    }
+  }).catch(() => {});
+
   function toggleSidebar() { sidebarOpen.value = !sidebarOpen.value; }
 
   // ── global keys ──
@@ -87,6 +99,7 @@ export function createShellState() {
     settingsOpen, settingsTab, openSettings, closeSettings,
     theme, resolvedTheme, setTheme,
     autoCompactionPercent, setAutoCompactionPercent,
+    runningPlaybookIds,
   };
 }
 

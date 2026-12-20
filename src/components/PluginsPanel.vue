@@ -362,15 +362,15 @@ function skillCountLabel(n) { return n === 1 ? '1 skill' : `${n} skills`; }
       <WsIconButton icon="plus" label="Install plugin folder" :disabled="!!busy" @click="install" />
     </template>
 
-    <!-- Edge-to-edge underline tabs matching AgentEditorDialog's tab language. -->
-    <div class="tabs" role="tablist">
-      <button type="button" role="tab" class="tab" :class="{ on: tab === 'store' }"
+    <!-- Edge-to-edge underline tabs shared across tabbed dock panels. -->
+    <div class="ws-panel-tabs" role="tablist">
+      <button type="button" role="tab" class="ws-panel-tab" :class="{ on: tab === 'store' }"
               :aria-selected="tab === 'store' ? 'true' : 'false'" @click="tab = 'store'">
         Store
       </button>
-      <button type="button" role="tab" class="tab" :class="{ on: tab === 'installed' }"
+      <button type="button" role="tab" class="ws-panel-tab" :class="{ on: tab === 'installed' }"
               :aria-selected="tab === 'installed' ? 'true' : 'false'" @click="tab = 'installed'">
-        Installed<span v-if="plugins.length" class="tab-count">{{ plugins.length }}</span>
+        Installed<span v-if="plugins.length" class="ws-panel-tab-count">{{ plugins.length }}</span>
       </button>
     </div>
 
@@ -393,36 +393,38 @@ function skillCountLabel(n) { return n === 1 ? '1 skill' : `${n} skills`; }
       <WsPanelEmpty v-else-if="!catalog.length" icon="box" label="The store is empty"
                     hint="No plugins are published yet. You can still install one from a folder." />
       <template v-else>
-        <ul class="plugin-list">
-          <li v-for="entry in filteredCatalog" :key="entry.name" class="plugin-card">
-            <div class="card-top">
-              <WsIcon name="box" :size="14" :class="isInstalled(entry) ? 'led-on' : 'led-muted'" class="card-icon" />
-              <span class="card-title ws-truncate" :title="entry.displayName || entry.name">
-                {{ entry.displayName || entry.name }}
-              </span>
-              <span v-if="entry.version" class="ver-tag">{{ entry.version }}</span>
-            </div>
-            <p v-if="entry.description" class="card-desc" :title="entry.description">
-              {{ entry.description }}
-            </p>
-            <div class="card-foot">
-              <span class="card-meta ws-truncate" :title="entry.author || entry.category || ''">
-                {{ entry.author || entry.category || '' }}
-              </span>
-              <WsButton v-if="hasUpdate(entry)" type="button" variant="secondary" size="sm"
-                        class="install-btn" :disabled="!!busy"
-                        @click.stop="installFromCatalog(entry)">
-                {{ busy === entry.name ? 'Updating…' : 'Update' }}
-              </WsButton>
-              <WsButton v-else-if="isInstalled(entry)" type="button" variant="secondary" size="sm"
-                        class="install-btn install-btn-quiet" disabled>
-                Installed
-              </WsButton>
-              <WsButton v-else type="button" variant="primary" size="sm"
-                        class="install-btn" :disabled="!!busy"
-                        @click.stop="installFromCatalog(entry)">
-                {{ busy === entry.name ? 'Installing…' : 'Install' }}
-              </WsButton>
+        <ul class="ws-rc-list">
+          <li v-for="entry in filteredCatalog" :key="entry.name" class="ws-rc-card">
+            <div class="ws-rc-main ws-rc-static">
+              <div class="ws-rc-top">
+                <WsIcon name="box" :size="14" :class="isInstalled(entry) ? 'led-on' : 'led-muted'" class="ws-rc-icon" />
+                <span class="ws-rc-title ws-truncate" :title="entry.displayName || entry.name">
+                  {{ entry.displayName || entry.name }}
+                </span>
+                <span v-if="entry.version" class="ws-rc-tag ws-rc-tag--mono">{{ entry.version }}</span>
+              </div>
+              <p v-if="entry.description" class="ws-rc-desc" :title="entry.description">
+                {{ entry.description }}
+              </p>
+              <div class="ws-rc-foot">
+                <span class="ws-rc-meta ws-truncate" :title="entry.author || entry.category || ''">
+                  {{ entry.author || entry.category || '' }}
+                </span>
+                <WsButton v-if="hasUpdate(entry)" type="button" variant="secondary" size="sm"
+                          class="install-btn" :disabled="!!busy"
+                          @click.stop="installFromCatalog(entry)">
+                  {{ busy === entry.name ? 'Updating…' : 'Update' }}
+                </WsButton>
+                <WsButton v-else-if="isInstalled(entry)" type="button" variant="secondary" size="sm"
+                          class="install-btn install-btn-quiet" disabled>
+                  Installed
+                </WsButton>
+                <WsButton v-else type="button" variant="primary" size="sm"
+                          class="install-btn" :disabled="!!busy"
+                          @click.stop="installFromCatalog(entry)">
+                  {{ busy === entry.name ? 'Installing…' : 'Install' }}
+                </WsButton>
+              </div>
             </div>
           </li>
         </ul>
@@ -437,37 +439,39 @@ function skillCountLabel(n) { return n === 1 ? '1 skill' : `${n} skills`; }
                     hint="Pick one from the Store tab, or install a plugin folder you have locally."
                     cta-label="Install from folder…" cta-variant="primary" @cta="install" />
       <template v-else>
-        <ul class="plugin-list">
-          <li v-for="p in filtered" :key="p.id" class="plugin-card plugin-card--installed"
-              :class="{ 'plugin-card--open': expanded === p.id }">
-            <div class="row-main" :class="{ 'row-off': p.enabled === false }" role="button" tabindex="0"
+        <ul class="ws-rc-list">
+          <li v-for="p in filtered" :key="p.id" class="ws-rc-card"
+              :class="{ 'ws-rc-card--active': expanded === p.id }">
+            <div class="ws-rc-main row-main" :class="{ 'row-off': p.enabled === false }" role="button" tabindex="0"
                  :aria-expanded="expanded === p.id ? 'true' : 'false'"
                  :aria-label="`${expanded === p.id ? 'Collapse' : 'Show'} skills from ${p.name}`"
                  @click="toggle(p.id)"
                  @keydown.enter="toggle(p.id)" @keydown.space.prevent="toggle(p.id)">
-              <div class="card-top">
-                <WsIcon name="box" :size="14" :class="p.enabled === false ? 'led-muted' : 'led-on'" class="card-icon" />
-                <span class="card-title ws-truncate" :title="p.name">{{ p.name }}</span>
-                <span v-if="p.version" class="ver-tag">{{ p.version }}</span>
+              <div class="ws-rc-top">
+                <WsIcon name="box" :size="14" :class="p.enabled === false ? 'led-muted' : 'led-on'" class="ws-rc-icon" />
+                <span class="ws-rc-title ws-truncate" :title="p.name">{{ p.name }}</span>
+                <span v-if="p.version" class="ws-rc-tag ws-rc-tag--mono">{{ p.version }}</span>
                 <Switch :modelValue="p.enabled !== false" class="row-switch"
                         :title="p.enabled === false ? 'Enable — its skills become available to agents' : 'Disable — its skills are hidden, nothing is deleted'"
                         :aria-label="`${p.enabled === false ? 'Enable' : 'Disable'} ${p.name}`"
                         :disabled="busy === p.id" @click.stop
                         @update:modelValue="setEnabled(p)" />
               </div>
-              <p v-if="p.description" class="card-desc" :title="p.description">
+              <p v-if="p.description" class="ws-rc-desc" :title="p.description">
                 {{ p.description }}
               </p>
-              <div class="card-foot card-foot--installed">
-                <span class="card-stats">
+              <div class="ws-rc-foot">
+                <span class="ws-rc-meta">
                   <WsIcon name="chevron-right" :size="11" class="ws-chev card-chev"
                           :data-open="String(expanded === p.id)" />
                   <span class="ws-truncate">
                     {{ skillCountLabel(p.skillIds?.length || 0) }}<template v-if="p.license"> · {{ p.license }}</template>
                   </span>
                 </span>
-                <WsIconButton icon="trash" label="Remove plugin" small danger class="act-reveal"
-                              :disabled="busy === p.id" @click.stop="remove(p)" />
+                <span class="ws-rc-actions">
+                  <WsIconButton icon="trash" label="Remove plugin" small danger class="ws-rc-reveal"
+                                :disabled="busy === p.id" @click.stop="remove(p)" />
+                </span>
               </div>
               <p v-if="showSource && (p.source || p.hash)" class="card-source ws-truncate" :title="p.source">
                 {{ p.source }}<template v-if="p.hash"> · {{ shortHash(p.hash) }}</template>
@@ -504,42 +508,12 @@ function skillCountLabel(n) { return n === 1 ? '1 skill' : `${n} skills`; }
 </template>
 
 <style scoped>
-/* Tabs: edge-to-edge underline bar matching AgentEditorDialog (2px primary
-   indicator, hairline bottom, WsPanel count pill). */
-.tabs {
-  display: flex; gap: 2px;
-  margin: -8px -8px 10px;
-  padding: 0 8px;
-  border-bottom: 1px solid var(--ws-border);
-}
-.tab {
-  position: relative; flex: 1;
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  border: 0; background: none; cursor: pointer;
-  padding: 9px 10px;
-  font-size: var(--ws-fs-12); font-weight: 600; line-height: 1;
-  font-family: var(--ws-font-ui); color: var(--ws-muted);
-  transition: color var(--ws-dur-fast) ease;
-}
-.tab:hover { color: var(--ws-ink); }
-.tab.on { color: var(--ws-ink); }
-.tab.on::after {
-  content: ''; position: absolute; left: 8px; right: 8px; bottom: -1px;
-  height: 2px; border-radius: 2px 2px 0 0; background: var(--ws-primary);
-}
-.tab-count {
-  padding: 0 6px; border-radius: 999px;
-  background: var(--ws-surface-100); color: var(--ws-muted);
-  font-size: var(--ws-fs-11); font-weight: 500; line-height: 16px;
-  font-variant-numeric: tabular-nums;
-}
-
 /* Store loading skeletons: mirrors WsPanel ghost pulse rhythm. */
-.store-skeletons { display: flex; flex-direction: column; gap: 6px; padding: 2px 0; }
+.store-skeletons { display: flex; flex-direction: column; gap: 2px; padding: 2px 0; }
 .skeleton-card {
   display: flex; flex-direction: column; gap: 6px;
-  padding: 10px 12px;
-  border: 1px solid var(--ws-border); border-radius: var(--ws-radius-lg);
+  padding: 9px 10px;
+  border-radius: var(--ws-radius-md);
   animation: pluginSkelPulse 2.2s ease-in-out calc(var(--i) * .18s) infinite;
 }
 .skel-bar { display: block; height: 8px; border-radius: 999px; background: var(--ws-surface-100); }
@@ -566,96 +540,23 @@ function skillCountLabel(n) { return n === 1 ? '1 skill' : `${n} skills`; }
 }
 .store-retry:hover { background: color-mix(in srgb, var(--ws-error) 10%, transparent); }
 
-/* Unified plugin cards (Store + Installed) using full dock width cleanly. */
-.plugin-list {
-  list-style: none; margin: 0; padding: 2px 0 6px;
-  display: flex; flex-direction: column; gap: 6px;
-}
-.plugin-card {
-  display: flex; flex-direction: column; gap: 6px;
-  padding: 10px 12px;
-  border: 1px solid var(--ws-border); border-radius: var(--ws-radius-lg);
-  background: var(--ws-surface);
-  transition: border-color var(--ws-dur-fast) ease, background var(--ws-dur-fast) ease;
-}
-.plugin-card:not(.plugin-card--installed):hover {
-  border-color: color-mix(in srgb, var(--ws-primary) 35%, var(--ws-border));
-  background: var(--ws-surface-50);
-}
-.plugin-card--installed { padding: 0; gap: 0; overflow: hidden; }
-.plugin-card--open {
-  border-color: color-mix(in srgb, var(--ws-primary) 30%, var(--ws-border));
-}
-
-.row-main {
-  display: flex; flex-direction: column; gap: 6px;
-  padding: 10px 12px; width: 100%;
-  text-align: left; cursor: pointer;
-  transition: background var(--ws-dur-fast) ease;
-}
-.row-main:hover { background: var(--ws-surface-50); }
-.row-main:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: -2px; }
-.row-off .card-icon,
-.row-off .card-title,
-.row-off .ver-tag,
-.row-off .card-desc,
-.row-off .card-stats,
-.row-off .card-source { opacity: .55; }
-
-.card-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.card-icon { flex: none; }
 .led-on { color: var(--ws-primary); }
 .led-muted { color: var(--ws-muted); }
-.card-title {
-  flex: 1; min-width: 0;
-  font-size: var(--ws-fs-13); font-weight: 600; color: var(--ws-ink);
-  line-height: 1.3;
-}
-.ver-tag {
-  flex: none;
-  padding: 1px 6px; border-radius: var(--ws-radius-sm);
-  background: var(--ws-surface-100); color: var(--ws-muted);
-  font: 400 var(--ws-fs-11)/1.4 var(--ws-font-mono);
-  font-variant-numeric: tabular-nums;
-}
 .row-switch { flex: none; margin-left: 2px; }
-
-.card-desc {
-  margin: 0;
-  font-size: var(--ws-fs-12); color: var(--ws-muted); line-height: 1.45;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.card-foot {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding-top: 2px; min-width: 0;
-}
-.card-foot--installed { min-height: 24px; padding-top: 0; }
-.card-meta {
-  flex: 1; min-width: 0;
-  font-size: var(--ws-fs-12); color: var(--ws-faint);
-}
-.card-stats {
-  flex: 1; min-width: 0;
-  display: inline-flex; align-items: center; gap: 5px;
-  font-size: var(--ws-fs-12); color: var(--ws-muted);
-  font-variant-numeric: tabular-nums;
-}
 .card-chev { flex: none; color: var(--ws-faint); }
 .card-source {
-  margin: 0; padding-top: 2px;
+  margin: 0; padding: 2px 0 0 21px;
   font-size: var(--ws-fs-11); font-family: var(--ws-font-mono);
   color: var(--ws-faint);
 }
 .install-btn { flex: none; }
 .install-btn-quiet { color: var(--ws-muted); }
 
-/* Expanded skills drawer inside an installed plugin card. */
+/* Expanded skills tree inside an installed plugin row (native left hairline). */
 .skill-drawer {
-  border-top: 1px solid var(--ws-border);
-  background: var(--ws-bg);
-  padding: 6px;
+  margin: 0 8px 6px 17px;
+  padding: 2px 0 2px 8px;
+  border-left: 1px solid var(--ws-border);
 }
 .skill-list {
   list-style: none; margin: 0; padding: 0;
@@ -704,11 +605,6 @@ function skillCountLabel(n) { return n === 1 ? '1 skill' : `${n} skills`; }
   color: var(--ws-muted); font-size: var(--ws-fs-12); font-family: var(--ws-font-ui);
 }
 .foot-link:hover { color: var(--ws-ink); text-decoration: underline; }
-
-@media (hover: hover) {
-  .act-reveal { opacity: 0; }
-  .plugin-card:hover .act-reveal, .plugin-card:focus-within .act-reveal { opacity: 1; }
-}
 
 .panel-search {
   width: 100%; background: none; border: 0; outline: none;

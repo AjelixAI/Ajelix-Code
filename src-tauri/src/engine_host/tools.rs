@@ -1642,6 +1642,9 @@ impl DynamicDescriptionTool for SkillTool {
 pub(super) struct PlaybookTool {
     pub(super) products: ProductStore,
     pub(super) allowed: Vec<String>,
+    pub(super) project_id: String,
+    pub(super) allow_mutations: bool,
+    pub(super) on_changed: Option<Arc<dyn Fn(Option<&str>) + Send + Sync>>,
 }
 
 #[async_trait]
@@ -1650,10 +1653,59 @@ impl AgentTool for PlaybookTool {
         "playbook"
     }
     fn description(&self) -> &str {
-        "Load a local engineering playbook by name and follow its steps."
+        if self.allow_mutations {
+            "List, read, create/update, schedule (cron), or delete local playbooks. Use action='save' to create or update a reusable playbook (and optionally attach a recurring cron schedule)."
+        } else {
+            "Load a local engineering playbook by name and follow its steps."
+        }
     }
     fn parameters_schema(&self) -> Value {
-        json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]})
+        if self.allow_mutations {
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "read", "save", "delete"],
+                        "description": "Operation to perform. Defaults to 'read' when name is given, or 'list' otherwise."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Playbook name (required for read, save, delete)."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Short 1-line description of what the playbook does (for action='save')."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full Markdown instructions / numbered steps for the playbook (for action='save')."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional tags (for action='save')."
+                    },
+                    "schedule": {
+                        "type": "object",
+                        "description": "Optional recurring cron schedule (for action='save').",
+                        "properties": {
+                            "enabled": { "type": "boolean" },
+                            "cron": { "type": "string", "description": "5-field local-time cron expression, e.g. '0 * * * *' (hourly) or '0 9 * * 1-5' (weekdays at 9:00)." },
+                            "mode": { "type": "string", "enum": ["agent", "script"], "description": "'agent' runs AI playbook directly; 'script' runs scriptCommand first (0 tokens if idle)." },
+                            "scriptCommand": { "type": "string", "description": "Shell command to run first when mode='script'." },
+                            "escalateToAi": { "type": "boolean", "description": "When mode='script', hand non-empty stdout or non-zero exit to the AI playbook." },
+                            "notifyPolicy": { "type": "string", "enum": ["on_significant", "always", "on_error", "never"] },
+                            "agentId": { "type": "string", "description": "Optional agent ID/key to run the playbook with (defaults to General agent)." },
+                            "model": { "type": "string", "description": "Optional model ID override for scheduled runs." },
+                            "runOnMissed": { "type": "boolean" }
+                        }
+                    }
+                }
+            })
+        } else {
+            json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]})
+        }
     }
     async fn execute(
         &self,
@@ -1661,26 +1713,233 @@ impl AgentTool for PlaybookTool {
         _context: ToolExecutionContext,
         _cancellation: CancellationToken,
     ) -> ajelix_agent::Result<ToolResult> {
-        let name = required_string(&arguments, "name")?;
-        let playbook = self
-            .products
-            .playbooks()
-            .map_err(engine_error)?
-            .into_iter()
-            .find(|playbook| {
-                playbook.name.eq_ignore_ascii_case(name)
-                    && (self.allowed.is_empty() || self.allowed.contains(&playbook.id))
-            })
-            .ok_or_else(|| {
-                ajelix_agent::AgentError::new(
-                    ajelix_agent::ErrorKind::ToolNotFound,
-                    format!("playbook not found: {name}"),
-                )
-            })?;
-        Ok(ToolResult::success(format!(
-            "# {}\n\n{}",
-            playbook.name, playbook.content
-        )))
+        let name_opt = arguments
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or(if name_opt.is_some() { "read" } else { "list" });
+
+        match action {
+            "list" => {
+                let items = self.products.playbooks().map_err(engine_error)?;
+                let visible: Vec<_> = items
+                    .into_iter()
+                    .filter(|pb| self.allowed.is_empty() || self.allowed.contains(&pb.id))
+                    .map(|pb| {
+                        let sched = pb.schedule.as_ref().map(|s| {
+                            json!({
+                                "enabled": s.enabled,
+                                "cron": s.cron,
+                                "mode": s.mode,
+                                "notifyPolicy": s.notify_policy,
+                                "lastStatus": s.last_status,
+                            })
+                        });
+                        json!({
+                            "id": pb.id,
+                            "name": pb.name,
+                            "description": pb.description,
+                            "tags": pb.tags,
+                            "schedule": sched,
+                        })
+                    })
+                    .collect();
+                Ok(ToolResult::success(
+                    serde_json::to_string_pretty(&visible).unwrap_or_else(|_| "[]".to_owned()),
+                ))
+            }
+            "read" => {
+                let name = required_string(&arguments, "name")?;
+                let playbook = self
+                    .products
+                    .playbooks()
+                    .map_err(engine_error)?
+                    .into_iter()
+                    .find(|playbook| {
+                        (playbook.name.eq_ignore_ascii_case(name)
+                            || playbook.id.eq_ignore_ascii_case(name))
+                            && (self.allowed.is_empty() || self.allowed.contains(&playbook.id))
+                    })
+                    .ok_or_else(|| {
+                        ajelix_agent::AgentError::new(
+                            ajelix_agent::ErrorKind::ToolNotFound,
+                            format!("playbook not found: {name}"),
+                        )
+                    })?;
+                Ok(ToolResult::success(format!(
+                    "# {}\n\n{}",
+                    playbook.name, playbook.content
+                )))
+            }
+            "save" => {
+                if !self.allow_mutations {
+                    return Ok(ToolResult::error(
+                        "Creating or editing playbooks is not permitted in this run.",
+                        "forbidden",
+                    ));
+                }
+                let name = required_string(&arguments, "name")?;
+                let content = required_string(&arguments, "content")?;
+                let existing = self
+                    .products
+                    .playbooks()
+                    .map_err(engine_error)?
+                    .into_iter()
+                    .find(|pb| {
+                        pb.name.eq_ignore_ascii_case(name) || pb.id.eq_ignore_ascii_case(name)
+                    });
+
+                let description = arguments
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|e| e.description.clone())
+                            .unwrap_or_default()
+                    });
+                let tags = arguments
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|e| e.tags.clone())
+                            .unwrap_or_default()
+                    });
+
+                let schedule = if let Some(sched_val) = arguments.get("schedule") {
+                    if sched_val.is_null() {
+                        None
+                    } else {
+                        let mut sched: crate::models::PlaybookSchedule =
+                            serde_json::from_value(sched_val.clone()).map_err(|e| {
+                                engine_error(crate::error::error(format!(
+                                    "Invalid schedule object: {e}"
+                                )))
+                            })?;
+                        if sched.project_id.as_deref().unwrap_or("").trim().is_empty()
+                            && !self.project_id.trim().is_empty()
+                        {
+                            sched.project_id = Some(self.project_id.clone());
+                        }
+                        #[cfg(feature = "desktop")]
+                        if sched.enabled || !sched.cron.trim().is_empty() {
+                            crate::scheduler::validate_cron_next(&sched.cron)
+                                .map_err(engine_error)?;
+                        }
+                        if sched.mode == "script"
+                            && sched.enabled
+                            && sched
+                                .script_command
+                                .as_deref()
+                                .map(str::trim)
+                                .unwrap_or("")
+                                .is_empty()
+                        {
+                            return Ok(ToolResult::error(
+                                "scriptCommand is required when schedule.mode is 'script'.",
+                                "invalid_args",
+                            ));
+                        }
+                        if let Some(prev) = existing.as_ref().and_then(|e| e.schedule.as_ref()) {
+                            if sched.last_run_at.is_none() {
+                                sched.last_run_at = prev.last_run_at.clone();
+                            }
+                            if sched.last_status.is_none() {
+                                sched.last_status = prev.last_status.clone();
+                            }
+                        }
+                        Some(sched)
+                    }
+                } else {
+                    existing.as_ref().and_then(|e| e.schedule.clone())
+                };
+
+                let item = crate::models::Playbook {
+                    id: existing.as_ref().map(|e| e.id.clone()).unwrap_or_default(),
+                    name: name.to_owned(),
+                    description,
+                    content: content.to_owned(),
+                    tags,
+                    schedule,
+                    created_at: existing
+                        .as_ref()
+                        .map(|e| e.created_at.clone())
+                        .unwrap_or_default(),
+                    updated_at: String::new(),
+                    extra: existing
+                        .as_ref()
+                        .map(|e| e.extra.clone())
+                        .unwrap_or_default(),
+                };
+                let saved = self.products.save_playbook(item).map_err(engine_error)?;
+                if let Some(cb) = &self.on_changed {
+                    cb(Some(&saved.id));
+                }
+                let sched_note = saved
+                    .schedule
+                    .as_ref()
+                    .filter(|s| s.enabled)
+                    .map(|s| format!(" (scheduled: `{}` · mode={})", s.cron, s.mode))
+                    .unwrap_or_default();
+                Ok(ToolResult::success(format!(
+                    "Saved playbook \"{}\" (id: {}){}. It is now visible in the Playbooks panel.",
+                    saved.name, saved.id, sched_note
+                )))
+            }
+            "delete" => {
+                if !self.allow_mutations {
+                    return Ok(ToolResult::error(
+                        "Deleting playbooks is not permitted in this run.",
+                        "forbidden",
+                    ));
+                }
+                let name = required_string(&arguments, "name")?;
+                let existing = self
+                    .products
+                    .playbooks()
+                    .map_err(engine_error)?
+                    .into_iter()
+                    .find(|pb| {
+                        pb.name.eq_ignore_ascii_case(name) || pb.id.eq_ignore_ascii_case(name)
+                    })
+                    .ok_or_else(|| {
+                        ajelix_agent::AgentError::new(
+                            ajelix_agent::ErrorKind::ToolNotFound,
+                            format!("playbook not found: {name}"),
+                        )
+                    })?;
+                let deleted_id = existing.id.clone();
+                self.products
+                    .delete_playbook(&deleted_id)
+                    .map_err(engine_error)?;
+                if let Some(cb) = &self.on_changed {
+                    cb(Some(&deleted_id));
+                }
+                Ok(ToolResult::success(format!(
+                    "Deleted playbook \"{}\".",
+                    existing.name
+                )))
+            }
+            other => Ok(ToolResult::error(
+                format!("Unknown playbook action '{other}'. Use 'list', 'read', 'save', or 'delete'."),
+                "invalid_args",
+            )),
+        }
     }
 }
 

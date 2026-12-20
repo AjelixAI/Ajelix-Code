@@ -16,7 +16,7 @@
 -->
 <script setup>
 import { ref, computed, nextTick, useTemplateRef } from 'vue';
-import { WsDialog, WsButton } from '../ui/index.js';
+import { WsDialog, WsButton, WsIcon, WsMenu, WsMenuItem } from '../ui/index.js';
 import { useChatStore } from '../stores/chat.js';
 
 const chat = useChatStore();
@@ -79,9 +79,24 @@ defineExpose({ open });
         <input id="sa-title" ref="inputEl" v-model="title" class="sa-input"
                placeholder="e.g. sales-dashboard" autocomplete="off"
                @keydown.enter.prevent="save" />
-        <select v-model="ext" class="sa-ext" aria-label="File extension">
-          <option v-for="e in EXTENSIONS" :key="e" :value="e">.{{ e }}</option>
-        </select>
+        <WsMenu align="right">
+          <template #trigger="{ toggle, open: menuOpen }">
+            <button type="button" class="sa-ext" :aria-expanded="menuOpen" aria-label="File extension" @click="toggle">
+              <span>.{{ ext }}</span>
+              <WsIcon name="chevron-down" :size="12" class="sa-ext-chev" />
+            </button>
+          </template>
+          <template #default="{ close }">
+            <div class="sa-ext-list">
+              <WsMenuItem v-for="e in EXTENSIONS" :key="e" @click="ext = e; close()">
+                <span class="sa-ext-opt">.{{ e }}</span>
+                <template #trailing>
+                  <WsIcon v-if="ext === e" name="check" :size="12" />
+                </template>
+              </WsMenuItem>
+            </div>
+          </template>
+        </WsMenu>
       </div>
       <p v-if="error" class="sa-error">{{ error }}</p>
     </div>
@@ -99,11 +114,17 @@ defineExpose({ open });
 .sa-name-row { display: flex; gap: 8px; align-items: stretch; }
 .sa-name-row .sa-input { flex: 1 1 0%; min-width: 0; }
 .sa-ext {
-  flex: none; padding: 8px 10px;
+  flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 8px 10px;
   border: 1px solid var(--ws-border); border-radius: var(--ws-radius-md);
-  background: var(--ws-surface); color: var(--ws-ink);
-  font-size: var(--ws-fs-13); font-family: var(--ws-font-ui);
+  background: var(--ws-surface); color: var(--ws-ink); cursor: pointer;
+  font-size: var(--ws-fs-13); font-family: var(--ws-font-mono);
+  transition: border-color var(--ws-dur-fast) ease, background var(--ws-dur-fast) ease;
 }
+.sa-ext:hover { background: var(--ws-surface-50); }
+.sa-ext:focus-visible, .sa-ext[aria-expanded="true"] { border-color: var(--ws-primary); outline: none; }
+.sa-ext-chev { color: var(--ws-muted); }
+.sa-ext-list { max-height: 220px; overflow-y: auto; min-width: 110px; }
+.sa-ext-opt { font-family: var(--ws-font-mono); font-size: var(--ws-fs-12); }
 .sa-copy { margin: 0; font-size: var(--ws-fs-13); color: var(--ws-muted); line-height: 1.5; }
 .sa-input {
   width: 100%; padding: 8px 12px;

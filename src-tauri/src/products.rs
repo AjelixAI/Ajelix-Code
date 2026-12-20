@@ -1,5 +1,7 @@
 use crate::error::{error, Result};
-use crate::models::{AgentDefinition, KnowledgeBase, McpManifest, McpTransport, Playbook, Skill};
+use crate::models::{
+    AgentDefinition, KnowledgeBase, McpManifest, McpTransport, Playbook, PlaybookRunRecord, Skill,
+};
 use crate::storage::{validate_id, Storage, MAX_PRODUCT_BYTES};
 use chrono::Utc;
 use serde::de::DeserializeOwned;
@@ -409,6 +411,128 @@ impl ProductStore {
         if metadata.exists() {
             fs::remove_file(metadata)?;
         }
+        let runs = directory.join(format!("{id}.runs.jsonl"));
+        if runs.exists() {
+            let _ = fs::remove_file(runs);
+        }
+        Ok(())
+    }
+
+    pub fn playbook(&self, id: &str) -> Result<Playbook> {
+        validate_id(id)?;
+        let directory = self.workspace_root().join("playbooks");
+        let md = directory.join(format!("{id}.md"));
+        if !md.exists() {
+            return Err(error("playbook not found"));
+        }
+        let mut item: Playbook = read_metadata(&directory.join(format!("{id}.json")))?;
+        item.content = read_content(&md)?;
+        Ok(item)
+    }
+
+    pub fn playbook_runs(&self, id: &str, limit: usize) -> Result<Vec<PlaybookRunRecord>> {
+        validate_id(id)?;
+        let path = self
+            .workspace_root()
+            .join("playbooks")
+            .join(format!("{id}.runs.jsonl"));
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&path)?;
+        let mut records: Vec<PlaybookRunRecord> = raw
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<PlaybookRunRecord>(line).ok())
+            .collect();
+        records.reverse();
+        records.truncate(limit.clamp(1, 100));
+        Ok(records)
+    }
+
+    pub fn append_playbook_run(&self, record: &PlaybookRunRecord) -> Result<()> {
+        validate_id(&record.playbook_id)?;
+        let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let directory = self.workspace_root().join("playbooks");
+        fs::create_dir_all(&directory)?;
+        let path = directory.join(format!("{}.runs.jsonl", record.playbook_id));
+        let mut lines: Vec<String> = if path.exists() {
+            fs::read_to_string(&path)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        lines.push(serde_json::to_string(record)?);
+        const MAX_RUN_RECORDS: usize = 50;
+        if lines.len() > MAX_RUN_RECORDS {
+            lines = lines.split_off(lines.len() - MAX_RUN_RECORDS);
+        }
+        let mut body = lines.join("\n");
+        body.push('\n');
+        Storage::atomic_write(&path, body.as_bytes())
+    }
+
+    pub fn clear_playbook_runs(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self
+            .workspace_root()
+            .join("playbooks")
+            .join(format!("{id}.runs.jsonl"));
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Return recent run records across ALL playbooks, sorted newest-first.
+    pub fn all_playbook_runs(&self, limit: usize) -> Result<Vec<PlaybookRunRecord>> {
+        let directory = self.workspace_root().join("playbooks");
+        if !directory.exists() {
+            return Ok(Vec::new());
+        }
+        let mut all = Vec::new();
+        for entry in fs::read_dir(&directory)? {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".runs.jsonl") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path) {
+                for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Ok(rec) = serde_json::from_str::<PlaybookRunRecord>(line) {
+                        all.push(rec);
+                    }
+                }
+            }
+        }
+        all.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        all.truncate(limit.clamp(1, 200));
+        Ok(all)
+    }
+
+    pub fn clear_all_playbook_runs(&self) -> Result<()> {
+        let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let directory = self.workspace_root().join("playbooks");
+        if !directory.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&directory)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".runs.jsonl"))
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
         Ok(())
     }
 
@@ -721,6 +845,7 @@ mod tests {
                 description: String::new(),
                 content: "1. Test\n2. Release".into(),
                 tags: vec!["release".into()],
+                schedule: None,
                 created_at: String::new(),
                 updated_at: String::new(),
                 extra: JsonObject::new(),

@@ -247,12 +247,18 @@ const groupedHistory = computed(() => {
   return groups;
 });
 
+/** True only for real files inside the active project workspace (git history & OS reveal apply here). */
+const isProjectFile = computed(() =>
+  Boolean(props.file?.path) && (!props.scope || props.scope.startsWith('project:')),
+);
+
 // Badge prefetch: fetch the version LIST when the file opens (no diffs —
 // cheap) so the count bubble on the clock button is correct before the
 // user ever clicks it. toggleHistory reuses the fresh list when present.
 let countSeq = 0;
 async function prefetchCount() {
   const seq = ++countSeq;
+  if (!isProjectFile.value) return;
   const pid = props.projectId;
   const path = props.file?.path;
   if (!pid || !path) return;
@@ -659,6 +665,7 @@ const previewable = computed(() => ['image', 'svg', 'pdf', 'video', 'audio', 'ht
 // web only shows Preview|Code for html/markdown (apps do more) — keep parity
 
 const meta = computed(() => {
+  if (props.file?.metaLabel) return props.file.metaLabel;
   const b = props.file?.size;
   // Virtual artifacts have no extension — badge from the RESOLVED type
   // (a chat-titled html artifact says HTML, never the meaningless FILE).
@@ -789,7 +796,7 @@ async function openOffice(f) {
 }
 
 const canRevealInExplorer = computed(() =>
-  Boolean(props.file?.path && (props.projectId || chat.activeProject?.id) && props.scope !== 'workspace'),
+  Boolean(isProjectFile.value && (props.projectId || chat.activeProject?.id)),
 );
 
 async function revealInExplorer() {
@@ -836,7 +843,7 @@ async function revealInExplorer() {
           <div class="fp-name">{{ name }}</div>
           <div class="fp-meta">{{ meta }}</div>
         </div>
-        <WsIconButton v-if="props.file?.path" @click="toggleHistory"
+        <WsIconButton v-if="isProjectFile" @click="toggleHistory"
                       :label="historyOpen ? 'Close history' : (historyRows.length ? `File history (${historyRows.length} versions)` : 'File history')"
                       icon="history">
           <template #icon>

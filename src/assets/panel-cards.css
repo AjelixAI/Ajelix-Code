@@ -1,0 +1,255 @@
+/*
+ * Unified right-dock resource list & tab system.
+ * Shared across SkillsPanel, PluginsPanel, PlaybooksPanel, McpPanel, and AgentsPanel.
+ *
+ * Built to match AjelixCode's native desktop aesthetic (WsSidebar, FilePanel,
+ * TasksPanel): borderless rows with quiet inset hairlines, --ws-surface-50
+ * hover wash, soft violet active tint + 2px left rail, and clean 3-tier
+ * hierarchy (icon + title + state | 2-line description | metadata + actions)
+ * so narrow 272px docks stay airy and titles never get crushed.
+ */
+
+/* ── Edge-to-edge underline tabs inside WsPanel body ─────────────────────── */
+.ws-panel-tabs {
+  display: flex;
+  gap: 2px;
+  margin: -8px -8px 8px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--ws-border);
+}
+.ws-panel-tab {
+  position: relative;
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  padding: 9px 10px;
+  font-size: var(--ws-fs-12);
+  font-weight: 600;
+  line-height: 1;
+  font-family: var(--ws-font-ui);
+  color: var(--ws-muted);
+  transition: color var(--ws-dur-fast) ease;
+}
+.ws-panel-tab:hover { color: var(--ws-ink); }
+.ws-panel-tab.on { color: var(--ws-ink); }
+.ws-panel-tab.on::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--ws-primary);
+}
+.ws-panel-tab-count {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--ws-surface-100);
+  color: var(--ws-muted);
+  font-size: var(--ws-fs-11);
+  font-weight: 500;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Edge-to-edge underline tabs inside WsDialog body ────────────────────── */
+.ws-dialog-tabs {
+  display: flex;
+  gap: 4px;
+  margin: -10px -20px 14px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--ws-border);
+}
+.ws-dialog-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  border: 0;
+  background: none;
+  font-size: var(--ws-fs-13);
+  font-weight: 500;
+  font-family: var(--ws-font-ui);
+  color: var(--ws-muted);
+  cursor: pointer;
+  transition: color var(--ws-dur-fast) ease;
+}
+.ws-dialog-tab:hover { color: var(--ws-ink); }
+.ws-dialog-tab.on { color: var(--ws-ink); font-weight: 600; }
+.ws-dialog-tab.on::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--ws-primary);
+}
+
+/* ── Unified borderless desktop resource rows ────────────────────────────── */
+.ws-rc-list {
+  list-style: none;
+  margin: 0;
+  padding: 2px 0 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ws-rc-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--ws-radius-md);
+  background: transparent;
+  transition: background var(--ws-dur-fast) ease, box-shadow var(--ws-dur-fast) ease;
+}
+/* Whisper-quiet inset hairline between idle rows; melts away on hover/active. */
+.ws-rc-card + .ws-rc-card::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  left: 10px;
+  right: 10px;
+  height: 1px;
+  background: color-mix(in srgb, var(--ws-border) 55%, transparent);
+  pointer-events: none;
+  transition: opacity var(--ws-dur-fast) ease;
+}
+.ws-rc-card:hover::before,
+.ws-rc-card:hover + .ws-rc-card::before,
+.ws-rc-card--active::before,
+.ws-rc-card--active + .ws-rc-card::before {
+  opacity: 0;
+}
+.ws-rc-card:hover {
+  background: var(--ws-surface-50);
+}
+.ws-rc-card--active {
+  background: var(--ws-surface-100);
+}
+.ws-rc-card--active:hover {
+  background: var(--ws-surface-150);
+}
+
+.ws-rc-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  width: 100%;
+  border: 0;
+  border-radius: var(--ws-radius-md);
+  background: transparent;
+  text-align: left;
+  font-family: var(--ws-font-ui);
+  cursor: pointer;
+}
+.ws-rc-main.ws-rc-static { cursor: default; }
+.ws-rc-main:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: -2px; }
+
+.ws-rc-main.row-off .ws-rc-icon,
+.ws-rc-main.row-off .ws-rc-title,
+.ws-rc-main.row-off .ws-rc-tag,
+.ws-rc-main.row-off .ws-rc-desc,
+.ws-rc-main.row-off .ws-rc-meta {
+  opacity: .55;
+}
+
+.ws-rc-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.ws-rc-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  display: inline-grid;
+  place-items: center;
+}
+.ws-rc-title {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--ws-fs-13);
+  font-weight: 500;
+  color: var(--ws-ink);
+  line-height: 1.3;
+}
+.ws-rc-card--active .ws-rc-title { font-weight: 600; }
+
+.ws-rc-tag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--ws-surface-100);
+  color: var(--ws-muted);
+  font: 500 11px/17px var(--ws-font-ui);
+  font-variant-numeric: tabular-nums;
+}
+.ws-rc-tag--mono { font-family: var(--ws-font-mono); font-weight: 400; border-radius: var(--ws-radius-sm); }
+.ws-rc-tag--primary {
+  background: color-mix(in srgb, var(--ws-primary-light) 75%, transparent);
+  color: var(--ws-primary);
+}
+.ws-rc-tag--err {
+  background: color-mix(in srgb, var(--ws-error) 14%, transparent);
+  color: var(--ws-error);
+}
+
+.ws-rc-desc {
+  margin: 0;
+  padding-left: 21px; /* aligns cleanly under the title text, past the 14px icon + 7px gap */
+  font-size: var(--ws-fs-12);
+  color: var(--ws-muted);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ws-rc-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 20px;
+  padding: 2px 0 0 21px; /* aligns under title & description */
+  min-width: 0;
+}
+.ws-rc-meta {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ws-faint);
+  font-variant-numeric: tabular-nums;
+}
+.ws-rc-card:hover .ws-rc-meta,
+.ws-rc-card--active .ws-rc-meta {
+  color: var(--ws-muted);
+}
+.ws-rc-meta--mono { font-family: var(--ws-font-mono); }
+.ws-rc-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+@media (hover: hover) {
+  .ws-rc-card .ws-rc-reveal { opacity: 0; transition: opacity var(--ws-dur-fast) ease; }
+  .ws-rc-card:hover .ws-rc-reveal,
+  .ws-rc-card:focus-within .ws-rc-reveal { opacity: 1; }
+}

@@ -35,6 +35,7 @@
 
   /* state — the only other colors in the system */
   --ws-error: #dc2626;
+  --ws-success: #059669;
 
   /* radius scale: sm 4 · md 6 · lg 10 · xl 12 (cards) · 2xl 16 (modals/sheets) */
   --ws-radius-sm: 4px;
@@ -105,6 +106,7 @@
   --ws-on-primary: #17181c;
 
   --ws-error: #f87171;
+  --ws-success: #34d399;
 
   --ws-shadow: 0 10px 25px -5px rgba(0, 0, 0, .3), 0 8px 10px -6px rgba(0, 0, 0, .3);
   --ws-shadow-1: 0 1px 2px rgba(0, 0, 0, .4);

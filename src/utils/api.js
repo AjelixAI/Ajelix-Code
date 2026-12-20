@@ -946,20 +946,70 @@ async function dispatch(path, init = {}) {
   }
 
   // Playbooks.
-  if (pathname === '/api/playbooks/installed' || pathname === '/api/playbooks/official') return response((await command('playbooks_list')).map(item => ({ ...item, name: item.name, description: item.description, content: item.content, tags: item.tags })));
+  const countPlaybookSteps = (content) => {
+    const lines = String(content || '').split(/\r?\n/);
+    const steps = lines.filter(l => /^\s*(?:\d+[.)]|[-*]\s+\[[ xX]\])\s+\S/.test(l)).length;
+    if (steps > 0) return steps;
+    return lines.filter(l => /^\s*[-*]\s+\S/.test(l)).length;
+  };
+  const mapPlaybook = (item) => ({
+    ...item,
+    name: item.name,
+    description: item.description,
+    content: item.content,
+    tags: item.tags,
+    schedule: item.schedule ?? null,
+    stepCount: countPlaybookSteps(item.content),
+    workspaceId: 'default',
+    source: 'workspace',
+  });
+  if (pathname === '/api/playbooks/installed') {
+    return response((await command('playbooks_list')).map(mapPlaybook));
+  }
+  if (pathname === '/api/playbooks/official') {
+    return response([]);
+  }
   const addOfficial = pathname.match(/^\/api\/playbooks\/official\/([^/]+)\/add$/);
   if (addOfficial && method === 'POST') {
     const playbook = (await command('playbooks_list')).find(item => item.id === decodeURIComponent(addOfficial[1]));
-    return response(playbook || failure('Playbook not found', 404));
+    return response(playbook ? mapPlaybook(playbook) : failure('Playbook not found', 404));
   }
   const playbookMatch = pathname.match(/^\/api\/playbooks\/([^/]+)(?:\/play)?$/);
   if (playbookMatch) {
-    const id = decodeURIComponent(playbookMatch[1]);
-    const playbook = (await command('playbooks_list')).find(item => item.id === id);
-    if (pathname.endsWith('/play') && method === 'POST') return response(await previewAgent(null, { message: `Follow this playbook:\n\n${playbook?.content || ''}` }));
-    if (method === 'PUT') return response(await command('playbook_save', { playbook: { ...body, id } }));
-    if (method === 'DELETE') { await command('playbook_delete', { id }); return response(null, 204); }
-    return response(playbook || failure('Playbook not found', 404));
+    const key = decodeURIComponent(playbookMatch[1]);
+    const list = await command('playbooks_list');
+    const playbook = list.find(item =>
+      item.id === key || item.name.toLowerCase() === key.toLowerCase());
+    if (pathname.endsWith('/play') && method === 'POST') {
+      const lines = String(playbook?.content || '')
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => /^(?:\d+[.)]|[-*]\s+\[[ xX]\]|[-*])\s+\S/.test(l))
+        .map((l, idx) => ({
+          id: `pb-${idx + 1}`,
+          content: l.replace(/^(?:\d+[.)]|[-*]\s+\[[ xX]\]|[-*])\s+/, ''),
+          status: 'pending',
+        }));
+      return response({ todos: lines });
+    }
+    if (method === 'PUT') {
+      const next = {
+        id: playbook?.id || '',
+        name: body.name ?? playbook?.name ?? key,
+        description: body.description ?? playbook?.description ?? '',
+        content: body.markdown ?? body.content ?? playbook?.content ?? '',
+        tags: body.tags ?? playbook?.tags ?? [],
+        schedule: body.schedule !== undefined ? body.schedule : (playbook?.schedule ?? null),
+        createdAt: playbook?.createdAt || '',
+        updatedAt: '',
+      };
+      return response(mapPlaybook(await command('playbook_save', { playbook: next })));
+    }
+    if (method === 'DELETE') {
+      await command('playbook_delete', { id: playbook?.id || key });
+      return response(null, 204);
+    }
+    return response(playbook ? mapPlaybook(playbook) : failure('Playbook not found', 404));
   }
 
   // Knowledge bases (local content and substring retrieval, not a cloud RAG).
@@ -1082,7 +1132,60 @@ async function dispatch(path, init = {}) {
     // previewed: the request went to the project, where the path does not
     // exist, and the preview said "This file isn't in the workspace."
     const scope = query.get('scope') || '';
-    if (scope === 'workspace') {
+    if (scope === 'playbook-run') {
+      const m = path.match(/^([^/]+)\/([^/.]+)\.md$/i);
+      if (!m) failure('Invalid playbook run path', 400);
+      const playbookId = decodeURIComponent(m[1]);
+      const runId = decodeURIComponent(m[2]);
+      const list = await command('playbook_runs_list', { id: playbookId, limit: 100 });
+      const rec = (Array.isArray(list) ? list : []).find(r => r.id === runId);
+      if (!rec) failure('Playbook run record not found', 404);
+      const fmtDur = (ms) => (!ms || ms < 1000) ? `${ms || 0}ms` : ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
+      const fmtTs = (iso) => {
+        try { return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }); }
+        catch { return iso || ''; }
+      };
+      const statusLabel = rec.status === 'notified' ? 'Alert sent' : rec.status === 'error' ? 'Failed' : 'Completed';
+      const lines = [
+        `# ${rec.playbookName || 'Playbook Run'}`,
+        '',
+        `> **Status:** ${statusLabel} · **Mode:** \`${rec.mode}\` · **Trigger:** ${rec.trigger} · **Duration:** ${fmtDur(rec.durationMs)} · **Ran:** ${fmtTs(rec.startedAt)}`,
+        '',
+        '---',
+        '',
+      ];
+      if (rec.output && rec.output.trim()) {
+        if (rec.mode === 'script') {
+          lines.push('```text', rec.output.trim(), '```');
+        } else {
+          lines.push(rec.output.trim());
+        }
+      } else if (rec.summary) {
+        lines.push(rec.summary);
+      }
+      if (rec.error && rec.error.trim()) {
+        lines.push('', '## Error', '', '```text', rec.error.trim(), '```');
+      }
+      return Promise.resolve(new Response(lines.join('\n'), {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      }));
+    }
+    if (scope === 'workspace' || scope.startsWith('workspace:')) {
+      // Previewing a playbook from PlaybooksPanel requests `.playbooks/<name>/PLAYBOOK.md`
+      // while local ProductStore keeps playbooks at `workspaces/default/playbooks/<id>.md`.
+      const pbPreview = path.match(/^\.?playbooks\/([^/]+)\/PLAYBOOK\.md$/i);
+      if (pbPreview) {
+        const key = decodeURIComponent(pbPreview[1]);
+        const found = (await command('playbooks_list')).find(
+          item => item.id === key || item.name.toLowerCase() === key.toLowerCase(),
+        );
+        if (!found) failure('Playbook not found', 404);
+        return Promise.resolve(new Response(found.content || '', {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        }));
+      }
       const text = await command('workspace_read_text', { path });
       const wsType = /\.pdf$/i.test(path)
         ? 'application/pdf'
@@ -1501,6 +1604,11 @@ async function startEventPump() {
     listen('product-changed', ({ payload }) => {
       if (typeof window !== 'undefined' && payload?.kind) {
         window.dispatchEvent(new CustomEvent(`aj:${payload.kind}-changed`, { detail: payload }));
+      }
+    }),
+    listen('playbook-run-updated', ({ payload }) => {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('aj:playbooks-changed', { detail: payload }));
       }
     }),
     ]);

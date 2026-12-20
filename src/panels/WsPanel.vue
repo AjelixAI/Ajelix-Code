@@ -197,10 +197,10 @@ export default { components: {} };
         </span>
       </header>
 
-      <!-- search row: hairlines above/below, borderless bare input -->
+      <!-- search row: hairlines above/below, consistent search icon + bare input -->
       <div v-if="!noSearch" class="ws-panel-search">
+        <WsIcon name="search" :size="14" class="ws-panel-search-icon" />
         <slot name="search">
-          <WsIcon name="search" :size="14" class="ws-panel-search-icon" />
           <span class="ws-panel-search-hint">Type to filter…</span>
         </slot>
       </div>

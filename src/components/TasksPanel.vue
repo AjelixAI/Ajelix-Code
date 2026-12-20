@@ -135,7 +135,7 @@ const STATUS_STATE = {
         </button>
       </li>
       <li v-if="!chat.todos.length" class="tasks-empty">
-        <WsPanelEmpty icon="check-circle" label="No tasks yet."
+        <WsPanelEmpty icon="check-circle" label="No tasks yet"
                       hint="Tasks are the agent's plan for this conversation — it adds them as it works and checks them off when done. Add your own above, or tick them off yourself." />
       </li>
     </ol>

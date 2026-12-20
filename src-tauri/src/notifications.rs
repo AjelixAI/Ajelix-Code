@@ -125,6 +125,33 @@ pub fn notify_run_finished(
     }
 }
 
+/// Send a custom notification from a scheduled playbook (e.g. `notify_user` tool
+/// or `always` / `on_error` policy). Sets the taskbar dot badge if unfocused.
+pub fn notify_custom(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    desktop_toast: bool,
+    taskbar_badge: bool,
+) {
+    if taskbar_badge {
+        if let Some(w) = app.get_webview_window("main") {
+            let focused = w.is_focused().unwrap_or(false);
+            if !focused {
+                set_badge(&w);
+            }
+        }
+    }
+    if desktop_toast {
+        let _ = app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show();
+    }
+}
+
 /// Trigger a preview notification + taskbar dot immediately (even while focused)
 /// so the user can test notifications from Settings.
 pub fn send_test(app: &AppHandle, desktop_toast: bool, taskbar_badge: bool) {

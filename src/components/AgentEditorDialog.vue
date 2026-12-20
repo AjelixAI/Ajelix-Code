@@ -26,7 +26,7 @@ import { useConfirm } from '../ui/confirm.js';
 import { useChatStore } from '../stores/chat.js';
 import { useSessionStore } from '../stores/session.js';
 import { api, ApiError, ApiUnauthorized, friendlyError } from '../utils/api.js';
-import { WsChip, WsDialog, WsIcon, WsInput, WsButton , WsPanelEmpty } from '../ui/index.js';
+import { WsChip, WsDialog, WsIcon, WsInput, WsButton, WsMenu, WsMenuItem, WsPanelEmpty } from '../ui/index.js';
 import Switch from './Switch.vue';
 import ModelPickerMenu from './ModelPickerMenu.vue';
 import { providerLabelFor } from '../utils/modelGroups.js';
@@ -766,10 +766,30 @@ async function save() {
           </div>
           <div class="field">
             <label class="microlabel cursor-help" title="How much the agent thinks before answering — higher is slower but more careful">Reasoning effort</label>
-            <select v-model="form.reasoningEffort" class="ws-select" aria-label="Reasoning effort">
-              <option value="">Default</option>
-              <option v-for="o in EFFORT_OPTIONS" :key="o" :value="o">{{ o }}</option>
-            </select>
+            <div class="effort-menu">
+              <WsMenu align="left">
+                <template #trigger="{ toggle, open }">
+                  <button type="button" class="ws-select model-trigger" :aria-expanded="open" aria-label="Reasoning effort" @click="toggle">
+                    <span class="model-trigger-name">{{ form.reasoningEffort || 'Default' }}</span>
+                    <WsIcon name="chevron-down" :size="13" class="model-trigger-chev" />
+                  </button>
+                </template>
+                <template #default="{ close }">
+                  <WsMenuItem @click="form.reasoningEffort = ''; close()">
+                    <span>Default</span>
+                    <template #trailing>
+                      <WsIcon v-if="!form.reasoningEffort" name="check" :size="12" />
+                    </template>
+                  </WsMenuItem>
+                  <WsMenuItem v-for="o in EFFORT_OPTIONS" :key="o" @click="form.reasoningEffort = o; close()">
+                    <span>{{ o }}</span>
+                    <template #trailing>
+                      <WsIcon v-if="form.reasoningEffort === o" name="check" :size="12" />
+                    </template>
+                  </WsMenuItem>
+                </template>
+              </WsMenu>
+            </div>
           </div>
           <div class="field">
             <span class="microlabel" id="agent-bg-label">Works in background</span>
@@ -903,6 +923,8 @@ async function save() {
 .model-trigger-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-trigger-prov { font-size: var(--ws-fs-11); color: var(--ws-muted); flex: none; }
 .model-trigger-chev { color: var(--ws-muted); flex: none; }
+.effort-menu { display: flex; width: 100%; }
+.effort-menu :deep(.ws-menu-anchor) { display: flex; width: 100%; }
 .num-input {
   width: 100%; padding: 8px 12px;
   border: 1px solid var(--ws-border); border-radius: var(--ws-radius-md);

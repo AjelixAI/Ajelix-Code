@@ -31,6 +31,8 @@ pub mod process;
 pub mod plugins;
 pub mod products;
 pub mod provider_config;
+#[cfg(feature = "desktop")]
+pub mod scheduler;
 pub mod secrets;
 #[cfg(feature = "desktop")]
 pub mod single_instance;
@@ -47,7 +49,7 @@ use state::AppState;
 #[cfg(feature = "desktop")]
 use std::sync::Arc;
 #[cfg(feature = "desktop")]
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 #[cfg(feature = "desktop")]
@@ -112,6 +114,25 @@ pub fn run() {
             // Needs an AppHandle (waking a turn emits run events), so it cannot
             // live in EngineHost::new.
             state.engine.start_job_supervisor(app.handle().clone());
+            let playbook_scheduler = Arc::new(scheduler::PlaybookScheduler::new(
+                Arc::new(state.products.clone()),
+                Arc::new(state.engine.clone()),
+                state.storage.clone(),
+                state.workspace.clone(),
+            ));
+            playbook_scheduler.start(app.handle().clone());
+            {
+                let sched = playbook_scheduler.clone();
+                let handle = app.handle().clone();
+                state.engine.set_playbooks_changed_hook(move |id| {
+                    sched.notify_changed();
+                    let _ = handle.emit(
+                        "product-changed",
+                        serde_json::json!({ "kind": "playbooks", "id": id }),
+                    );
+                });
+            }
+            app.manage(playbook_scheduler);
             app.manage(state);
             diagnostics.log("info", &format!("AjelixCode {} started", env!("CARGO_PKG_VERSION")));
             Ok(())
@@ -190,6 +211,14 @@ pub fn run() {
             commands::playbooks_list,
             commands::playbook_save,
             commands::playbook_delete,
+            commands::playbook_schedule_save,
+            commands::playbook_cron_preview,
+            commands::playbook_run_now,
+            commands::playbook_running_list,
+            commands::playbook_runs_list,
+            commands::playbook_runs_clear,
+            commands::playbook_runs_all,
+            commands::playbook_runs_clear_all,
             commands::workspace_get,
             commands::workspace_save,
             commands::external_directories_list,

@@ -1670,9 +1670,11 @@ pub async fn playbook_save(
     playbook: Playbook,
     app: AppHandle,
     state: State<'_, HostedState>,
+    scheduler: State<'_, Arc<crate::scheduler::PlaybookScheduler>>,
 ) -> CommandResult<Playbook> {
     let state = state.inner().clone();
     let saved = blocking(move || state.products.save_playbook(playbook)).await?;
+    scheduler.notify_changed();
     product_changed(&app, "playbooks", Some(&saved.id));
     Ok(saved)
 }
@@ -1682,12 +1684,117 @@ pub async fn playbook_delete(
     id: String,
     app: AppHandle,
     state: State<'_, HostedState>,
+    scheduler: State<'_, Arc<crate::scheduler::PlaybookScheduler>>,
 ) -> CommandResult<()> {
     let state = state.inner().clone();
     let event_id = id.clone();
     blocking(move || state.products.delete_playbook(&id)).await?;
+    scheduler.notify_changed();
     product_changed(&app, "playbooks", Some(&event_id));
     Ok(())
+}
+
+#[tauri::command]
+pub async fn playbook_schedule_save(
+    id: String,
+    schedule: Option<crate::models::PlaybookSchedule>,
+    app: AppHandle,
+    state: State<'_, HostedState>,
+    scheduler: State<'_, Arc<crate::scheduler::PlaybookScheduler>>,
+) -> CommandResult<Playbook> {
+    if let Some(ref sched) = schedule {
+        if sched.enabled || !sched.cron.trim().is_empty() {
+            crate::scheduler::validate_cron_next(&sched.cron).map_err(|e| e.to_string())?;
+        }
+        if sched.mode == "script"
+            && sched.enabled
+            && sched
+                .script_command
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err("Script command is required when execution mode is Script.".to_owned());
+        }
+    }
+    let state = state.inner().clone();
+    let saved = blocking(move || {
+        let mut pb = state.products.playbook(&id)?;
+        let next_schedule = schedule.map(|mut s| {
+            if let Some(prev) = pb.schedule.as_ref() {
+                s.last_run_at = prev.last_run_at.clone();
+                s.last_status = prev.last_status.clone();
+            }
+            s
+        });
+        pb.schedule = next_schedule;
+        state.products.save_playbook(pb)
+    })
+    .await?;
+    scheduler.notify_changed();
+    product_changed(&app, "playbooks", Some(&saved.id));
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn playbook_cron_preview(cron: String) -> CommandResult<String> {
+    crate::scheduler::validate_cron_next(&cron).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn playbook_run_now(
+    id: String,
+    app: AppHandle,
+    scheduler: State<'_, Arc<crate::scheduler::PlaybookScheduler>>,
+) -> CommandResult<crate::models::PlaybookRunRecord> {
+    scheduler
+        .run_now(&app, &id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn playbook_runs_list(
+    id: String,
+    limit: Option<usize>,
+    state: State<'_, HostedState>,
+) -> CommandResult<Vec<crate::models::PlaybookRunRecord>> {
+    let state = state.inner().clone();
+    blocking(move || state.products.playbook_runs(&id, limit.unwrap_or(20))).await
+}
+
+#[tauri::command]
+pub async fn playbook_running_list(
+    scheduler: State<'_, Arc<crate::scheduler::PlaybookScheduler>>,
+) -> CommandResult<Vec<String>> {
+    Ok(scheduler.running_ids())
+}
+
+#[tauri::command]
+pub async fn playbook_runs_clear(
+    id: String,
+    state: State<'_, HostedState>,
+) -> CommandResult<()> {
+    let state = state.inner().clone();
+    blocking(move || state.products.clear_playbook_runs(&id)).await
+}
+
+#[tauri::command]
+pub async fn playbook_runs_all(
+    limit: Option<usize>,
+    state: State<'_, HostedState>,
+) -> CommandResult<Vec<crate::models::PlaybookRunRecord>> {
+    let state = state.inner().clone();
+    blocking(move || state.products.all_playbook_runs(limit.unwrap_or(50))).await
+}
+
+#[tauri::command]
+pub async fn playbook_runs_clear_all(
+    state: State<'_, HostedState>,
+) -> CommandResult<()> {
+    let state = state.inner().clone();
+    blocking(move || state.products.clear_all_playbook_runs()).await
 }
 
 #[tauri::command]

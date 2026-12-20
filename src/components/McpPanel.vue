@@ -516,6 +516,7 @@ defineExpose({ load, saveable });
 
 <template>
   <WsPanel v-model:open="open" panel-id="mcp" title="MCP" :count="servers.length || null"
+           hint="MCP servers are connected per workspace. Switching workspace shows a different set."
            :busy="loading" :error="error" @retry="load" :width="272">
     <template #search>
       <input v-model="query" type="text" placeholder="Search servers" aria-label="Search servers"
@@ -533,69 +534,58 @@ defineExpose({ load, saveable });
     <WsPanelEmpty v-else-if="!filteredServers.length" icon="server" label="No servers in this workspace"
                   hint="Enable a hosted server or connect your own. Servers belong to this workspace only — switching workspace shows a different set."
                   cta-label="Add server" cta-variant="primary" @cta="startAdd" />
-    <template v-else>
-      <!-- Scope is stated, not implied: servers belong to ONE workspace, so a
-           user switching workspaces must understand why the list changed. -->
-      <div class="section-label" title="MCP servers are connected per workspace. Switching workspace shows a different set.">
-        Servers in this workspace
-      </div>
-      <ul class="rows">
-        <li v-for="s in filteredServers" :key="s.id || s.name" class="row-item">
-          <div class="row-main" :class="{ 'row-static': s.hosted }" role="button" tabindex="0"
-               :aria-label="`${s.hosted ? 'Hosted server' : 'Edit MCP server'} ${s.displayName || s.name}`"
-               @click="!s.hosted && openEdit(s)"
-               @keydown.enter="!s.hosted && openEdit(s)" @keydown.space.prevent="!s.hosted && openEdit(s)">
-            <span class="row-leading">
-              <WsIcon name="server" :size="14" :class="s.tools?.length ? 'led-on' : 'led-off'" />
+    <ul v-else class="ws-rc-list">
+      <li v-for="s in filteredServers" :key="s.id || s.name" class="ws-rc-card">
+        <div class="ws-rc-main row-main" :class="{ 'ws-rc-static': s.hosted }" role="button" tabindex="0"
+             :aria-label="`${s.hosted ? 'Hosted server' : 'Edit MCP server'} ${s.displayName || s.name}`"
+             @click="!s.hosted && openEdit(s)"
+             @keydown.enter="!s.hosted && openEdit(s)" @keydown.space.prevent="!s.hosted && openEdit(s)">
+          <div class="ws-rc-top">
+            <WsIcon name="server" :size="14" :class="s.tools?.length ? 'led-on' : 'led-off'" class="ws-rc-icon" />
+            <span class="ws-rc-title ws-truncate" :title="s.displayName || s.name">{{ s.displayName || s.name }}</span>
+            <span v-if="s.tools?.length" class="ws-rc-tag ws-rc-tag--mono">
+              {{ s.tools.length === 1 ? '1 tool' : `${s.tools.length} tools` }}
             </span>
-            <span class="row-body">
-              <span class="row-title-row">
-                <span class="row-title ws-truncate">{{ s.displayName || s.name }}</span>
-              </span>
-              <span v-if="s.tools?.length" class="row-desc">
-                {{ s.tools.length === 1 ? '1 tool' : `${s.tools.length} tools` }}<span v-if="s.toolsCheckedAt" :title="new Date(s.toolsCheckedAt).toLocaleString()"> · {{ toolsAge(s.toolsCheckedAt) }}</span>
-              </span>
-              <span v-else-if="!s.hosted" class="row-desc ws-truncate" :title="s.url">{{ shortUrl(s.url) }}</span>
-            </span>
-            <!-- External rows: Test chip (discovers tools; edit/remove in the
-                 dialog). Hosted rows: hover trash (confirm) removes the server
-                 from Your servers — re-add any time from the gallery. Unconnected
-                 connectors get the Connect link. -->
-            <template v-if="!s.hosted">
-              <button type="button" class="test-chip" :class="{ 'test-chip-quiet': s.tools?.length }"
-                      :disabled="busy === s.name" @click.stop="testServer(s.name)">
-                {{ busy === s.name ? 'Testing…' : (s.tools?.length ? 'Re-test' : 'Test') }}
-              </button>
-            </template>
-            <template v-else-if="hostedEntryOf(s.name)">
-              <!-- Connector rows carry BOTH controls: Connect (setup, while the
-                   Google account is missing) AND the trash (remove is always
-                   reachable — never gated behind finishing OAuth first). -->
-              <button v-if="hostedEntryOf(s.name).requiresConnection && !hostedEntryOf(s.name).connected"
-                      type="button" class="connect-link"
-                      :disabled="busyHosted === s.name"
-                      :title="`Connect ${hostedEntryOf(s.name).connectionType === 'google' ? 'Google' : hostedEntryOf(s.name).connectionType} to use this server`"
-                      @click.stop="connectConnector(hostedEntryOf(s.name))">
-                Connect
-              </button>
-              <!-- Files: the drive.file handover. Visible only once connected —
-                   picking a file grants per-file access the agent can then use. -->
-              <button v-else-if="hostedEntryOf(s.name).requiresConnection && hostedEntryOf(s.name).connected && canManage"
-                      type="button" class="connect-link"
-                      :disabled="pickerBusy === s.name"
-                      :title="`Choose ${s.name} files the agent may open`"
-                      @click.stop="openPicker(hostedEntryOf(s.name))">
-                {{ pickerBusy === s.name ? 'Opening…' : 'Files' }}
-              </button>
-              <!-- Members see the list but never the destructive control. -->
-              <WsIconButton v-if="canManage" icon="trash" label="Remove" danger
-                            class="act-reveal" :disabled="busyHosted === s.name"
-                            @click.stop="removeHosted(s)" />
-            </template>
           </div>
-        </li>
-      </ul>
-    </template>
+          <p v-if="!s.hosted && s.url" class="ws-rc-desc mcp-url ws-truncate" :title="s.url">{{ shortUrl(s.url) }}</p>
+          <div class="ws-rc-foot">
+            <span class="ws-rc-meta ws-truncate" :title="s.toolsCheckedAt ? new Date(s.toolsCheckedAt).toLocaleString() : ''">
+              <template v-if="s.toolsCheckedAt">Checked {{ toolsAge(s.toolsCheckedAt) }}</template>
+              <template v-else-if="s.hosted">Hosted server</template>
+              <template v-else>Not tested yet</template>
+            </span>
+            <span class="ws-rc-actions">
+              <template v-if="!s.hosted">
+                <WsButton type="button" variant="secondary" size="sm"
+                          :class="{ 'test-btn-quiet': s.tools?.length }"
+                          :disabled="busy === s.name" @click.stop="testServer(s.name)">
+                  {{ busy === s.name ? 'Testing…' : (s.tools?.length ? 'Re-test' : 'Test') }}
+                </WsButton>
+              </template>
+              <template v-else-if="hostedEntryOf(s.name)">
+                <button v-if="hostedEntryOf(s.name).requiresConnection && !hostedEntryOf(s.name).connected"
+                        type="button" class="connect-link"
+                        :disabled="busyHosted === s.name"
+                        :title="`Connect ${hostedEntryOf(s.name).connectionType === 'google' ? 'Google' : hostedEntryOf(s.name).connectionType} to use this server`"
+                        @click.stop="connectConnector(hostedEntryOf(s.name))">
+                  Connect
+                </button>
+                <button v-else-if="hostedEntryOf(s.name).requiresConnection && hostedEntryOf(s.name).connected && canManage"
+                        type="button" class="connect-link"
+                        :disabled="pickerBusy === s.name"
+                        :title="`Choose ${s.name} files the agent may open`"
+                        @click.stop="openPicker(hostedEntryOf(s.name))">
+                  {{ pickerBusy === s.name ? 'Opening…' : 'Files' }}
+                </button>
+                <WsIconButton v-if="canManage" icon="trash" small label="Remove" danger
+                              class="ws-rc-reveal" :disabled="busyHosted === s.name"
+                              @click.stop="removeHosted(s)" />
+              </template>
+            </span>
+          </div>
+        </div>
+      </li>
+    </ul>
   </WsPanel>
 
   <!-- Picked files: what the agent may open on this connection. Removing a row
@@ -607,17 +597,15 @@ defineExpose({ load, saveable });
       <span class="dialog-sub">Picked from the connected Google account</span>
     </template>
     <div class="dlg-col">
-      <ul v-if="pickedFiles.length" class="rows">
-        <li v-for="f in pickedFiles" :key="f.id" class="row-item">
-          <div class="row-main row-static">
-            <span class="row-body">
-              <span class="row-title-row">
-                <span class="row-title ws-truncate">{{ f.name || f.id }}</span>
-              </span>
-              <span class="row-desc ws-truncate">{{ f.mimeType }}</span>
-            </span>
-            <WsIconButton icon="trash" label="Remove" danger
-                          class="act-reveal" @click.stop="removePicked(f)" />
+      <ul v-if="pickedFiles.length" class="ws-rc-list">
+        <li v-for="f in pickedFiles" :key="f.id" class="ws-rc-card">
+          <div class="ws-rc-main ws-rc-static">
+            <div class="ws-rc-top">
+              <span class="ws-rc-title ws-truncate">{{ f.name || f.id }}</span>
+              <WsIconButton icon="trash" small label="Remove" danger
+                            class="ws-rc-reveal" @click.stop="removePicked(f)" />
+            </div>
+            <p v-if="f.mimeType" class="ws-rc-desc ws-truncate">{{ f.mimeType }}</p>
           </div>
         </li>
       </ul>
@@ -696,53 +684,18 @@ defineExpose({ load, saveable });
 </template>
 
 <style scoped>
-/* Rows: WsRow anatomy inlined (multi-line rows), token measures. */
-.section-label {
-  padding: 10px 16px 4px;
-  font-size: var(--ws-fs-11); font-weight: 600; color: var(--ws-muted);
-  text-transform: uppercase; letter-spacing: .05em;
-}
-.rows { list-style: none; margin: 0; padding: 2px 8px 12px; display: flex; flex-direction: column; gap: 2px; }
-.row-item { border-radius: var(--ws-radius-md); }
-.row-main {
-  display: flex; align-items: flex-start; gap: 10px;
-  min-height: 38px; padding: 6px 8px;
-  border-radius: var(--ws-radius-md);
-  color: var(--ws-muted); text-align: left; width: 100%;
-  transition: background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease;
-}
-.row-main:not(.row-static) { cursor: pointer; }
-.row-main:not(.row-static):hover, .row-main:focus-visible { background: var(--ws-surface-50); color: var(--ws-ink); }
-.row-main:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: -2px; }
-.row-leading { flex: none; padding-top: 2px; display: inline-grid; place-items: center; }
 .led-on { color: var(--ws-primary); }
 .led-off { color: var(--ws-muted); }
-.row-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.row-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.row-title { font-size: var(--ws-fs-13); font-weight: 500; color: var(--ws-ink); min-width: 0; }
-.row-desc { font-size: var(--ws-fs-12); color: var(--ws-muted); font-variant-numeric: tabular-nums; }
-.test-chip {
-  flex: none; align-self: center; padding: 3px 8px; cursor: pointer;
-  border: 1px solid var(--ws-border); border-radius: var(--ws-radius-md);
-  background: none; color: var(--ws-ink);
-  font-size: var(--ws-fs-12); font-weight: 500; font-family: var(--ws-font-ui);
-  transition: background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease, border-color var(--ws-dur-fast) ease;
-}
-.test-chip:hover:not(:disabled) { background: color-mix(in srgb, var(--ws-primary-light) 45%, transparent); color: var(--ws-primary); border-color: color-mix(in srgb, var(--ws-primary) 35%, var(--ws-border)); }
-.test-chip-quiet { color: var(--ws-muted); }
-.test-chip:disabled { opacity: .5; cursor: not-allowed; }
+.mcp-url { font-family: var(--ws-font-mono); font-size: var(--ws-fs-11); }
+.test-btn-quiet { color: var(--ws-muted); }
 .connect-link {
-  flex: none; align-self: center; padding: 2px 2px; cursor: pointer;
+  flex: none; padding: 2px 2px; cursor: pointer;
   border: 0; background: none; color: var(--ws-primary);
   font-size: var(--ws-fs-12); font-weight: 600; font-family: var(--ws-font-ui);
   transition: color var(--ws-dur-fast) ease;
 }
 .connect-link:hover:not(:disabled) { text-decoration: underline; }
 .connect-link:disabled { opacity: .5; cursor: not-allowed; }
-@media (hover: hover) {
-  .act-reveal { opacity: 0; }
-  .row-item:hover .act-reveal, .row-item:focus-within .act-reveal { opacity: 1; }
-}
 
 .panel-search {
   width: 100%; background: none; border: 0; outline: none;

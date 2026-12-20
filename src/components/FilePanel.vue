@@ -1324,7 +1324,6 @@ defineExpose({ openUploadMenu, ops, progress, uploadPct, uploadLabel, uploadSavi
          the user mid-filter — typing shrinks the list below the threshold,
          the field vanishes, and the filter text becomes uneditable. -->
     <template #search>
-      <WsIcon name="search" :size="14" class="files-search-icon" />
       <input v-model="search" type="text" placeholder="Search files" class="files-search" aria-label="Search files" />
     </template>
 

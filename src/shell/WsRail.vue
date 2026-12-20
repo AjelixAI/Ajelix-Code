@@ -26,6 +26,7 @@ defineProps({
 const shell = useShell();
 
 const activeName = computed(() => shell.dockPanel.value);
+const runningPlaybooksCount = computed(() => shell?.runningPlaybookIds?.value?.length || 0);
 
 function onNav(name) {
   // openDock already implements toggle: same name → closes.
@@ -47,8 +48,15 @@ function onNav(name) {
           <span class="ws-spin ws-rail-spinner"></span>
         </span>
         <span v-else-if="p.name === 'tasks' && pendingTodos" class="ws-rail-badge ws-rail-badge--dot" aria-hidden="true"></span>
+        <span v-else-if="p.name === 'playbooks' && runningPlaybooksCount > 0" class="ws-rail-badge ws-rail-badge--spin" aria-hidden="true">
+          <span class="ws-spin ws-rail-spinner"></span>
+        </span>
       </span>
       <span v-if="!shell.isRailIcons.value" class="ws-rail-label">{{ p.label }}</span>
+      <span v-if="p.name === 'playbooks' && runningPlaybooksCount > 0 && !shell.isRailIcons.value"
+            class="ws-rail-count" :title="`${runningPlaybooksCount} playbook${runningPlaybooksCount > 1 ? 's' : ''} running`">
+        {{ runningPlaybooksCount }}
+      </span>
     </button>
 
     <div class="ws-rail-spacer" aria-hidden="true"></div>
@@ -98,6 +106,22 @@ function onNav(name) {
   background: var(--ws-primary);
 }
 .ws-rail-badge--spin { width: 10px; height: 10px; display: grid; place-items: center; background: var(--ws-surface); border-radius: 999px; }
+.ws-rail-count {
+  margin-left: auto;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ws-primary) 14%, transparent);
+  color: var(--ws-primary);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
 .ws-rail-spinner {
   width: 9px; height: 9px; border-radius: 999px; display: inline-block;
   border: 1.5px solid var(--ws-border); border-top-color: var(--ws-primary);

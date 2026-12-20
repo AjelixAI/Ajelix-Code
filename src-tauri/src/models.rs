@@ -387,6 +387,73 @@ pub struct McpManifest {
     pub extra: JsonObject,
 }
 
+fn default_schedule_mode() -> String {
+    "agent".to_owned()
+}
+
+fn default_notify_policy() -> String {
+    "on_significant".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybookSchedule {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Standard 5-field cron expression in local system time, e.g. "0 * * * *".
+    #[serde(default)]
+    pub cron: String,
+    /// Execution mode: "agent" | "script".
+    #[serde(default = "default_schedule_mode")]
+    pub mode: String,
+    /// Shell command executed first when `mode == "script"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_command: Option<String>,
+    /// When `mode == "script"`, hand non-empty output or non-zero exit to the AI playbook.
+    #[serde(default)]
+    pub escalate_to_ai: bool,
+    /// Bound project ID (working directory + inherited tool/shell permissions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Optional agent ID/key to run this playbook with (defaults to General agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Optional model override for scheduled runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Notification policy: "on_significant" | "always" | "on_error" | "never".
+    #[serde(default = "default_notify_policy")]
+    pub notify_policy: String,
+    /// If the machine was asleep across a scheduled tick, run once on wake.
+    #[serde(default)]
+    pub run_on_missed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybookRunRecord {
+    pub id: String,
+    pub playbook_id: String,
+    pub playbook_name: String,
+    pub trigger: String,
+    pub mode: String,
+    pub started_at: String,
+    pub finished_at: String,
+    pub duration_ms: u64,
+    pub status: String,
+    pub notified: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playbook {
@@ -399,6 +466,8 @@ pub struct Playbook {
     pub content: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<PlaybookSchedule>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]

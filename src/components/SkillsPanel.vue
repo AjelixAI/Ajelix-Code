@@ -24,7 +24,7 @@ import { useConfirm } from '../ui/confirm.js';
 import { useChatStore } from '../stores/chat.js';
 import { api, ApiError, ApiUnauthorized, friendlyError } from '../utils/api.js';
 import { usePanelFeed } from '../composables/usePanelFeed.js';
-import { WsChip, WsDialog, WsIcon, WsIconButton, WsInput, WsButton, WsMenu, WsMenuItem, WsMenuDivider } from '../ui/index.js';
+import { WsDialog, WsIcon, WsIconButton, WsInput, WsButton, WsMenu, WsMenuItem, WsMenuDivider } from '../ui/index.js';
 import WsPanel from '../panels/WsPanel.vue';
 import WsPanelEmpty from '../panels/WsPanelEmpty.vue';
 import SkillContentDialog from './SkillContentDialog.vue';
@@ -457,42 +457,38 @@ defineExpose({ load });
                   hint="Browse the gallery or add your own from GitHub."
                   cta-label="Add skill" cta-variant="primary" @cta="openCustomMode('github')" />
     <template v-else>
-      <ul class="rows">
-        <li v-for="s in filteredRows" :key="s.id" class="row-item">
-          <div class="row-main" role="button" tabindex="0" :aria-label="`Open ${s.name}`"
+      <ul class="ws-rc-list">
+        <li v-for="s in filteredRows" :key="s.id" class="ws-rc-card">
+          <div class="ws-rc-main row-main" :class="{ 'row-off': !installedNames.has(s.name) }"
+               role="button" tabindex="0" :aria-label="`Open ${s.name}`"
                @click="viewSkill(s)" @keydown.enter="viewSkill(s)" @keydown.space.prevent="viewSkill(s)">
-            <span class="row-leading">
-              <WsIcon name="bolt" :size="14" :class="installedNames.has(s.name) ? 'led-on' : 'led-off'" />
-            </span>
-            <span class="row-body">
-              <span class="row-title-row">
-                <!-- Both lines truncate (.ws-truncate), so hover is the only way
-                     to read the full text. PrimeVue tooltip (top, showDelay 0)
-                     matches Cloud Chat's SkillsPanel, WsPanel's hint, and
-                     AgentEditorDialog; the native `title` stays as fallback. -->
-                <span class="row-title ws-truncate" :title="s.name"
-                      v-tooltip.top="{ value: s.name, showDelay: 0 }">{{ s.name }}</span>
-                <WsChip v-if="s.isFeatured" title="Featured" class="featured-chip">Featured</WsChip>
+            <div class="ws-rc-top">
+              <WsIcon name="bolt" :size="14" :class="installedNames.has(s.name) ? 'led-on' : 'led-off'" class="ws-rc-icon" />
+              <span class="ws-rc-title row-title ws-truncate" :title="s.name"
+                    v-tooltip.top="{ value: s.name, showDelay: 0 }">{{ s.name }}</span>
+              <span v-if="s.isFeatured" title="Featured" class="ws-rc-tag">Featured</span>
+              <Switch :modelValue="installedNames.has(s.name)"
+                      class="row-switch"
+                      :title="installedNames.has(s.name) ? 'Installed — agents in this project use it' : 'Install for this project'"
+                      :disabled="busy === s.id || busy === s.name"
+                      :aria-label="`${installedNames.has(s.name) ? 'Uninstall' : 'Install'} ${s.name}`"
+                      @click.stop
+                      @update:modelValue="toggleSkill(s)" />
+            </div>
+            <p v-if="s.description" class="ws-rc-desc row-desc" :title="s.description"
+               v-tooltip.top="{ value: s.description, showDelay: 0 }">{{ s.description }}</p>
+            <div class="ws-rc-foot">
+              <span class="ws-rc-meta ws-truncate">
+                <span v-if="s.plugin" class="plugin-origin ws-truncate" :title="`via ${s.plugin}`"
+                      v-tooltip.top="{ value: `via ${s.plugin}`, showDelay: 0 }">via {{ s.plugin }}</span>
+                <template v-else>{{ installedNames.has(s.name) ? 'Active in project' : 'Off for project' }}</template>
               </span>
-              <span v-if="s.description" class="row-desc ws-truncate" :title="s.description"
-                    v-tooltip.top="{ value: s.description, showDelay: 0 }">{{ s.description }}</span>
-              <span v-if="s.plugin" class="row-desc ws-truncate plugin-origin" :title="`via ${s.plugin}`"
-                    v-tooltip.top="{ value: `via ${s.plugin}`, showDelay: 0 }">via {{ s.plugin }}</span>
-            </span>
-            <!-- Switch = installed in this project: on = agents use it,
-                 off = not installed. -->
-            <Switch :modelValue="installedNames.has(s.name)"
-                    class="row-switch"
-                    :title="installedNames.has(s.name) ? 'Installed — agents in this project use it' : 'Install for this project'"
-                    :disabled="busy === s.id || busy === s.name"
-                    :aria-label="`${installedNames.has(s.name) ? 'Uninstall' : 'Install'} ${s.name}`"
-                    @click.stop
-                    @update:modelValue="toggleSkill(s)" />
-            <!-- Org-manager delete: removes the skill from the ORG library
-                 (all projects lose it; project installs are swept too). -->
-            <WsIconButton v-if="canManage" icon="trash" label="Delete skill" danger
-                          class="row-act" :disabled="busy === s.id || busy === s.name"
-                          @click.stop="removeSkill(s)" />
+              <span v-if="canManage" class="ws-rc-actions">
+                <WsIconButton icon="trash" small label="Delete skill" danger
+                              class="ws-rc-reveal" :disabled="busy === s.id || busy === s.name"
+                              @click.stop="removeSkill(s)" />
+              </span>
+            </div>
           </div>
         </li>
       </ul>
@@ -571,35 +567,9 @@ defineExpose({ load });
 </template>
 
 <style scoped>
-/* Rows: WsRow anatomy inlined (this panel needs multi-line rows — the
-   38px single-line WsRow doesn't carry a title + desc + 3 trailing
-   controls), built from the same token measures. */
-.rows { list-style: none; margin: 0; padding: 4px 8px 12px; display: flex; flex-direction: column; gap: 2px; }
-.row-item { border-radius: var(--ws-radius-md); }
-.row-main {
-  display: flex; align-items: flex-start; gap: 10px;
-  min-height: 38px; padding: 6px 8px;
-  border-radius: var(--ws-radius-md); cursor: pointer;
-  color: var(--ws-muted); text-align: left; width: 100%;
-  transition: background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease;
-}
-.row-main:hover, .row-main:focus-visible { background: var(--ws-surface-50); color: var(--ws-ink); }
-.row-main:focus-visible { outline: 2px solid var(--ws-primary); outline-offset: -2px; }
-.row-leading { flex: none; padding-top: 2px; display: inline-grid; place-items: center; }
 .led-on { color: var(--ws-primary); }
 .led-off { color: var(--ws-muted); }
-.row-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.row-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.row-title { font-size: var(--ws-fs-13); font-weight: 500; color: var(--ws-ink); min-width: 0; }
-.featured-chip { flex: none; padding: 0 5px; font-size: var(--ws-fs-11); font-family: var(--ws-font-ui); }
-.row-desc { font-size: var(--ws-fs-12); color: var(--ws-muted); }
-.row-switch { flex: none; margin-top: 2px; }
-.row-act { flex: none; }
-/* Hover-reveal for the admin delete; touch devices keep it visible. */
-@media (hover: hover) {
-  .row-act { opacity: 0; }
-  .row-item:hover .row-act, .row-item:focus-within .row-act { opacity: 1; }
-}
+.row-switch { flex: none; margin-left: 2px; }
 
 /* Search slot input — borderless, hairline row comes from WsPanel */
 .panel-search {
@@ -624,8 +594,8 @@ defineExpose({ load });
 .monaco-host { height: 224px; border: 1px solid var(--ws-border); border-radius: var(--ws-radius-md); overflow: hidden; }
 .dialog-sub { display: block; margin-top: 1px; font-size: var(--ws-fs-11); font-weight: 400; color: var(--ws-muted); }
 
-.plugin-origin { opacity: .7; font-size: var(--ws-fs-11); }
-.section-foot { padding: 8px 16px 12px; }
+.plugin-origin { opacity: .8; }
+.section-foot { padding: 4px 2px 10px; }
 .foot-link {
   border: 0; background: none; padding: 0; cursor: pointer;
   color: var(--ws-muted); font-size: var(--ws-fs-12); font-family: var(--ws-font-ui);
