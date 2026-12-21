@@ -153,6 +153,12 @@ pub struct BillingSummary {
     pub credit_balance_usd: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_use_ai: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_subscription: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

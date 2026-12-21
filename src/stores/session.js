@@ -28,6 +28,8 @@ export const useSessionStore = defineStore('session', () => {
 
   function isBillingBlocked(b) {
     if (!b) return false;
+    // Canonical backend truth (BillingAccessState).
+    if (typeof b.canUseAi === 'boolean') return !b.canUseAi;
     if (String(b.billingMode || '').toLowerCase() === 'banktransfer') return false;
     const hasCredits = Number(b.creditBalanceUsd ?? 0) > 0;
     const st = String(b.billingStatus || '').toLowerCase();

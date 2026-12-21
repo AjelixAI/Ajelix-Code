@@ -46,7 +46,7 @@ const billingStatusLabel = computed(() => {
   if (!raw || typeof raw !== 'string') return '';
   const st = raw.toLowerCase();
   const credits = Number(b?.creditBalanceUsd ?? 0);
-  if ((st === 'pendingsetup' || st === 'canceled') && credits > 0) {
+  if (b?.accessMode === 'prepaid' || ((st === 'pendingsetup' || st === 'canceled') && credits > 0)) {
     const sym = b?.currency === 'USD' ? '$' : '€';
     return `Prepaid · ${sym}${credits.toFixed(2)}`;
   }
