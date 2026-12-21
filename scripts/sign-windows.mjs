@@ -83,25 +83,31 @@ function run(args, label) {
 }
 
 function signWithTrustedSigning() {
-  const endpoint = process.env.AZURE_TRUSTED_SIGNING_ENDPOINT;
-  const account = process.env.AZURE_TRUSTED_SIGNING_ACCOUNT;
-  const profile = process.env.AZURE_TRUSTED_SIGNING_PROFILE;
-  if (!endpoint || !account || !profile) return false;
-
-  // Trusted Signing needs the metadata JSON that points signtool at the dlib.
   const metadata = path.join(SRC_TAURI, 'trusted-signing-metadata.json');
-  if (!existsSync(metadata)) {
-    return fail(
-      'AZURE_TRUSTED_SIGNING_* is set but src-tauri/trusted-signing-metadata.json is missing',
-    );
-  }
+  const dlib = path.join(SRC_TAURI, 'Azure.CodeSigning.Dlib.dll');
+  if (!existsSync(metadata) || !existsSync(dlib)) return false;
+
+  const hasServicePrincipal = Boolean(
+    process.env.AZURE_TENANT_ID
+    && process.env.AZURE_CLIENT_ID
+    && process.env.AZURE_CLIENT_SECRET,
+  );
+  const hasExplicitFlags = Boolean(
+    process.env.AZURE_TRUSTED_SIGNING_ENDPOINT
+    && process.env.AZURE_TRUSTED_SIGNING_ACCOUNT
+    && process.env.AZURE_TRUSTED_SIGNING_PROFILE,
+  );
+  const useCliAuth = process.env.AZURE_TRUSTED_SIGNING_USE_CLI === '1';
+
+  if (!hasServicePrincipal && !hasExplicitFlags && !useCliAuth) return false;
+
   run(
     [
       'sign', '/v', '/debug',
       '/fd', 'SHA256',
       '/tr', process.env.AZURE_TRUSTED_SIGNING_TIMESTAMP ?? 'http://timestamp.acs.microsoft.com',
       '/td', 'SHA256',
-      '/dlib', path.join(SRC_TAURI, 'Azure.CodeSigning.Dlib.dll'),
+      '/dlib', dlib,
       '/dmdf', metadata,
       target,
     ],

@@ -79,9 +79,24 @@ function token() {
 const hash = await sha256(artifact);
 const signature = readFileSync(signatureFile, 'utf8').trim();
 
-// The signing state is recorded in the notes rather than hidden: users deserve
-// to know before Windows warns them.
-const signed = process.env.SIGNED_BUILD === '1';
+// Detect real Authenticode signature on the built installer rather than
+// trusting an env var that can drift from the bytes being uploaded.
+function detectAuthenticodeSigned(filePath) {
+  if (process.env.SIGNED_BUILD === '1') return true;
+  if (process.platform !== 'win32') return false;
+  try {
+    const out = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-Command', `(Get-AuthenticodeSignature -LiteralPath '${filePath.replace(/'/g, "''")}').Status`],
+      { encoding: 'utf8' },
+    ).trim();
+    return out === 'Valid';
+  } catch {
+    return false;
+  }
+}
+
+const signed = detectAuthenticodeSigned(artifact);
 const sizeMb = (readFileSync(artifact).length / 1e6).toFixed(1);
 
 const defaultNotes = `AjelixCode ${version}
