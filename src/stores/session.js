@@ -29,9 +29,12 @@ export const useSessionStore = defineStore('session', () => {
   function isBillingBlocked(b) {
     if (!b) return false;
     if (String(b.billingMode || '').toLowerCase() === 'banktransfer') return false;
-    if (b.needsSubscriptionSetup) return true;
+    const hasCredits = Number(b.creditBalanceUsd ?? 0) > 0;
     const st = String(b.billingStatus || '').toLowerCase();
-    return st === 'canceled' || st === 'pastdue';
+    if (st === 'pastdue') return true;
+    if (hasCredits && (st === 'pendingsetup' || st === 'canceled')) return false;
+    if (b.needsSubscriptionSetup) return true;
+    return st === 'canceled';
   }
 
   const billingStatus = computed(() => String(billing.value?.billingStatus || '').toLowerCase());

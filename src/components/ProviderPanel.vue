@@ -41,8 +41,15 @@ const ajelixEmail = ref('');
 const providers = ref([]);
 
 const billingStatusLabel = computed(() => {
-  const raw = session.billing?.billingStatus;
+  const b = session.billing;
+  const raw = b?.billingStatus;
   if (!raw || typeof raw !== 'string') return '';
+  const st = raw.toLowerCase();
+  const credits = Number(b?.creditBalanceUsd ?? 0);
+  if ((st === 'pendingsetup' || st === 'canceled') && credits > 0) {
+    const sym = b?.currency === 'USD' ? '$' : '€';
+    return `Prepaid · ${sym}${credits.toFixed(2)}`;
+  }
   return raw.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 });
 

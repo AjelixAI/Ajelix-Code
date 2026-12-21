@@ -138,7 +138,7 @@ impl std::error::Error for AuthError {}
 
 pub type Result<T, E = AuthError> = std::result::Result<T, E>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BillingSummary {
     #[serde(default)]
@@ -149,6 +149,10 @@ pub struct BillingSummary {
     pub billing_status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_manage_billing: Option<bool>,
+    #[serde(default)]
+    pub credit_balance_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
