@@ -166,6 +166,10 @@ let release = null;
 try {
   release = await api(`${API}/repos/${FEED_REPO}/releases/tags/${tag}`);
   console.log(`[release] reusing existing ${tag}`);
+  await api(`${API}/repos/${FEED_REPO}/releases/${release.id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ name: `AjelixCode ${version}`, body }),
+  });
 } catch {
   release = await api(`${API}/repos/${FEED_REPO}/releases`, {
     method: 'POST',
