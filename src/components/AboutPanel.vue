@@ -4,8 +4,8 @@
 -->
 <script setup>
 import { ref, computed, onMounted } from 'vue';
-import { check } from '@tauri-apps/plugin-updater';
 import { getAppVersion, getDiagnosticsPath, getDiagnosticsTail, revealDiagnostics } from '../utils/desktopApi.js';
+import { useUpdater } from '../utils/updater.js';
 import WsPanel from '../panels/WsPanel.vue';
 import { WsButton } from '../ui/index.js';
 import { useToast } from '../ui/toast.js';
@@ -15,18 +15,20 @@ const props = defineProps({
 });
 const open = defineModel('open', { type: Boolean, default: true });
 const toast = useToast();
+const updater = useUpdater();
 
-const updateState = ref('idle');   // idle | checking | uptodate | installed | error
-const updateVersion = ref('');
-const updateError = ref('');
 const logPath = ref('');
 const appVersion = ref('');
 
 const statusText = computed(() => {
-  if (updateState.value === 'checking') return 'Checking…';
-  if (updateState.value === 'uptodate') return 'Up to date';
-  if (updateState.value === 'installed') return `v${updateVersion.value} ready (restart to apply)`;
-  if (updateState.value === 'error') return updateError.value || 'Update check failed';
+  const st = updater.state.value;
+  const ver = updater.availableVersion.value;
+  if (st === 'checking') return 'Checking…';
+  if (st === 'available') return `Update v${ver} available`;
+  if (st === 'downloading') return `Downloading v${ver}…`;
+  if (st === 'uptodate') return 'Up to date';
+  if (st === 'installed') return `v${ver} ready (restart to apply)`;
+  if (st === 'error') return updater.errorMessage.value || 'Update check failed';
   return 'Check for the latest release';
 });
 
@@ -38,31 +40,11 @@ async function load() {
 onMounted(load);
 
 async function checkForUpdates() {
-  if (updateState.value === 'checking') return;
-  updateState.value = 'checking';
-  updateError.value = '';
-  try {
-    const update = await check();
-    if (!update) {
-      updateState.value = 'uptodate';
-      return;
-    }
-    updateVersion.value = update.version;
-    await update.downloadAndInstall((event) => {
-      if (event.event === 'Finished') {
-        toast.add({
-          severity: 'success',
-          summary: 'Update installed',
-          detail: `AjelixCode ${update.version} is ready. Restart to use it.`,
-          life: 8000,
-        });
-      }
-    });
-    updateState.value = 'installed';
-  } catch (e) {
-    updateState.value = 'error';
-    updateError.value = e?.message || 'Update check failed.';
-  }
+  await updater.checkForUpdate({ silent: false });
+}
+
+async function installUpdate() {
+  await updater.installAvailableUpdate(toast);
 }
 
 async function copyDiagnostics() {
@@ -110,11 +92,26 @@ async function showLogFolder() {
       <div class="about-label">Updates</div>
       <div class="about-card">
         <div class="about-card-row">
-          <span class="about-status" :class="{ 'is-error': updateState === 'error', 'is-ok': updateState === 'uptodate' || updateState === 'installed' }">
+          <span class="about-status" :class="{ 'is-error': updater.state.value === 'error', 'is-ok': updater.state.value === 'uptodate' || updater.state.value === 'installed' || updater.state.value === 'available' }">
             {{ statusText }}
           </span>
-          <WsButton variant="secondary" size="sm" :disabled="updateState === 'checking'" @click="checkForUpdates">
-            {{ updateState === 'checking' ? 'Checking…' : 'Check for updates' }}
+          <WsButton
+            v-if="updater.state.value === 'available' || updater.state.value === 'downloading'"
+            variant="primary"
+            size="sm"
+            :disabled="updater.state.value === 'downloading'"
+            @click="installUpdate"
+          >
+            {{ updater.state.value === 'downloading' ? 'Installing…' : 'Install update' }}
+          </WsButton>
+          <WsButton
+            v-else
+            variant="secondary"
+            size="sm"
+            :disabled="updater.state.value === 'checking' || updater.state.value === 'installed'"
+            @click="checkForUpdates"
+          >
+            {{ updater.state.value === 'checking' ? 'Checking…' : updater.state.value === 'installed' ? 'Restart to apply' : 'Check for updates' }}
           </WsButton>
         </div>
       </div>

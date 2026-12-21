@@ -12,6 +12,7 @@ import WsDialog from '../ui/WsDialog.vue';
 import WsIcon from '../ui/WsIcon.vue';
 import { useShell } from '../shell/useShell.js';
 import { useChatStore } from '../stores/chat.js';
+import { useUpdater } from '../utils/updater.js';
 
 const ProviderPanel = defineAsyncComponent(() => import('./ProviderPanel.vue'));
 const PermissionsPanel = defineAsyncComponent(() => import('./PermissionsPanel.vue'));
@@ -19,6 +20,7 @@ const AboutPanel = defineAsyncComponent(() => import('./AboutPanel.vue'));
 
 const shell = useShell();
 const chat = useChatStore();
+const updater = useUpdater();
 
 const TABS = [
   { id: 'general', label: 'General', icon: 'sliders-h' },
@@ -175,6 +177,7 @@ function setMode(mode) {
                 @click="selectTab(t.id)">
           <WsIcon :name="t.icon" :size="14" class="set-nav-ico" />
           <span class="set-nav-label">{{ t.label }}</span>
+          <span v-if="t.id === 'about' && updater.hasUpdate.value" class="set-nav-dot" aria-label="Update available"></span>
         </button>
       </nav>
 
@@ -397,6 +400,14 @@ function setMode(mode) {
 
 .set-nav-ico { flex: none; color: inherit; }
 .set-nav-label { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.set-nav-dot {
+  margin-left: auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #f59e0b;
+  flex: none;
+}
 
 .set-pane {
   display: flex;

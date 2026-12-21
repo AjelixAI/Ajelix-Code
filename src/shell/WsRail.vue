@@ -15,6 +15,7 @@ import { computed } from 'vue';
 import { VISIBLE_PANELS } from './registry.js';
 import WsIcon from '../ui/WsIcon.vue';
 import { useShell } from './useShell.js';
+import { useUpdater } from '../utils/updater.js';
 
 defineProps({
   /** Agent currently streaming — Tasks link shows a running spinner. */
@@ -24,6 +25,17 @@ defineProps({
 });
 
 const shell = useShell();
+const updater = useUpdater();
+
+const settingsTitle = computed(() => {
+  if (updater.state.value === 'installed' && updater.availableVersion.value) {
+    return `Settings — Update v${updater.availableVersion.value} ready (restart to apply)`;
+  }
+  if (updater.hasUpdate.value && updater.availableVersion.value) {
+    return `Settings — Update v${updater.availableVersion.value} available (Ctrl+,)`;
+  }
+  return 'Settings (Ctrl+,)';
+});
 
 const activeName = computed(() => shell.dockPanel.value);
 const runningPlaybooksCount = computed(() => shell?.runningPlaybookIds?.value?.length || 0);
@@ -64,10 +76,11 @@ function onNav(name) {
     <button type="button"
             class="ws-rail-link ws-rail-settings"
             :class="{ active: shell.settingsOpen.value }"
-            title="Settings (Ctrl+,)"
+            :title="settingsTitle"
             @click="shell.openSettings('general')">
       <span class="ws-rail-ico" aria-hidden="true">
         <WsIcon name="sliders-h" :size="14" />
+        <span v-if="updater.hasUpdate.value" class="ws-rail-badge ws-rail-badge--update" aria-hidden="true"></span>
       </span>
       <span v-if="!shell.isRailIcons.value" class="ws-rail-label">Settings</span>
     </button>
@@ -104,6 +117,11 @@ function onNav(name) {
 .ws-rail-badge--dot {
   width: 6px; height: 6px; border-radius: 999px;
   background: var(--ws-primary);
+}
+.ws-rail-badge--update {
+  width: 7px; height: 7px; border-radius: 999px;
+  background: #f59e0b;
+  box-shadow: 0 0 0 1.5px var(--ws-surface);
 }
 .ws-rail-badge--spin { width: 10px; height: 10px; display: grid; place-items: center; background: var(--ws-surface); border-radius: 999px; }
 .ws-rail-count {

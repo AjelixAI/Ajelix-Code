@@ -36,6 +36,7 @@ import WsDock from '../ui/WsDock.vue';
 import SettingsDialog from '../components/SettingsDialog.vue';
 import { PANELS } from './registry.js';
 import { createShellState } from './useShell.js';
+import { startAutoUpdatePolling } from '../utils/updater.js';
 
 const props = defineProps({
   /** Exclusive active panel name | null (host-derived, persisted there). */
@@ -110,8 +111,16 @@ function onShellKeydown(e) {
     shell.sidebarOpen.value = false;
   }
 }
-onMounted(() => window.addEventListener('keydown', onShellKeydown));
-onBeforeUnmount(() => window.removeEventListener('keydown', onShellKeydown));
+let stopUpdatePolling = null;
+onMounted(() => {
+  window.addEventListener('keydown', onShellKeydown);
+  stopUpdatePolling = startAutoUpdatePolling();
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onShellKeydown);
+  stopUpdatePolling?.();
+  stopUpdatePolling = null;
+});
 </script>
 
 <template>
