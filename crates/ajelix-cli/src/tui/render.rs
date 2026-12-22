@@ -2,8 +2,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::Frame;
 
@@ -17,6 +16,7 @@ use super::{
 const BRAND: Color = Color::Rgb(109, 40, 217); // --ws-primary (light) #6d28d9 — active selection fill with white text
 const BRAND_TINT: Color = Color::Rgb(46, 16, 101); // --ws-primary-light #2e1065 — velvet violet pill fill
 const BRAND_SOFT: Color = Color::Rgb(167, 139, 250); // --ws-primary (dark) #a78bfa — 7.1:1 AAA accent
+const INLINE_CODE_FG: Color = Color::Rgb(196, 181, 253); // violet-200 #c4b5fd — 10.4:1 AAA crisp inline code
 const TEXT: Color = Color::Rgb(236, 236, 238); // --ws-ink #ececee — 15.6:1 AAA warm zinc prose
 const MUTED: Color = Color::Rgb(154, 155, 164); // --ws-muted #9a9ba4 — 6.9:1 AA+ secondary
 const DIM: Color = Color::Rgb(126, 131, 144); // --ws-faint lifted to 4.9:1 AA metadata & hints
@@ -24,8 +24,8 @@ const HAIRLINE: Color = Color::Rgb(56, 58, 66); // --ws-border zinc hairline
 const OK: Color = Color::Rgb(52, 211, 153); // --ws-success #34d399 — 10.2:1 AAA
 const WARN: Color = Color::Rgb(251, 191, 36); // amber 400 — 11.2:1 AAA
 const ERR: Color = Color::Rgb(248, 113, 113); // --ws-error #f87171 — 7.6:1 AAA
-const CODE_BG: Color = Color::Rgb(23, 24, 28); // --ws-surface #17181c
-const USER_BG: Color = Color::Rgb(31, 32, 36); // --ws-surface-100 #1f2024
+const CODE_BG: Color = Color::Rgb(24, 25, 31); // --ws-surface #18191f
+const USER_BG: Color = Color::Rgb(29, 30, 38); // warm slate-zinc turn banner
 
 // Real Ajelix open-bottom apex logo mark with subtle Ajelix violet gradient.
 const AJELIX_LOGO: &[(&str, Color)] = &[
@@ -38,7 +38,7 @@ const AJELIX_LOGO: &[(&str, Color)] = &[
 
 // Soft breathing wave (replaces harsh braille spinner for calm editorial presence).
 const BREATHE: &[&str] = &["• · ·", "· • ·", "· · •", "· • ·"];
-const MAX_CONTENT_WIDTH: u16 = 100;
+const MAX_CONTENT_WIDTH: u16 = 104;
 
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
@@ -98,7 +98,7 @@ fn centered_column(area: Rect, max_w: u16) -> Rect {
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(10), Constraint::Length(40)])
+        .constraints([Constraint::Min(10), Constraint::Length(46)])
         .split(area);
 
     let mut left = vec![
@@ -119,12 +119,33 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     }
     f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
 
-    let right = Line::from(vec![
+    let mut right_spans = vec![
         Span::styled(app.active_agent_name.clone(), Style::default().fg(DIM)),
         Span::styled(" · ", Style::default().fg(DIM)),
         Span::styled(app.active_model_label(), Style::default().fg(MUTED)),
-    ]);
-    f.render_widget(Paragraph::new(right).alignment(Alignment::Right), cols[1]);
+    ];
+    if let Some(eff) = &app.reasoning_effort {
+        right_spans.push(Span::styled(" · ", Style::default().fg(DIM)));
+        right_spans.push(Span::styled(eff.clone(), Style::default().fg(BRAND_SOFT)));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+        cols[1],
+    );
+}
+
+fn compact_tool_name(raw: &str) -> &str {
+    match raw {
+        "read_file" => "read",
+        "write_file" => "write",
+        "edit_file" | "replace_in_file" => "edit",
+        "list_dir" | "list_directory" => "ls",
+        "grep_search" => "grep",
+        "glob_search" | "find_by_name" => "glob",
+        "web_search" => "search",
+        "fetch_url" | "read_url" => "fetch",
+        other => other,
+    }
 }
 
 fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
@@ -143,21 +164,43 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let breathe = BREATHE[(app.spinner_tick / 3) % BREATHE.len()];
     let content_width = inner.width.max(24) as usize;
-    let total_items = app.items.len();
+    let raw_len = app.items.len();
 
-    let is_tree_step = |it: &TranscriptItem| -> bool {
+    // Filter out silent intermediate collapsed-reasoning items so consecutive
+    // tool calls snap together into one crisp, unbroken timeline without
+    // spamming `◇ thought (Ctrl+T)` between every step.
+    let visible: Vec<(usize, &TranscriptItem)> = app
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(idx, it)| match it {
+            TranscriptItem::Assistant { reasoning, content } => {
+                if !content.trim().is_empty() || app.expand_reasoning {
+                    true
+                } else {
+                    // Only show collapsed empty-content thought if it is actively
+                    // streaming at the tail of an in-progress turn.
+                    app.is_running && *idx + 1 == raw_len && !reasoning.trim().is_empty()
+                }
+            }
+            _ => true,
+        })
+        .collect();
+
+    let is_tree_step = |(_, it): &(usize, &TranscriptItem)| -> bool {
         match it {
             TranscriptItem::Tool { .. } => true,
             TranscriptItem::Assistant { reasoning, content } => {
-                !reasoning.is_empty() && content.is_empty() && !app.expand_reasoning
+                !reasoning.is_empty() && content.trim().is_empty() && !app.expand_reasoning
             }
             _ => false,
         }
     };
 
-    for (idx, item) in app.items.iter().enumerate() {
-        let prev_step = idx > 0 && is_tree_step(&app.items[idx - 1]);
-        let next_step = idx + 1 < total_items && is_tree_step(&app.items[idx + 1]);
+    let vis_len = visible.len();
+    for (v_idx, &(orig_idx, item)) in visible.iter().enumerate() {
+        let prev_step = v_idx > 0 && is_tree_step(&visible[v_idx - 1]);
+        let next_step = v_idx + 1 < vis_len && is_tree_step(&visible[v_idx + 1]);
         let tree_joint = match (prev_step, next_step) {
             (false, false) => "  ── ",
             (false, true) => "  ╭─ ",
@@ -167,37 +210,24 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
 
         match item {
             TranscriptItem::User { text } => {
-                lines.push(Line::from(""));
-                let text_lines: Vec<&str> = text.lines().collect();
-                let max_line_w = text_lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-                // Short user prompts sit in a warm right-aligned bubble (matching AjelixCode Desktop's UserRow);
-                // long / multiline prompts align cleanly along the left rail for readability.
-                if text_lines.len() == 1 && max_line_w + 8 < content_width {
-                    let pad = content_width.saturating_sub(max_line_w + 5);
-                    lines.push(Line::from(vec![
-                        Span::raw(" ".repeat(pad)),
-                        Span::styled("  ", Style::default().bg(USER_BG)),
-                        Span::styled(
-                            format!("{} ", text_lines[0]),
-                            Style::default().fg(TEXT).bg(USER_BG),
-                        ),
-                        Span::styled("▐", Style::default().fg(BRAND_SOFT).bg(USER_BG)),
-                    ]));
-                } else {
-                    for (l_idx, line) in text_lines.iter().enumerate() {
-                        let prefix = if l_idx == 0 { " ▎ " } else { " │ " };
+                push_blank_once(&mut lines);
+                // Unified left-aligned full-width warm slate banner with signature Ajelix violet bar.
+                let avail = content_width.saturating_sub(3).max(12);
+                for raw_line in text.lines() {
+                    let wrapped = wrap_plain_str(raw_line, avail);
+                    for chunk in wrapped {
+                        let cw = str_width(&chunk);
+                        let pad = content_width.saturating_sub(2 + cw);
                         lines.push(Line::from(vec![
                             Span::styled(
-                                prefix,
+                                "▎ ",
                                 Style::default()
                                     .fg(BRAND_SOFT)
                                     .bg(USER_BG)
                                     .add_modifier(Modifier::BOLD),
                             ),
-                            Span::styled(
-                                format!("{line} "),
-                                Style::default().fg(TEXT).bg(USER_BG),
-                            ),
+                            Span::styled(chunk, Style::default().fg(TEXT).bg(USER_BG)),
+                            Span::styled(" ".repeat(pad), Style::default().bg(USER_BG)),
                         ]));
                     }
                 }
@@ -206,7 +236,10 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
             TranscriptItem::Assistant { reasoning, content } => {
                 if !reasoning.is_empty() {
                     if app.expand_reasoning {
-                        let header = if content.is_empty() && app.is_running {
+                        let header = if content.trim().is_empty()
+                            && app.is_running
+                            && orig_idx + 1 == raw_len
+                        {
                             format!("  {breathe}  thinking (Ctrl+T to collapse)")
                         } else {
                             format!(
@@ -214,53 +247,54 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                                 reasoning.chars().count()
                             )
                         };
+                        let (clipped_hdr, _) = clip_str_to_width(&header, content_width);
                         lines.push(Line::from(Span::styled(
-                            header,
+                            clipped_hdr,
                             Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
                         )));
+                        let r_avail = content_width.saturating_sub(6).max(12);
                         for r_line in reasoning.lines() {
-                            lines.push(Line::from(Span::styled(
-                                format!("    │ {r_line}"),
-                                Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
-                            )));
+                            for chunk in wrap_plain_str(r_line, r_avail) {
+                                lines.push(Line::from(vec![
+                                    Span::styled("    │ ", Style::default().fg(HAIRLINE)),
+                                    Span::styled(
+                                        chunk,
+                                        Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+                                    ),
+                                ]));
+                            }
                         }
-                        if !content.is_empty() {
+                        if !content.trim().is_empty() {
                             lines.push(Line::from(""));
                         }
-                    } else if content.is_empty() && app.is_running {
+                    } else if content.trim().is_empty()
+                        && app.is_running
+                        && orig_idx + 1 == raw_len
+                    {
                         let preview = reasoning
                             .lines()
                             .rev()
                             .find(|l| !l.trim().is_empty())
                             .unwrap_or("")
                             .trim();
-                        let short: String = preview.chars().take(66).collect();
+                        let avail = content_width.saturating_sub(7).max(12);
+                        let (short, _) = clip_str_to_width(preview, avail);
                         lines.push(Line::from(vec![
                             Span::styled(tree_joint, Style::default().fg(HAIRLINE)),
                             Span::styled("◇ ", Style::default().fg(BRAND_SOFT)),
-                            Span::styled(short, Style::default().fg(DIM).add_modifier(Modifier::ITALIC)),
-                        ]));
-                    } else if content.is_empty() {
-                        lines.push(Line::from(vec![
-                            Span::styled(tree_joint, Style::default().fg(HAIRLINE)),
                             Span::styled(
-                                "◇ thought (Ctrl+T)",
+                                short,
                                 Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
                             ),
                         ]));
-                    } else {
-                        lines.push(Line::from(Span::styled(
-                            "  ◇ thought (Ctrl+T)",
-                            Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
-                        )));
                     }
                 }
-                if !content.is_empty() {
+                if !content.trim().is_empty() {
                     if prev_step {
-                        lines.push(Line::from(""));
+                        push_blank_once(&mut lines);
                     }
                     render_markdown_lines(content, content_width, &mut lines);
-                    lines.push(Line::from(""));
+                    push_blank_once(&mut lines);
                 }
             }
             TranscriptItem::Tool {
@@ -282,61 +316,74 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 } else {
                     ("✓", OK)
                 };
-                let mut spans = vec![
-                    Span::styled(tree_joint, Style::default().fg(HAIRLINE)),
-                    Span::styled(glyph, Style::default().fg(color)),
-                    Span::raw(" "),
-                    Span::styled(name.clone(), Style::default().fg(MUTED)),
-                ];
-                if !summary.is_empty() {
-                    spans.push(Span::styled(
-                        format!("  {summary}"),
-                        Style::default().fg(DIM),
-                    ));
+                let verb = compact_tool_name(name).to_string();
+
+                // Build right-side metadata first so we know exact remaining width for summary.
+                let mut meta_spans: Vec<Span<'static>> = Vec::new();
+                let mut meta_w = 0usize;
+                if let Some(a) = added.filter(|v| *v > 0) {
+                    let s = format!("  +{a}");
+                    meta_w += str_width(&s);
+                    meta_spans.push(Span::styled(s, Style::default().fg(OK)));
                 }
-                if let Some(a) = added {
-                    if *a > 0 {
-                        spans.push(Span::styled(format!("  +{a}"), Style::default().fg(OK)));
-                    }
-                }
-                if let Some(r) = removed {
-                    if *r > 0 {
-                        spans.push(Span::styled(format!(" -{r}"), Style::default().fg(ERR)));
-                    }
+                if let Some(r) = removed.filter(|v| *v > 0) {
+                    let sp = if meta_spans.is_empty() { "  " } else { " " };
+                    let s = format!("{sp}-{r}");
+                    meta_w += str_width(&s);
+                    meta_spans.push(Span::styled(s, Style::default().fg(ERR)));
                 }
                 if *running {
                     let secs = started_at.elapsed().as_secs_f32();
                     if secs >= 0.2 {
-                        spans.push(Span::styled(
-                            format!("  {secs:.1}s"),
-                            Style::default().fg(BRAND_SOFT),
-                        ));
+                        let s = format!("  {secs:.1}s");
+                        meta_w += str_width(&s);
+                        meta_spans.push(Span::styled(s, Style::default().fg(BRAND_SOFT)));
                     }
-                } else if let Some(ms) = duration_ms {
-                    if *ms >= 150 {
+                } else if let Some(ms) = duration_ms.filter(|v| *v >= 150) {
+                    let s = format!("  {:.1}s", (ms as f32) / 1000.0);
+                    meta_w += str_width(&s);
+                    meta_spans.push(Span::styled(s, Style::default().fg(DIM)));
+                }
+
+                // Prefix: tree_joint (5) + glyph (1) + " " (1) + verb
+                let prefix_w = 7 + str_width(&verb);
+                let mut spans = vec![
+                    Span::styled(tree_joint, Style::default().fg(HAIRLINE)),
+                    Span::styled(glyph, Style::default().fg(color)),
+                    Span::raw(" "),
+                    Span::styled(verb, Style::default().fg(MUTED)),
+                ];
+                if !summary.is_empty() {
+                    let avail = content_width.saturating_sub(prefix_w + meta_w + 2);
+                    if avail >= 6 {
+                        let (clipped, _) = clip_str_to_width(summary, avail);
                         spans.push(Span::styled(
-                            format!("  {:.1}s", (*ms as f32) / 1000.0),
+                            format!("  {clipped}"),
                             Style::default().fg(DIM),
                         ));
                     }
                 }
+                spans.extend(meta_spans);
                 lines.push(Line::from(spans));
 
                 if app.expand_tools && !output.is_empty() {
                     let cont_rail = if next_step { "  │   " } else { "      " };
+                    let out_avail = content_width.saturating_sub(6).max(12);
                     for out_line in output.lines().take(18) {
-                        let style = if out_line.starts_with('+') && !out_line.starts_with("+++") {
+                        let clean_out = out_line.replace('\t', "    ");
+                        let (clipped_out, _) = clip_str_to_width(&clean_out, out_avail);
+                        let style = if clean_out.starts_with('+') && !clean_out.starts_with("+++") {
                             Style::default().fg(OK)
-                        } else if out_line.starts_with('-') && !out_line.starts_with("---") {
+                        } else if clean_out.starts_with('-') && !clean_out.starts_with("---") {
                             Style::default().fg(ERR)
-                        } else if out_line.starts_with("@@") {
+                        } else if clean_out.starts_with("@@") {
                             Style::default().fg(BRAND_SOFT)
                         } else {
                             Style::default().fg(DIM)
                         };
                         lines.push(Line::from(vec![
                             Span::styled(cont_rail, Style::default().fg(HAIRLINE)),
-                            Span::styled(out_line.to_string(), style),
+                            Span::styled(clipped_out, style),
                         ]));
                     }
                     let total = output.lines().count();
@@ -353,6 +400,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 tool_count,
                 added,
                 removed,
+                had_reasoning,
             } => {
                 let mut spans = vec![
                     Span::styled("  ✦ ", Style::default().fg(BRAND_SOFT)),
@@ -368,23 +416,35 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 if *added > 0 || *removed > 0 {
                     spans.push(Span::styled(" · ", Style::default().fg(DIM)));
                     if *added > 0 {
-                        spans.push(Span::styled(format!("+{added} "), Style::default().fg(OK)));
+                        spans.push(Span::styled(format!("+{added}"), Style::default().fg(OK)));
+                        if *removed > 0 {
+                            spans.push(Span::raw(" "));
+                        }
                     }
                     if *removed > 0 {
                         spans.push(Span::styled(format!("-{removed}"), Style::default().fg(ERR)));
                     }
                 }
+                if *had_reasoning && !app.expand_reasoning {
+                    spans.push(Span::styled(
+                        " · Ctrl+T thought",
+                        Style::default().fg(HAIRLINE),
+                    ));
+                }
                 lines.push(Line::from(spans));
-                lines.push(Line::from(""));
             }
             TranscriptItem::System { text, is_error } => {
                 let color = if *is_error { ERR } else { MUTED };
                 let prefix = if *is_error { "  ! " } else { "  · " };
-                lines.push(Line::from(Span::styled(
-                    format!("{prefix}{text}"),
-                    Style::default().fg(color),
-                )));
-                lines.push(Line::from(""));
+                let avail = content_width.saturating_sub(4).max(12);
+                for (i, chunk) in wrap_plain_str(text, avail).into_iter().enumerate() {
+                    let p = if i == 0 { prefix } else { "    " };
+                    lines.push(Line::from(Span::styled(
+                        format!("{p}{chunk}"),
+                        Style::default().fg(color),
+                    )));
+                }
+                push_blank_once(&mut lines);
             }
         }
     }
@@ -395,7 +455,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
             .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f32()))
             .unwrap_or_default();
         let active_tool = app.items.iter().rev().find_map(|it| match it {
-            TranscriptItem::Tool { name, running: true, .. } => Some(name.as_str()),
+            TranscriptItem::Tool { name, running: true, .. } => Some(compact_tool_name(name)),
             _ => None,
         });
         let phase = if let Some(tool) = active_tool {
@@ -414,32 +474,18 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(status_row));
     }
 
-    let text_area = Rect {
-        width: inner.width.saturating_sub(1).max(1),
-        ..inner
-    };
-    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let total_rows = para.line_count(text_area.width);
-    let visible = inner.height as usize;
-    let max_scroll = total_rows.saturating_sub(visible) as u16;
+    // Every line in `lines` is already pre-wrapped strictly to `<= content_width`
+    // display columns, so row count is exact in O(1) and no line can ever
+    // double-wrap an orphan word onto column 0. Kept scrollbar-free for a
+    // clean, distraction-less canvas.
+    let total_rows = lines.len();
+    let visible_rows = inner.height as usize;
+    let max_scroll = total_rows.saturating_sub(visible_rows) as u16;
     app.last_max_scroll.set(max_scroll);
     let clamped_from_bottom = app.scroll_from_bottom.min(max_scroll);
     let scroll_y = max_scroll.saturating_sub(clamped_from_bottom);
 
-    f.render_widget(para.scroll((scroll_y, 0)), text_area);
-
-    if max_scroll > 0 {
-        let mut sb_state =
-            ScrollbarState::new(max_scroll as usize + 1).position(scroll_y as usize);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(Some("┆"))
-            .thumb_symbol("┃")
-            .track_style(Style::default().fg(HAIRLINE))
-            .thumb_style(Style::default().fg(BRAND_SOFT));
-        f.render_stateful_widget(scrollbar, inner, &mut sb_state);
-    }
+    f.render_widget(Paragraph::new(lines).scroll((scroll_y, 0)), inner);
 }
 
 fn shimmer_spans(label: &str, phase: f32) -> Vec<Span<'static>> {
@@ -721,21 +767,499 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+fn push_blank_once(out: &mut Vec<Line<'static>>) {
+    if let Some(last) = out.last() {
+        if last.width() > 0 {
+            out.push(Line::from(""));
+        }
+    }
+}
+
+fn str_width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+fn clip_str_to_width(s: &str, max_cols: usize) -> (String, usize) {
+    if max_cols == 0 {
+        return (String::new(), 0);
+    }
+    let full_w = str_width(s);
+    if full_w <= max_cols {
+        return (s.to_string(), full_w);
+    }
+    if max_cols == 1 {
+        return ("…".to_string(), 1);
+    }
+    let limit = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let mut tmp = [0u8; 4];
+        let cw = str_width(ch.encode_utf8(&mut tmp));
+        if used + cw > limit {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    (out, used + 1)
+}
+
+fn wrap_plain_str(s: &str, max_cols: usize) -> Vec<String> {
+    let max_cols = max_cols.max(4);
+    if s.trim().is_empty() {
+        return vec![String::new()];
+    }
+    let mut rows = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+
+    for word in s.split_whitespace() {
+        let ww = str_width(word);
+        if ww > max_cols {
+            if !cur.is_empty() {
+                rows.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            let mut chunk = String::new();
+            let mut chunk_w = 0usize;
+            for ch in word.chars() {
+                let mut tmp = [0u8; 4];
+                let cw = str_width(ch.encode_utf8(&mut tmp));
+                if chunk_w + cw > max_cols && !chunk.is_empty() {
+                    rows.push(std::mem::take(&mut chunk));
+                    chunk_w = 0;
+                }
+                chunk.push(ch);
+                chunk_w += cw;
+            }
+            if !chunk.is_empty() {
+                cur = chunk;
+                cur_w = chunk_w;
+            }
+            continue;
+        }
+        let sep = if cur.is_empty() { 0 } else { 1 };
+        if cur_w + sep + ww > max_cols && !cur.is_empty() {
+            rows.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+            cur_w += 1;
+        }
+        cur.push_str(word);
+        cur_w += ww;
+    }
+    if !cur.is_empty() {
+        rows.push(cur);
+    }
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    rows
+}
+
+#[derive(Clone)]
+struct InlinePiece {
+    text: String,
+    style: Style,
+    is_code: bool,
+}
+
+fn parse_inline_pieces(line: &str, base_style: Style) -> Vec<InlinePiece> {
+    let mut pieces = Vec::new();
+    let mut buf = String::new();
+    let mut chars = line.chars().peekable();
+
+    let flush_buf = |buf: &mut String, out: &mut Vec<InlinePiece>| {
+        if !buf.is_empty() {
+            out.push(InlinePiece {
+                text: std::mem::take(buf),
+                style: base_style,
+                is_code: false,
+            });
+        }
+    };
+
+    while let Some(c) = chars.next() {
+        if c == '`' {
+            flush_buf(&mut buf, &mut pieces);
+            let mut code = String::new();
+            for next in chars.by_ref() {
+                if next == '`' {
+                    break;
+                }
+                code.push(next);
+            }
+            if !code.is_empty() {
+                pieces.push(InlinePiece {
+                    text: code,
+                    style: Style::default().fg(INLINE_CODE_FG).bg(CODE_BG),
+                    is_code: true,
+                });
+            }
+        } else if c == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            flush_buf(&mut buf, &mut pieces);
+            let mut bold = String::new();
+            while let Some(next) = chars.next() {
+                if next == '*' && chars.peek() == Some(&'*') {
+                    chars.next();
+                    break;
+                }
+                bold.push(next);
+            }
+            if !bold.is_empty() {
+                // Support nested inline code inside **bold `code` text**
+                for mut sub in parse_inline_pieces(
+                    &bold,
+                    base_style.fg(Color::White).add_modifier(Modifier::BOLD),
+                ) {
+                    if sub.is_code {
+                        sub.style = sub.style.add_modifier(Modifier::BOLD);
+                    }
+                    pieces.push(sub);
+                }
+            }
+        } else if c == '*' && chars.peek().is_some_and(|n| !n.is_whitespace()) {
+            flush_buf(&mut buf, &mut pieces);
+            let mut ital = String::new();
+            let mut closed = false;
+            for next in chars.by_ref() {
+                if next == '*' {
+                    closed = true;
+                    break;
+                }
+                ital.push(next);
+            }
+            if closed && !ital.is_empty() {
+                pieces.push(InlinePiece {
+                    text: ital,
+                    style: base_style.add_modifier(Modifier::ITALIC),
+                    is_code: false,
+                });
+            } else {
+                buf.push('*');
+                buf.push_str(&ital);
+            }
+        } else if c == '[' {
+            // Markdown `[label](url)` link -> crisp lavender underlined label
+            let clone_it = chars.clone();
+            let rest_str: String = clone_it.collect();
+            if let Some(close_b) = rest_str.find("](") {
+                let after_open_p = &rest_str[close_b + 2..];
+                if let Some(close_p) = after_open_p.find(')') {
+                    let label = &rest_str[..close_b];
+                    let skip_chars = rest_str[..close_b + 2 + close_p + 1].chars().count();
+                    for _ in 0..skip_chars {
+                        chars.next();
+                    }
+                    if !label.is_empty() {
+                        flush_buf(&mut buf, &mut pieces);
+                        pieces.push(InlinePiece {
+                            text: label.to_string(),
+                            style: base_style
+                                .fg(BRAND_SOFT)
+                                .add_modifier(Modifier::UNDERLINED),
+                            is_code: false,
+                        });
+                        continue;
+                    }
+                }
+            }
+            buf.push(c);
+        } else {
+            buf.push(c);
+        }
+    }
+    flush_buf(&mut buf, &mut pieces);
+    pieces
+}
+
+fn push_wrapped_markdown(
+    text: &str,
+    base_style: Style,
+    first_prefix: Vec<Span<'static>>,
+    cont_prefix: Vec<Span<'static>>,
+    max_width: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    if text.trim().is_empty() {
+        push_blank_once(out);
+        return;
+    }
+
+    let first_pw: usize = first_prefix.iter().map(Span::width).sum();
+    let cont_pw: usize = cont_prefix.iter().map(Span::width).sum();
+
+    // Tokenize inline pieces into atomic word / whitespace tokens so styling
+    // (`**bold**`, `*italic*`, `` `code` ``) survives across line breaks and
+    // punctuation right after `` `code` `` (like `` `sqlite3`, ``) stays glued
+    // to the code badge instead of wrapping alone onto the next line!
+    #[derive(Clone)]
+    struct WordGroup {
+        spans: Vec<(String, Style)>,
+        width: usize,
+    }
+
+    let pieces = parse_inline_pieces(text, base_style);
+    let mut groups: Vec<WordGroup> = Vec::new();
+    let mut current_group: Vec<(String, Style)> = Vec::new();
+    let mut current_w = 0usize;
+
+    let flush_group = |grp: &mut Vec<(String, Style)>, gw: &mut usize, out_g: &mut Vec<WordGroup>| {
+        if !grp.is_empty() {
+            out_g.push(WordGroup {
+                spans: std::mem::take(grp),
+                width: *gw,
+            });
+            *gw = 0;
+        }
+    };
+
+    for piece in pieces {
+        if piece.is_code && str_width(&piece.text) <= 28 {
+            // Keep compact inline-code badges intact and attached to adjacent punctuation (`foo`,)
+            let w = str_width(&piece.text);
+            current_group.push((piece.text, piece.style));
+            current_w += w;
+        } else {
+            let mut token = String::new();
+            for ch in piece.text.chars() {
+                if ch.is_whitespace() {
+                    if !token.is_empty() {
+                        let tw = str_width(&token);
+                        current_group.push((std::mem::take(&mut token), piece.style));
+                        current_w += tw;
+                    }
+                    flush_group(&mut current_group, &mut current_w, &mut groups);
+                } else {
+                    token.push(ch);
+                }
+            }
+            if !token.is_empty() {
+                let tw = str_width(&token);
+                current_group.push((token, piece.style));
+                current_w += tw;
+            }
+        }
+    }
+    flush_group(&mut current_group, &mut current_w, &mut groups);
+
+    if groups.is_empty() {
+        push_blank_once(out);
+        return;
+    }
+
+    let mut line_idx = 0usize;
+    let mut line_spans: Vec<Span<'static>> = first_prefix.clone();
+    let mut used_w = first_pw;
+    let mut line_has_words = false;
+
+    for grp in groups {
+        let max_avail = max_width
+            .saturating_sub(if line_idx == 0 { first_pw } else { cont_pw })
+            .max(10);
+
+        // Hard-break single giant tokens (e.g. 140-char URLs) so nothing can ever exceed `max_width`.
+        if grp.width > max_avail {
+            if line_has_words {
+                out.push(Line::from(std::mem::take(&mut line_spans)));
+                line_idx += 1;
+                line_spans = cont_prefix.clone();
+                used_w = cont_pw;
+                line_has_words = false;
+            }
+            for (seg_text, seg_style) in grp.spans {
+                let mut buf = String::new();
+                for ch in seg_text.chars() {
+                    let mut tmp = [0u8; 4];
+                    let cw = str_width(ch.encode_utf8(&mut tmp));
+                    if used_w + cw > max_width && !buf.is_empty() {
+                        line_spans.push(Span::styled(std::mem::take(&mut buf), seg_style));
+                        out.push(Line::from(std::mem::take(&mut line_spans)));
+                        line_idx += 1;
+                        line_spans = cont_prefix.clone();
+                        used_w = cont_pw;
+                    }
+                    buf.push(ch);
+                    used_w += cw;
+                    line_has_words = true;
+                }
+                if !buf.is_empty() {
+                    line_spans.push(Span::styled(buf, seg_style));
+                }
+            }
+            continue;
+        }
+
+        let space_w = if line_has_words { 1 } else { 0 };
+        if line_has_words && used_w + space_w + grp.width > max_width {
+            out.push(Line::from(std::mem::take(&mut line_spans)));
+            line_idx += 1;
+            line_spans = cont_prefix.clone();
+            used_w = cont_pw;
+            line_has_words = false;
+        }
+
+        if line_has_words {
+            line_spans.push(Span::styled(" ", base_style));
+            used_w += 1;
+        }
+        for (seg_text, seg_style) in grp.spans {
+            line_spans.push(Span::styled(seg_text, seg_style));
+        }
+        used_w += grp.width;
+        line_has_words = true;
+    }
+
+    if line_has_words {
+        out.push(Line::from(line_spans));
+    }
+}
+
+fn is_table_row(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with('|') && t.ends_with('|') && t.len() >= 3
+}
+
+fn is_table_separator(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            !t.is_empty() && t.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
+        })
+}
+
+fn plain_text_of_inline(s: &str) -> String {
+    parse_inline_pieces(s, Style::default())
+        .into_iter()
+        .map(|p| p.text)
+        .collect()
+}
+
+fn render_markdown_table(raw_rows: &[&str], max_width: usize, out: &mut Vec<Line<'static>>) {
+    let mut parsed_rows: Vec<(bool, Vec<String>)> = Vec::new();
+    let mut saw_sep = false;
+    for raw in raw_rows {
+        let inner = raw.trim().trim_start_matches('|').trim_end_matches('|');
+        let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_string()).collect();
+        if is_table_separator(&cells) {
+            saw_sep = true;
+            if let Some(first) = parsed_rows.first_mut() {
+                first.0 = true;
+            }
+            continue;
+        }
+        parsed_rows.push((false, cells));
+    }
+    if parsed_rows.is_empty() {
+        return;
+    }
+    if !saw_sep && parsed_rows.len() > 1 {
+        parsed_rows[0].0 = true;
+    }
+
+    let col_count = parsed_rows.iter().map(|(_, r)| r.len()).max().unwrap_or(1).max(1);
+    let mut col_widths = vec![3usize; col_count];
+    for (_, row) in &parsed_rows {
+        for (ci, cell) in row.iter().enumerate() {
+            let w = str_width(&plain_text_of_inline(cell));
+            col_widths[ci] = col_widths[ci].max(w);
+        }
+    }
+
+    // Total width = 2 (left margin) + 1 (left border) + sum(col_w + 2 spaces) + (col_count - 1) separators + 1 (right border)
+    let overhead = 4 + col_count * 2 + col_count.saturating_sub(1);
+    let budget = max_width.saturating_sub(overhead).max(col_count * 3);
+    let total_natural: usize = col_widths.iter().sum();
+    if total_natural > budget {
+        for w in &mut col_widths {
+            *w = ((*w * budget) / total_natural).max(3);
+        }
+        while col_widths.iter().sum::<usize>() > budget {
+            if let Some(max_c) = col_widths.iter_mut().max() {
+                if *max_c > 3 {
+                    *max_c -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    let draw_rule = |left: &str, mid: &str, right: &str| -> Line<'static> {
+        let segs: Vec<String> = col_widths.iter().map(|w| "─".repeat(*w + 2)).collect();
+        Line::from(Span::styled(
+            format!("  {left}{}{right}", segs.join(mid)),
+            Style::default().fg(HAIRLINE),
+        ))
+    };
+
+    out.push(draw_rule("╭", "┬", "╮"));
+    for (ri, (is_hdr, row)) in parsed_rows.iter().enumerate() {
+        let mut spans = vec![Span::styled("  │", Style::default().fg(HAIRLINE))];
+        for (ci, &cw) in col_widths.iter().enumerate() {
+            let raw_cell = row.get(ci).map(String::as_str).unwrap_or("");
+            let plain = plain_text_of_inline(raw_cell);
+            let (clipped, used) = clip_str_to_width(&plain, cw);
+            let pad = cw.saturating_sub(used);
+            let cell_style = if *is_hdr {
+                Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT)
+            };
+            spans.push(Span::styled(
+                format!(" {clipped}{} ", " ".repeat(pad)),
+                cell_style,
+            ));
+            spans.push(Span::styled("│", Style::default().fg(HAIRLINE)));
+        }
+        out.push(Line::from(spans));
+        if *is_hdr && ri + 1 < parsed_rows.len() {
+            out.push(draw_rule("├", "┼", "┤"));
+        }
+    }
+    out.push(draw_rule("╰", "┴", "╯"));
+}
+
+fn parse_numbered_item(s: &str) -> Option<(&str, &str)> {
+    let dot_idx = s.find(". ")?;
+    if dot_idx == 0 || dot_idx > 4 {
+        return None;
+    }
+    let num = &s[..dot_idx];
+    if num.chars().all(|c| c.is_ascii_digit()) {
+        Some((&s[..dot_idx + 1], &s[dot_idx + 2..]))
+    } else {
+        None
+    }
+}
+
 fn render_markdown_lines(
     text: &str,
     max_width: usize,
     out: &mut Vec<Line<'static>>,
 ) {
     let mut in_code = false;
-    let card_inner_w = max_width.saturating_sub(8).max(20);
-    for raw in text.lines() {
+    // Card spans cols 2..max_width: "  │" (3) + " " (1) + card_inner_w + " " (1) + "│" (1) = max_width
+    let card_inner_w = max_width.saturating_sub(6).max(16);
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let mut idx = 0usize;
+
+    while idx < raw_lines.len() {
+        let raw = raw_lines[idx];
         let trimmed = raw.trim_start();
+
         if trimmed.starts_with("```") {
             in_code = !in_code;
             let lang = trimmed.trim_start_matches('`').trim();
             if in_code {
                 let label = if lang.is_empty() { "code" } else { lang };
-                let rule_len = card_inner_w.saturating_sub(label.chars().count() + 1);
+                let label_w = str_width(label);
+                let rule_len = (card_inner_w + 2).saturating_sub(label_w + 4);
                 out.push(Line::from(vec![
                     Span::styled("  ╭─ ", Style::default().fg(HAIRLINE)),
                     Span::styled(
@@ -753,147 +1277,162 @@ fn render_markdown_lines(
                     Style::default().fg(HAIRLINE),
                 )));
             }
+            idx += 1;
             continue;
         }
+
         if in_code {
             let clean = raw.replace('\t', "    ");
-            let chars_len = clean.chars().count();
-            let padded = if chars_len <= card_inner_w {
-                format!(" {clean}{} ", " ".repeat(card_inner_w - chars_len))
-            } else {
-                let clipped: String = clean.chars().take(card_inner_w.saturating_sub(1)).collect();
-                format!(" {clipped}… ")
-            };
+            let (clipped, used_w) = clip_str_to_width(&clean, card_inner_w);
+            let padded = format!(" {clipped}{} ", " ".repeat(card_inner_w.saturating_sub(used_w)));
             out.push(Line::from(vec![
                 Span::styled("  │", Style::default().fg(HAIRLINE)),
                 Span::styled(padded, Style::default().fg(TEXT).bg(CODE_BG)),
                 Span::styled("│", Style::default().fg(HAIRLINE)),
             ]));
-        } else if let Some(h) = trimmed
-            .strip_prefix("### ")
-            .or_else(|| trimmed.strip_prefix("## "))
+            idx += 1;
+            continue;
+        }
+
+        // Consecutive pipe rows -> formatted box-drawn table
+        if is_table_row(trimmed) {
+            let start = idx;
+            while idx < raw_lines.len() && is_table_row(raw_lines[idx]) {
+                idx += 1;
+            }
+            render_markdown_table(&raw_lines[start..idx], max_width, out);
+            continue;
+        }
+
+        // Horizontal rules (`---`, `***`, `___`)
+        let rule_trim = trimmed.trim_end();
+        if rule_trim.len() >= 3
+            && (rule_trim.chars().all(|c| c == '-')
+                || rule_trim.chars().all(|c| c == '*')
+                || rule_trim.chars().all(|c| c == '_'))
         {
             out.push(Line::from(Span::styled(
-                format!("  {h}"),
+                format!("  {}", "─".repeat(max_width.saturating_sub(4).min(48))),
+                Style::default().fg(HAIRLINE),
+            )));
+            idx += 1;
+            continue;
+        }
+
+        // Headings
+        if let Some(h) = trimmed
+            .strip_prefix("#### ")
+            .or_else(|| trimmed.strip_prefix("### "))
+            .or_else(|| trimmed.strip_prefix("## "))
+        {
+            push_blank_once(out);
+            push_wrapped_markdown(
+                h,
                 Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
-            )));
+                vec![Span::raw("  ")],
+                vec![Span::raw("  ")],
+                max_width,
+                out,
+            );
         } else if let Some(h) = trimmed.strip_prefix("# ") {
-            out.push(Line::from(Span::styled(
-                format!("  {h}"),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            )));
+            push_blank_once(out);
+            push_wrapped_markdown(
+                h,
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                vec![Span::raw("  ")],
+                vec![Span::raw("  ")],
+                max_width,
+                out,
+            );
+        } else if let Some(quote) = trimmed.strip_prefix("> ").or_else(|| trimmed.strip_prefix(">")) {
+            push_wrapped_markdown(
+                quote.trim_start(),
+                Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+                vec![Span::styled("  ▎ ", Style::default().fg(BRAND_SOFT))],
+                vec![Span::styled("  ▎ ", Style::default().fg(BRAND_SOFT))],
+                max_width,
+                out,
+            );
+        } else if let Some(done_item) = trimmed
+            .strip_prefix("- [x] ")
+            .or_else(|| trimmed.strip_prefix("- [X] "))
+            .or_else(|| trimmed.strip_prefix("* [x] "))
+        {
+            push_wrapped_markdown(
+                done_item,
+                Style::default().fg(TEXT),
+                vec![Span::styled("  ✓ ", Style::default().fg(OK))],
+                vec![Span::raw("    ")],
+                max_width,
+                out,
+            );
+        } else if let Some(todo_item) = trimmed
+            .strip_prefix("- [ ] ")
+            .or_else(|| trimmed.strip_prefix("* [ ] "))
+        {
+            push_wrapped_markdown(
+                todo_item,
+                Style::default().fg(TEXT),
+                vec![Span::styled("  ☐ ", Style::default().fg(DIM))],
+                vec![Span::raw("    ")],
+                max_width,
+                out,
+            );
         } else if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
             .or_else(|| trimmed.strip_prefix("• "))
         {
+            let indent_spaces = raw.len().saturating_sub(trimmed.len());
+            let nested = indent_spaces >= 2;
+            let (first_p, cont_p) = if nested {
+                (
+                    vec![Span::styled("    ◦ ", Style::default().fg(MUTED))],
+                    vec![Span::raw("      ")],
+                )
+            } else {
+                (
+                    vec![Span::styled("  • ", Style::default().fg(BRAND_SOFT))],
+                    vec![Span::raw("    ")],
+                )
+            };
             push_wrapped_markdown(
                 item,
-                Span::styled("  • ", Style::default().fg(BRAND_SOFT)),
-                Span::raw("    "),
+                Style::default().fg(TEXT),
+                first_p,
+                cont_p,
+                max_width,
+                out,
+            );
+        } else if let Some((num_label, item)) = parse_numbered_item(trimmed) {
+            let prefix = format!("  {num_label} ");
+            let cont = " ".repeat(prefix.len());
+            push_wrapped_markdown(
+                item,
+                Style::default().fg(TEXT),
+                vec![Span::styled(prefix, Style::default().fg(BRAND_SOFT))],
+                vec![Span::raw(cont)],
                 max_width,
                 out,
             );
         } else {
             push_wrapped_markdown(
                 raw,
-                Span::raw("  "),
-                Span::raw("  "),
+                Style::default().fg(TEXT),
+                vec![Span::raw("  ")],
+                vec![Span::raw("  ")],
                 max_width,
                 out,
             );
         }
+        idx += 1;
     }
-}
-
-fn push_wrapped_markdown(
-    text: &str,
-    first_prefix: Span<'static>,
-    cont_prefix: Span<'static>,
-    max_width: usize,
-    out: &mut Vec<Line<'static>>,
-) {
-    let prefix_w = first_prefix.width();
-    let avail = max_width.saturating_sub(prefix_w).max(16);
-    if text.trim().is_empty() {
-        out.push(Line::from(""));
-        return;
+    if in_code {
+        out.push(Line::from(Span::styled(
+            format!("  ╰{}╯", "─".repeat(card_inner_w + 2)),
+            Style::default().fg(HAIRLINE),
+        )));
     }
-
-    // Word-wrap while preserving inline markdown tokens cleanly.
-    let mut wrapped: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        let wlen = word.chars().count();
-        let clen = current.chars().count();
-        if !current.is_empty() && clen + 1 + wlen > avail {
-            wrapped.push(std::mem::take(&mut current));
-        }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(word);
-    }
-    if !current.is_empty() {
-        wrapped.push(current);
-    }
-
-    for (i, chunk) in wrapped.into_iter().enumerate() {
-        let mut spans = vec![if i == 0 {
-            first_prefix.clone()
-        } else {
-            cont_prefix.clone()
-        }];
-        spans.extend(parse_inline_spans_no_indent(&chunk));
-        out.push(Line::from(spans));
-    }
-}
-
-fn parse_inline_spans_no_indent(line: &str) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut buf = String::new();
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '`' {
-            if !buf.is_empty() {
-                spans.push(Span::raw(std::mem::take(&mut buf)));
-            }
-            let mut code = String::new();
-            for next in chars.by_ref() {
-                if next == '`' {
-                    break;
-                }
-                code.push(next);
-            }
-            spans.push(Span::styled(
-                format!(" {code} "),
-                Style::default().fg(BRAND_SOFT).bg(CODE_BG),
-            ));
-        } else if c == '*' && chars.peek() == Some(&'*') {
-            chars.next();
-            if !buf.is_empty() {
-                spans.push(Span::raw(std::mem::take(&mut buf)));
-            }
-            let mut bold = String::new();
-            while let Some(next) = chars.next() {
-                if next == '*' && chars.peek() == Some(&'*') {
-                    chars.next();
-                    break;
-                }
-                bold.push(next);
-            }
-            spans.push(Span::styled(
-                bold,
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            buf.push(c);
-        }
-    }
-    if !buf.is_empty() {
-        spans.push(Span::raw(buf));
-    }
-    spans
 }
 
 fn draw_question(f: &mut Frame, app: &App, area: Rect) {
@@ -986,10 +1525,25 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color));
+    let line_count = app.input.lines().count();
+    if app.mode == "plan" {
+        block = block.title_top(
+            Line::from(Span::styled(" plan · read-only ", Style::default().fg(WARN)))
+                .alignment(Alignment::Left),
+        );
+    } else if line_count > 1 {
+        block = block.title_top(
+            Line::from(Span::styled(
+                format!(" {line_count} lines "),
+                Style::default().fg(DIM),
+            ))
+            .alignment(Alignment::Left),
+        );
+    }
     if app.scroll_from_bottom > 0 {
         block = block.title_top(
             Line::from(Span::styled(
-                format!(" ↓ scrolled (-{}) · End for live ", app.scroll_from_bottom),
+                format!(" ↑ -{} lines · End for live ", app.scroll_from_bottom),
                 Style::default().fg(BRAND_SOFT),
             ))
             .alignment(Alignment::Right),
@@ -1062,7 +1616,7 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
 fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(10), Constraint::Length(44)])
+        .constraints([Constraint::Min(10), Constraint::Length(50)])
         .split(area);
 
     let mode_pill = if app.mode == "plan" {
@@ -1090,39 +1644,35 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
         } else if pct >= 70 {
             WARN
         } else {
-            BRAND_SOFT
+            DIM
         };
-        let filled = ((pct as usize) * 5 + 50) / 100;
-        let bar = format!(
-            "{}{}",
-            "▓".repeat(filled.min(5)),
-            "░".repeat(5usize.saturating_sub(filled.min(5)))
-        );
         left.push(Span::styled("  ", Style::default()));
-        left.push(Span::styled(bar, Style::default().fg(ctx_color)));
-        left.push(Span::styled(format!(" {pct}%"), Style::default().fg(DIM)));
+        left.push(Span::styled(
+            format!("{pct}% ctx"),
+            Style::default().fg(ctx_color),
+        ));
     }
 
     if !app.billing_badge.is_empty() {
-        left.push(Span::styled("  ·  ", Style::default().fg(DIM)));
+        left.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
         left.push(Span::styled(app.billing_badge.clone(), Style::default().fg(MUTED)));
     } else if !app.account_label.is_empty() {
-        left.push(Span::styled("  ·  ", Style::default().fg(DIM)));
+        left.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
         left.push(Span::styled(app.account_label.clone(), Style::default().fg(DIM)));
     }
 
     if let Some(notice) = &app.status_notice {
-        left.push(Span::styled("  ·  ", Style::default().fg(DIM)));
+        left.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
         left.push(Span::styled(notice.clone(), Style::default().fg(BRAND_SOFT)));
     }
     f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
 
     let hint = if app.scroll_from_bottom > 0 {
-        "↓ End / PgDn jump to latest"
+        "↑/↓ scroll · End jump to live"
     } else if app.is_running {
-        "Esc stop · Ctrl+T reasoning · Ctrl+O tools"
+        "Esc stop · Ctrl+T thought · Ctrl+O tools"
     } else {
-        "Shift+Tab mode · / commands · Ctrl+C quit"
+        "Shift+Tab mode · Ctrl+K cmds · Ctrl+G model"
     };
     f.render_widget(
         Paragraph::new(Span::styled(hint, Style::default().fg(DIM))).alignment(Alignment::Right),
@@ -2133,4 +2683,52 @@ fn draw_playbook_schedule_overlay(
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_never_overflows_or_orphans_column_zero() {
+        let sample = "\
+### Installed and verified working
+- Python 3.14.4 — full stdlib verified (`sqlite3`, `http.server`, `json`, `csv`, `asyncio`, `unittest`, `zipfile`, `tomllib`, …). No pip, so no third-party packages unless I vendor them by hand.
+
+I can also write frontend HTML/CSS/JS files — but with no Node toolchain I can't build, bundle, typecheck, or npm-install anything. Plain static pages open fine; a React/Vite project would be authored blind. Same story for Go/Rust/Java: I can write and review the code, but I can't compile or test it here, so I'd be shipping unverified.
+
+Two honest caveats: I don't install system packages on my own initiative, and network is up, so if you want Node/Rust/pip-based tooling I can tell you the exact install commands for you to run — just say the word.
+
+| Runtime | Status | Notes |
+| --- | --- | --- |
+| `python3` | Ready | Full stdlib verified including `sqlite3` |
+| `node` / `cargo` | Missing | Installable on request |
+
+```rust
+fn main() {
+    println!(\"hello from a very long rust line that exceeds narrow split panes easily without overflowing\");
+}
+```
+";
+
+        for width in [60usize, 80, 99, 100, 104] {
+            let mut out = Vec::new();
+            render_markdown_lines(sample, width, &mut out);
+            assert!(!out.is_empty());
+            for (idx, line) in out.iter().enumerate() {
+                assert!(
+                    line.width() <= width,
+                    "width={width} line #{idx} exceeded max width ({} > {width}): {line:?}",
+                    line.width()
+                );
+                if line.width() > 0 {
+                    let first_span = line.spans.first().map(|s| s.content.as_ref()).unwrap_or("");
+                    assert!(
+                        first_span.starts_with("  "),
+                        "width={width} line #{idx} lost left margin indent: {line:?}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -68,6 +68,7 @@ pub enum TranscriptItem {
         tool_count: usize,
         added: u64,
         removed: u64,
+        had_reasoning: bool,
     },
     System {
         text: String,
@@ -284,6 +285,7 @@ pub struct App {
     pub turn_tool_count: usize,
     pub turn_added: u64,
     pub turn_removed: u64,
+    pub turn_had_reasoning: bool,
     pub spinner_tick: usize,
     pub shader_phase: f32,
     pub welcome_gleam_ticks: u8,
@@ -505,6 +507,9 @@ impl App {
                     }
                     "reasoning" => {
                         if let Some(delta) = data.get("reasoning").and_then(Value::as_str) {
+                            if !delta.is_empty() {
+                                self.turn_had_reasoning = true;
+                            }
                             if let Some(TranscriptItem::Assistant { reasoning, .. }) =
                                 self.items.last_mut()
                             {
@@ -550,7 +555,8 @@ impl App {
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         let name = data.get("tool").and_then(Value::as_str).unwrap_or("tool");
-                        let summary = summarize_tool_args(name, data.get("arguments"));
+                        let summary =
+                            summarize_tool_args(name, data.get("arguments"), &self.project.path);
                         if let Some(TranscriptItem::Tool {
                             summary: s,
                             running,
@@ -721,6 +727,7 @@ impl App {
                         tool_count: self.turn_tool_count,
                         added: self.turn_added,
                         removed: self.turn_removed,
+                        had_reasoning: self.turn_had_reasoning,
                     });
                 }
             }
@@ -809,6 +816,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         turn_tool_count: 0,
         turn_added: 0,
         turn_removed: 0,
+        turn_had_reasoning: false,
         spinner_tick: 0,
         shader_phase: HERO_REST_PHASE - (WELCOME_GLEAM_TICKS as f32) * 0.11,
         welcome_gleam_ticks: WELCOME_GLEAM_TICKS,
@@ -1260,6 +1268,24 @@ async fn handle_key(
             }
             KeyCode::Char('n') => {
                 recall_history_next(app);
+                return;
+            }
+            KeyCode::Char('k') => {
+                app.input = "/".to_string();
+                app.cursor = 1;
+                app.overlay = Overlay::SlashCommands { selected: 0 };
+                return;
+            }
+            KeyCode::Char('g') => {
+                if app.models.is_empty() {
+                    app.models = rt.models().await;
+                }
+                app.overlay = Overlay::ModelPicker { selected: 0 };
+                return;
+            }
+            KeyCode::Char('r') => {
+                app.recent_chats = rt.recent_chats(&app.project.id);
+                app.overlay = Overlay::ResumePicker { selected: 0 };
                 return;
             }
             _ => {}
@@ -3123,6 +3149,7 @@ async fn dispatch_user_prompt(
     app.turn_tool_count = 0;
     app.turn_added = 0;
     app.turn_removed = 0;
+    app.turn_had_reasoning = false;
     app.status_notice = None;
     app.status_notice_at = None;
 
@@ -3503,7 +3530,7 @@ async fn execute_slash_command(
         }
         "/help" => {
             app.items.push(TranscriptItem::System {
-                text: "Enter send/steer · Shift+Enter newline · @ file picker · / commands · Shift+Tab Code/Plan · Ctrl+T reasoning · Ctrl+O tools · Esc stop · Ctrl+C quit".to_string(),
+                text: "Enter send/steer · Shift+Enter newline · @ file · / or Ctrl+K commands · Ctrl+G model · Ctrl+R resume · Shift+Tab Code/Plan · Ctrl+T thought · Ctrl+O tools · Esc stop · Ctrl+C quit".to_string(),
                 is_error: false,
             });
         }
@@ -3814,7 +3841,7 @@ fn resolve_initial_agent(
     (None, "General".to_string())
 }
 
-fn summarize_tool_args(tool: &str, args: Option<&Value>) -> String {
+fn summarize_tool_args(tool: &str, args: Option<&Value>, workspace_root: &str) -> String {
     let Some(v) = args else {
         return String::new();
     };
@@ -3828,17 +3855,27 @@ fn summarize_tool_args(tool: &str, args: Option<&Value>) -> String {
         .or_else(|| pick("command"))
         .or_else(|| pick("pattern"))
         .or_else(|| pick("query"))
+        .or_else(|| pick("url"))
+        .or_else(|| pick("glob"))
         .unwrap_or_default();
-    let trimmed = raw.lines().next().unwrap_or("").trim();
-    if trimmed.is_empty() {
+    let first_line = raw.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
         let _ = tool;
         return String::new();
     }
-    if trimmed.chars().count() > 68 {
-        let short: String = trimmed.chars().take(65).collect();
+    // Strip current workspace root prefix from file paths for crisp readability.
+    let norm_root = workspace_root.trim_end_matches(['/', '\\']);
+    let shortened = if !norm_root.is_empty() && first_line.starts_with(norm_root) {
+        let rest = first_line[norm_root.len()..].trim_start_matches(['/', '\\']);
+        if rest.is_empty() { "." } else { rest }
+    } else {
+        first_line
+    };
+    if shortened.chars().count() > 220 {
+        let short: String = shortened.chars().take(219).collect();
         format!("{short}…")
     } else {
-        trimmed.to_string()
+        shortened.to_string()
     }
 }
 
