@@ -17,8 +17,8 @@ use ajelix_desktop_lib::provider_config::{ProviderView, UpsertProviderRequest};
 use ajelix_desktop_lib::secrets::{KeyringSecrets, SecretStore};
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    self, DisableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseEventKind,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
@@ -860,12 +860,14 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     enable_raw_mode()?;
     let hold_flush = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut stdout = AtomicFrameStdout::new(io::stdout(), hold_flush.clone());
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        SetCursorStyle::SteadyBar
-    )?;
+    // Do NOT enable mouse capture (`?1000h`): leaving mouse tracking off lets
+    // the terminal handle native click-and-drag text selection, auto-copy on
+    // select (MobaXterm/PuTTY), and clickable URLs everywhere, while DEC
+    // Alternate Scroll Mode (`\x1b[?1007h`) translates mouse-wheel ticks in
+    // Alternate Screen into Up/Down scroll events.
+    execute!(stdout, EnterAlternateScreen, SetCursorStyle::SteadyBar)?;
+    stdout.write_all(b"\x1b[?1007h")?;
+    stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -884,18 +886,8 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_spinner_at = Instant::now();
     let mut needs_draw = true;
-    let mut mouse_captured = true;
 
     let res = loop {
-        let want_mouse = !matches!(app.overlay, Overlay::DeviceLogin { .. });
-        if want_mouse != mouse_captured {
-            if want_mouse {
-                let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
-            } else {
-                let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
-            }
-            mouse_captured = want_mouse;
-        }
         if needs_draw {
             hold_flush.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
@@ -1004,11 +996,12 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     }
 
     disable_raw_mode()?;
+    let _ = terminal.backend_mut().write_all(b"\x1b[?1007l");
     execute!(
         terminal.backend_mut(),
         SetCursorStyle::DefaultUserShape,
-        LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        LeaveAlternateScreen
     )?;
     terminal.show_cursor()?;
     res

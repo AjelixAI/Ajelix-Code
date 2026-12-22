@@ -24,8 +24,8 @@ const HAIRLINE: Color = Color::Rgb(56, 58, 66); // --ws-border zinc hairline
 const OK: Color = Color::Rgb(52, 211, 153); // --ws-success #34d399 — 10.2:1 AAA
 const WARN: Color = Color::Rgb(251, 191, 36); // amber 400 — 11.2:1 AAA
 const ERR: Color = Color::Rgb(248, 113, 113); // --ws-error #f87171 — 7.6:1 AAA
-const CODE_BG: Color = Color::Rgb(24, 25, 31); // --ws-surface #18191f
-const USER_BG: Color = Color::Rgb(29, 30, 38); // warm slate-zinc turn banner
+const CODE_BG: Color = Color::Rgb(23, 24, 28); // --ws-surface #17181c
+const USER_BG: Color = Color::Rgb(31, 32, 36); // --ws-surface-100 #1f2024 (1:1 with UserRow.vue)
 
 // Real Ajelix open-bottom apex logo mark with subtle Ajelix violet gradient.
 const AJELIX_LOGO: &[(&str, Color)] = &[
@@ -211,27 +211,46 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         match item {
             TranscriptItem::User { text } => {
                 push_blank_once(&mut lines);
-                // Unified left-aligned full-width warm slate banner with signature Ajelix violet bar.
-                let avail = content_width.saturating_sub(3).max(12);
+                // 1:1 with Ajelix `UserRow.vue`: borderless `--ws-surface-100` (#1f2024)
+                // matte card with `--ws-ink` (#ececee) text, hug-width up to 85%, and
+                // half-row `▄` / `▀` vertical cushion (~9px top/bottom, 16px left/right)
+                // with zero colored side stripe and clean mouse text selection.
+                let max_text_w = ((content_width.saturating_sub(8)) * 85 / 100)
+                    .max(20)
+                    .min(content_width.saturating_sub(6));
+                let mut wrapped_rows: Vec<String> = Vec::new();
                 for raw_line in text.lines() {
-                    let wrapped = wrap_plain_str(raw_line, avail);
-                    for chunk in wrapped {
-                        let cw = str_width(&chunk);
-                        let pad = content_width.saturating_sub(2 + cw);
-                        lines.push(Line::from(vec![
-                            Span::styled(
-                                "▎ ",
-                                Style::default()
-                                    .fg(BRAND_SOFT)
-                                    .bg(USER_BG)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(chunk, Style::default().fg(TEXT).bg(USER_BG)),
-                            Span::styled(" ".repeat(pad), Style::default().bg(USER_BG)),
-                        ]));
-                    }
+                    wrapped_rows.extend(wrap_plain_str(raw_line, max_text_w));
                 }
-                lines.push(Line::from(""));
+                if wrapped_rows.is_empty() {
+                    wrapped_rows.push(String::new());
+                }
+                let body_w = wrapped_rows
+                    .iter()
+                    .map(|r| str_width(r))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let pill_w = body_w + 4;
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("▄".repeat(pill_w), Style::default().fg(USER_BG)),
+                ]));
+                for chunk in wrapped_rows {
+                    let cw = str_width(&chunk);
+                    let pad = body_w.saturating_sub(cw);
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(
+                            format!("  {chunk}{}  ", " ".repeat(pad)),
+                            Style::default().fg(TEXT).bg(USER_BG),
+                        ),
+                    ]));
+                }
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("▀".repeat(pill_w), Style::default().fg(USER_BG)),
+                ]));
             }
             TranscriptItem::Assistant { reasoning, content } => {
                 if !reasoning.is_empty() {
@@ -1348,8 +1367,8 @@ fn render_markdown_lines(
             push_wrapped_markdown(
                 quote.trim_start(),
                 Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
-                vec![Span::styled("  ▎ ", Style::default().fg(BRAND_SOFT))],
-                vec![Span::styled("  ▎ ", Style::default().fg(BRAND_SOFT))],
+                vec![Span::styled("  │ ", Style::default().fg(HAIRLINE))],
+                vec![Span::styled("  │ ", Style::default().fg(HAIRLINE))],
                 max_width,
                 out,
             );
