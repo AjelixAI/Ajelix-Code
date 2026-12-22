@@ -220,5 +220,26 @@ if (existsSync(cliBinary)) {
   await upload(cliBinary, 'ajelix-windows-x86_64.exe', 'application/octet-stream');
 }
 
+// Build & publish the Linux x86_64 CLI binary automatically via WSL2 when available.
+const linuxCliBinary = path.join('target-linux', 'release', 'ajelix');
+if (process.platform === 'win32' && !existsSync(linuxCliBinary) && process.env.SKIP_LINUX_CLI !== '1') {
+  try {
+    const wslRepo = process.cwd()
+      .replace(/^([A-Za-z]):\\/, (_, d) => `/mnt/${d.toLowerCase()}/`)
+      .replace(/\\/g, '/');
+    console.log('[release] building Linux x86_64 CLI via WSL2 Ubuntu-24.04...');
+    execFileSync(
+      'wsl',
+      ['-d', 'Ubuntu-24.04', '--', 'bash', '-lc', `cd '${wslRepo}' && CARGO_TARGET_DIR=target-linux cargo build -p ajelix-cli --release`],
+      { stdio: 'inherit' },
+    );
+  } catch (e) {
+    console.warn(`[release] Linux CLI build skipped: ${e.message}`);
+  }
+}
+if (existsSync(linuxCliBinary)) {
+  await upload(linuxCliBinary, 'ajelix-linux-x86_64', 'application/octet-stream');
+}
+
 console.log(`\n[release] published https://github.com/${FEED_REPO}/releases/tag/${tag}`);
 console.log(`[release] user-facing hash: ${hash}`);
