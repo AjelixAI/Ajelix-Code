@@ -92,6 +92,13 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         left.push(Span::styled(" · ", Style::default().fg(DIM)));
         left.push(Span::styled(branch.clone(), Style::default().fg(BRAND_SOFT)));
     }
+    if let Some(ver) = &app.update_available {
+        left.push(Span::styled("  ", Style::default()));
+        left.push(Span::styled(
+            format!("↑ v{ver}"),
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        ));
+    }
     f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
 
     let right = Line::from(vec![

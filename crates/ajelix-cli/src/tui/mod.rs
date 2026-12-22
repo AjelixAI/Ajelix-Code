@@ -130,7 +130,9 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/plugins", "Manage installed plugins"),
     ("/diff", "Show current git diff in workspace"),
     ("/undo", "Restore last checkpoint (undo AI edits)"),
+    ("/copy", "Copy last reply (/copy code for last code block)"),
     ("/init", "Generate AGENTS.md project memory"),
+    ("/update", "Check for CLI updates"),
     ("/mode", "Toggle Code / Plan mode"),
     ("/compact", "Compact conversation context"),
     ("/new", "Start a fresh conversation"),
@@ -167,6 +169,7 @@ pub struct App {
 
     pub context_tokens: u64,
     pub context_window: usize,
+    pub update_available: Option<String>,
 
     pub items: Vec<TranscriptItem>,
     pub pending_content: String,
@@ -655,6 +658,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         signed_in: auth_status.signed_in,
         context_tokens: 0,
         context_window: 200_000,
+        update_available: None,
         items: Vec::new(),
         pending_content: String::new(),
         input: String::new(),
@@ -714,6 +718,12 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     terminal.clear()?;
 
     let (engine_tx, mut engine_rx) = mpsc::unbounded_channel::<EngineStreamEvent>();
+    let (update_tx, mut update_rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        if let Some(ver) = check_latest_cli_version().await {
+            let _ = update_tx.send(ver);
+        }
+    });
     let mut frame_tick = tokio::time::interval(Duration::from_millis(16));
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_spinner_at = Instant::now();
@@ -747,6 +757,10 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
                 while let Ok(more) = engine_rx.try_recv() {
                     app.apply_stream_event(more);
                 }
+                needs_draw = true;
+            }
+            Some(new_ver) = update_rx.recv() => {
+                app.update_available = Some(new_ver);
                 needs_draw = true;
             }
             _ = frame_tick.tick() => {
@@ -1553,7 +1567,7 @@ async fn handle_key(
                     app.input.clear();
                     app.cursor = 0;
                     app.overlay = Overlay::None;
-                    execute_slash_command(rt, app, cmd, engine_tx).await;
+                    execute_slash_command(rt, app, cmd, "", engine_tx).await;
                     return;
                 }
             }
@@ -1655,8 +1669,39 @@ async fn submit_input(
     app.overlay = Overlay::None;
 
     if text.starts_with('/') {
-                    let cmd = text.split_whitespace().next().unwrap_or("");
-        execute_slash_command(rt, app, cmd, engine_tx).await;
+        let mut parts = text.split_whitespace();
+        let cmd = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("");
+        execute_slash_command(rt, app, cmd, arg, engine_tx).await;
+        return;
+    }
+
+    // `!command` — instant local shell escape (0 LLM tokens).
+    if let Some(shell_cmd) = text.strip_prefix('!').map(str::trim).filter(|s| !s.is_empty()) {
+        app.history.push(text.clone());
+        let cwd = std::path::Path::new(&app.project.path);
+        match run_local_shell(shell_cmd, cwd).await {
+            Ok((ok, output)) => {
+                app.items.push(TranscriptItem::Tool {
+                    call_id: format!("shell-{}", Uuid::new_v4()),
+                    name: format!("!{shell_cmd}"),
+                    summary: if ok { "ok".to_string() } else { "exit non-zero".to_string() },
+                    output,
+                    added: None,
+                    removed: None,
+                    running: false,
+                    is_error: !ok,
+                });
+                app.expand_tools = true;
+                app.scroll_from_bottom = 0;
+            }
+            Err(e) => {
+                app.items.push(TranscriptItem::System {
+                    text: format!("Shell error: {e}"),
+                    is_error: true,
+                });
+            }
+        }
         return;
     }
 
@@ -1723,6 +1768,7 @@ async fn execute_slash_command(
     rt: &CliRuntime,
     app: &mut App,
     cmd: &str,
+    arg: &str,
     engine_tx: &mpsc::UnboundedSender<EngineStreamEvent>,
 ) {
     match cmd {
@@ -1855,6 +1901,51 @@ async fn execute_slash_command(
                 return;
             }
             dispatch_user_prompt(rt, app, crate::INIT_REPO_PROMPT.to_string(), engine_tx).await;
+        }
+        "/copy" => {
+            let last_reply = app.items.iter().rev().find_map(|it| match it {
+                TranscriptItem::Assistant { content, .. } if !content.trim().is_empty() => {
+                    Some(content.as_str())
+                }
+                _ => None,
+            });
+            let Some(reply) = last_reply else {
+                app.set_notice("Nothing to copy yet");
+                return;
+            };
+            let to_copy = if arg.eq_ignore_ascii_case("code") {
+                extract_last_code_block(reply).unwrap_or(reply)
+            } else {
+                reply
+            };
+            match copy_to_clipboard(to_copy) {
+                Ok(()) => app.set_notice(if arg.eq_ignore_ascii_case("code") {
+                    "Copied last code block"
+                } else {
+                    "Copied last response"
+                }),
+                Err(e) => app.set_notice(format!("Copy failed: {e}")),
+            }
+        }
+        "/update" => {
+            app.set_notice("Checking for updates…");
+            match check_latest_cli_version().await {
+                Some(ver) => {
+                    app.update_available = Some(ver.clone());
+                    #[cfg(windows)]
+                    let hint = "irm https://raw.githubusercontent.com/AjelixAI/Ajelix-Code/main/scripts/install.ps1 | iex";
+                    #[cfg(not(windows))]
+                    let hint = "curl -fsSL https://raw.githubusercontent.com/AjelixAI/Ajelix-Code/main/scripts/install.sh | sh";
+                    app.items.push(TranscriptItem::System {
+                        text: format!("AjelixCode v{ver} is available (current v{}). Run: {hint}", env!("CARGO_PKG_VERSION")),
+                        is_error: false,
+                    });
+                    app.set_notice(format!("Update v{ver} available"));
+                }
+                None => {
+                    app.set_notice(format!("Up to date (v{})", env!("CARGO_PKG_VERSION")));
+                }
+            }
         }
         "/mode" => {
             app.mode = if app.mode == "plan" {
@@ -2102,4 +2193,122 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(b, _)| b)
         .unwrap_or(s.len())
+}
+
+async fn run_local_shell(
+    command: &str,
+    cwd: &std::path::Path,
+) -> std::result::Result<(bool, String), String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    let out = cmd
+        .current_dir(cwd)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    Ok((out.status.success(), combined.trim_end().to_string()))
+}
+
+fn extract_last_code_block(markdown: &str) -> Option<&str> {
+    let mut last: Option<&str> = None;
+    let mut rest = markdown;
+    while let Some(start) = rest.find("```") {
+        let after_fence = &rest[start + 3..];
+        let body_start = after_fence.find('\n').map(|i| i + 1).unwrap_or(0);
+        let body = &after_fence[body_start..];
+        if let Some(end) = body.find("```") {
+            last = Some(body[..end].trim_end());
+            rest = &body[end + 3..];
+        } else {
+            break;
+        }
+    }
+    last
+}
+
+fn copy_to_clipboard(text: &str) -> std::result::Result<(), String> {
+    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    let mut child = Command::new("clip")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    let mut child = Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .or_else(|_| {
+            Command::new("xclip")
+                .args(["-selection", "clipboard"])
+                .stdin(Stdio::piped())
+                .spawn()
+        })
+        .map_err(|e| e.to_string())?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("clipboard command failed".to_string())
+    }
+}
+
+async fn check_latest_cli_version() -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .user_agent("ajelix-cli")
+        .build()
+        .ok()?;
+    let resp = client
+        .get("https://github.com/AjelixAI/Ajelix-Code/releases/latest/download/latest.json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    let latest = json.get("version").and_then(Value::as_str)?.trim();
+    if is_newer_semver(latest, env!("CARGO_PKG_VERSION")) {
+        Some(latest.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    let parse = |s: &str| -> (u64, u64, u64) {
+        let mut parts = s.trim_start_matches('v').split('.');
+        let a = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let b = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let c = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        (a, b, c)
+    };
+    parse(candidate) > parse(current)
 }
