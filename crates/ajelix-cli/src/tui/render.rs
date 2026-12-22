@@ -8,8 +8,8 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use super::{
-    next_cron_preview, App, Overlay, TranscriptItem, PROVIDER_PRESETS, SCHEDULE_MODES,
-    SCHEDULE_PRESETS,
+    next_cron_preview, App, Overlay, TranscriptItem, PROVIDER_PRESETS, REASONING_EFFORTS,
+    SCHEDULE_MODES, SCHEDULE_PRESETS,
 };
 
 // 1:1 with Ajelix Design System `.app-dark` (src/assets/tokens.css), WCAG AA/AAA verified.
@@ -941,6 +941,9 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             name,
             description,
             model_idx,
+            custom_prompt,
+            temperature,
+            top_p,
             instructions,
         } => {
             let model_label = if *model_idx == 0 {
@@ -964,7 +967,43 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 name,
                 description,
                 &model_label,
+                *custom_prompt,
+                temperature,
+                top_p,
                 instructions,
+            );
+            return;
+        }
+        Overlay::Settings {
+            field,
+            model_idx,
+            effort_idx,
+            is_plan,
+            auto_compact_pct,
+            git_co_author,
+            expand_tools,
+            expand_reasoning,
+        } => {
+            let model_label = app
+                .models
+                .get(*model_idx)
+                .map(|m| m.name.clone().unwrap_or_else(|| m.id.clone()))
+                .unwrap_or_else(|| "default".to_string());
+            let effort_label = REASONING_EFFORTS
+                .get(*effort_idx)
+                .map(|(l, _)| *l)
+                .unwrap_or("Default");
+            draw_settings_overlay(
+                f,
+                transcript_area,
+                *field,
+                &model_label,
+                effort_label,
+                *is_plan,
+                *auto_compact_pct,
+                *git_co_author,
+                *expand_tools,
+                *expand_reasoning,
             );
             return;
         }
@@ -1585,10 +1624,13 @@ fn draw_agent_edit_overlay(
     name: &str,
     description: &str,
     model_label: &str,
+    custom_prompt: bool,
+    temperature: &str,
+    top_p: &str,
     instructions: &str,
 ) {
-    let height = 10u16.min(transcript_area.height);
-    let width = transcript_area.width.min(76);
+    let height = 13u16.min(transcript_area.height);
+    let width = transcript_area.width.min(78);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -1599,7 +1641,7 @@ fn draw_agent_edit_overlay(
     };
     f.render_widget(Clear, rect);
 
-    let row = |idx: usize, label: &str, val: &str| {
+    let row = |idx: usize, label: &str, val: &str, placeholder: &str| {
         let active = idx == field;
         let marker = if active { " ▸ " } else { "   " };
         let val_style = if active {
@@ -1610,9 +1652,9 @@ fn draw_agent_edit_overlay(
             Style::default().fg(TEXT)
         };
         let display = if val.is_empty() && !active {
-            "(empty)".to_string()
+            placeholder.to_string()
         } else {
-            let max_vis = width.saturating_sub(18) as usize;
+            let max_vis = width.saturating_sub(22) as usize;
             let count = val.chars().count();
             if count > max_vis && max_vis > 4 {
                 let tail: String = val.chars().skip(count - (max_vis - 1)).collect();
@@ -1623,20 +1665,29 @@ fn draw_agent_edit_overlay(
         };
         Line::from(vec![
             Span::styled(marker, Style::default().fg(BRAND_SOFT)),
-            Span::styled(format!("{label:<9}"), Style::default().fg(MUTED)),
+            Span::styled(format!("{label:<13}"), Style::default().fg(MUTED)),
             Span::styled(format!(" {display} "), val_style),
         ])
     };
 
+    let prompt_mode_label = if custom_prompt {
+        "◀ Custom (replace system) ▶"
+    } else {
+        "◀ Append to built-in ▶"
+    };
+
     let lines = vec![
         Line::from(""),
-        row(0, "Name", name),
-        row(1, "Desc", description),
-        row(2, "Model", &format!("◀ {model_label} ▶")),
-        row(3, "Prompt", instructions),
+        row(0, "Name", name, "(required)"),
+        row(1, "Description", description, "(optional)"),
+        row(2, "Model", &format!("◀ {model_label} ▶"), ""),
+        row(3, "Prompt mode", prompt_mode_label, ""),
+        row(4, "Temperature", temperature, "(default · ←/→ 0.0–2.0)"),
+        row(5, "Top-P", top_p, "(default · ←/→ 0.05–1.0)"),
+        row(6, "Prompt", instructions, "(system instructions)"),
         Line::from(""),
         Line::from(Span::styled(
-            "   ←/→ model · Tab next field · Enter save · Esc back",
+            "   ←/→ adjust · Tab next field · Enter save · Esc back",
             Style::default().fg(DIM),
         )),
     ];
@@ -1646,6 +1697,73 @@ fn draw_agent_edit_overlay(
         .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
             title,
+            Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_settings_overlay(
+    f: &mut Frame,
+    transcript_area: Rect,
+    field: usize,
+    model_label: &str,
+    effort_label: &str,
+    is_plan: bool,
+    auto_compact_pct: usize,
+    git_co_author: bool,
+    expand_tools: bool,
+    expand_reasoning: bool,
+) {
+    let height = 13u16.min(transcript_area.height);
+    let width = transcript_area.width.min(74);
+    let rect = Rect {
+        x: transcript_area.x.saturating_add(1),
+        y: transcript_area
+            .y
+            .saturating_add(transcript_area.height.saturating_sub(height)),
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+
+    let row = |idx: usize, label: &str, val: String| {
+        let active = idx == field;
+        let marker = if active { " ▸ " } else { "   " };
+        let val_style = if active {
+            Style::default().fg(Color::White).bg(BRAND)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        Line::from(vec![
+            Span::styled(marker, Style::default().fg(BRAND_SOFT)),
+            Span::styled(format!("{label:<18}"), Style::default().fg(MUTED)),
+            Span::styled(format!(" ◀ {val} ▶ "), val_style),
+        ])
+    };
+
+    let lines = vec![
+        Line::from(""),
+        row(0, "Default model", model_label.to_string()),
+        row(1, "Reasoning effort", effort_label.to_string()),
+        row(2, "Execution mode", if is_plan { "Plan (read-only)".into() } else { "Code".into() }),
+        row(3, "Auto-compaction", format!("{auto_compact_pct}% context")),
+        row(4, "Git Co-Author", if git_co_author { "Enabled".into() } else { "Disabled".into() }),
+        row(5, "Tool outputs", if expand_tools { "Expanded".into() } else { "Collapsed".into() }),
+        row(6, "Reasoning trace", if expand_reasoning { "Expanded".into() } else { "Collapsed".into() }),
+        Line::from(""),
+        Line::from(Span::styled(
+            "   ←/→ change · Tab next · Enter save & sync · Esc cancel",
+            Style::default().fg(DIM),
+        )),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BRAND_SOFT))
+        .title(Span::styled(
+            " Settings ",
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(Paragraph::new(lines).block(block), rect);

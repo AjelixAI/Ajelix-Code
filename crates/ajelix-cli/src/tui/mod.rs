@@ -103,11 +103,24 @@ pub enum Overlay {
     AgentPicker { selected: usize },
     AgentEdit {
         editing_id: Option<String>,
-        field: usize, // 0=name, 1=description, 2=model_idx, 3=instructions
+        field: usize, // 0=name, 1=desc, 2=model, 3=prompt_mode, 4=temperature, 5=top_p, 6=instructions
         name: String,
         description: String,
         model_idx: usize, // 0 = Workspace default, 1.. = app.models[idx - 1]
+        custom_prompt: bool,
+        temperature: String,
+        top_p: String,
         instructions: String,
+    },
+    Settings {
+        field: usize, // 0=default_model, 1=reasoning_effort, 2=mode, 3=auto_compact, 4=git_co_author, 5=expand_tools, 6=expand_reasoning
+        model_idx: usize,
+        effort_idx: usize,
+        is_plan: bool,
+        auto_compact_pct: usize,
+        git_co_author: bool,
+        expand_tools: bool,
+        expand_reasoning: bool,
     },
     ResumePicker { selected: usize },
     ProviderManager { selected: usize },
@@ -198,9 +211,19 @@ pub const PROVIDER_PRESETS: &[(&str, &str, &str)] = &[
     ("custom", "Custom", "https://"),
 ];
 
+pub const REASONING_EFFORTS: &[(&str, Option<&str>)] = &[
+    ("Default (model decides)", None),
+    ("Off", Some("off")),
+    ("Low (fastest)", Some("low")),
+    ("Medium (balanced)", Some("medium")),
+    ("High (careful)", Some("high")),
+    ("Max (deepest)", Some("max")),
+];
+
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "Switch active model"),
-    ("/agent", "Switch active agent"),
+    ("/agent", "Switch, create, or edit agents & hyperparameters"),
+    ("/settings", "Workspace settings, reasoning effort & compaction"),
     ("/providers", "Manage local & custom providers"),
     ("/playbooks", "Run or toggle scheduled playbooks"),
     ("/skills", "Browse & toggle installed skills"),
@@ -242,6 +265,7 @@ pub struct App {
     pub active_model: Option<String>,
     pub active_agent_id: Option<String>,
     pub active_agent_name: String,
+    pub reasoning_effort: Option<String>,
     pub mode: String, // "code" | "plan"
     pub billing_badge: String,
     pub account_label: String,
@@ -769,6 +793,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         active_model,
         active_agent_id,
         active_agent_name,
+        reasoning_effort: None,
         mode: opts.mode,
         billing_badge,
         account_label,
@@ -1053,12 +1078,16 @@ async fn handle_term_event(
                     field,
                     name,
                     description,
+                    temperature,
+                    top_p,
                     instructions,
                     ..
                 } => match *field {
                     0 => name.push_str(&cleaned),
                     1 => description.push_str(&cleaned),
-                    3 => instructions.push_str(&cleaned),
+                    4 => temperature.push_str(&cleaned),
+                    5 => top_p.push_str(&cleaned),
+                    6 => instructions.push_str(&cleaned),
                     _ => {}
                 },
                 Overlay::PlaybookCreate {
@@ -1398,6 +1427,9 @@ async fn handle_key(
                         name: String::new(),
                         description: String::new(),
                         model_idx: 0,
+                        custom_prompt: false,
+                        temperature: String::new(),
+                        top_p: String::new(),
                         instructions: String::new(),
                     };
                 }
@@ -1410,17 +1442,39 @@ async fn handle_key(
                                 .and_then(|mid| app.models.iter().position(|m| m.id == mid))
                                 .map(|i| i + 1)
                                 .unwrap_or(0);
+                            let temp = a
+                                .temperature()
+                                .map(|v| format!("{v:.2}").trim_end_matches('0').trim_end_matches('.').to_string())
+                                .unwrap_or_default();
+                            let tp = a
+                                .top_p()
+                                .map(|v| format!("{v:.2}").trim_end_matches('0').trim_end_matches('.').to_string())
+                                .unwrap_or_default();
                             app.overlay = Overlay::AgentEdit {
-                                editing_id: Some(a.id),
+                                editing_id: Some(a.id.clone()),
                                 field: 0,
-                                name: a.name,
-                                description: a.description,
+                                name: a.name.clone(),
+                                description: a.description.clone(),
                                 model_idx,
+                                custom_prompt: a.is_custom_prompt(),
+                                temperature: temp,
+                                top_p: tp,
                                 instructions: a.instructions,
                             };
                         }
                     } else {
-                        app.set_notice("Built-in General agent cannot be edited — press n to create a custom agent");
+                        // Pressing `e` on General or "+ New agent…" opens a new custom agent editor
+                        app.overlay = Overlay::AgentEdit {
+                            editing_id: None,
+                            field: 0,
+                            name: "Custom Agent".to_string(),
+                            description: String::new(),
+                            model_idx: 0,
+                            custom_prompt: false,
+                            temperature: String::new(),
+                            top_p: String::new(),
+                            instructions: String::new(),
+                        };
                     }
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
@@ -1447,6 +1501,9 @@ async fn handle_key(
                             name: String::new(),
                             description: String::new(),
                             model_idx: 0,
+                            custom_prompt: false,
+                            temperature: String::new(),
+                            top_p: String::new(),
                             instructions: String::new(),
                         };
                     } else if selected == 1 {
@@ -1471,6 +1528,9 @@ async fn handle_key(
             mut name,
             mut description,
             mut model_idx,
+            mut custom_prompt,
+            mut temperature,
+            mut top_p,
             mut instructions,
         } => {
             let model_count = app.models.len() + 1; // 0 = Workspace default
@@ -1479,8 +1539,8 @@ async fn handle_key(
                     app.overlay = Overlay::AgentPicker { selected: 1 };
                     return;
                 }
-                KeyCode::Tab | KeyCode::Down => field = (field + 1) % 4,
-                KeyCode::BackTab | KeyCode::Up => field = if field == 0 { 3 } else { field - 1 },
+                KeyCode::Tab | KeyCode::Down => field = (field + 1) % 7,
+                KeyCode::BackTab | KeyCode::Up => field = if field == 0 { 6 } else { field - 1 },
                 KeyCode::Left if field == 2 => {
                     model_idx = if model_idx == 0 {
                         model_count - 1
@@ -1491,22 +1551,75 @@ async fn handle_key(
                 KeyCode::Right if field == 2 => {
                     model_idx = (model_idx + 1) % model_count;
                 }
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if field == 3 => {
+                    custom_prompt = !custom_prompt;
+                }
+                KeyCode::Left if field == 4 => {
+                    let cur: f64 = temperature.trim().parse().unwrap_or(0.7);
+                    let next = (cur - 0.1).max(0.0);
+                    temperature = format!("{next:.1}");
+                }
+                KeyCode::Right if field == 4 => {
+                    let cur: f64 = temperature.trim().parse().unwrap_or(0.6);
+                    let next = (cur + 0.1).min(2.0);
+                    temperature = format!("{next:.1}");
+                }
+                KeyCode::Left if field == 5 => {
+                    let cur: f64 = top_p.trim().parse().unwrap_or(1.0);
+                    let next = (cur - 0.05).max(0.05);
+                    top_p = format!("{next:.2}");
+                }
+                KeyCode::Right if field == 5 => {
+                    let cur: f64 = top_p.trim().parse().unwrap_or(0.95);
+                    let next = (cur + 0.05).min(1.0);
+                    top_p = format!("{next:.2}");
+                }
                 KeyCode::Backspace => match field {
                     0 => { name.pop(); }
                     1 => { description.pop(); }
-                    3 => { instructions.pop(); }
+                    4 => { temperature.pop(); }
+                    5 => { top_p.pop(); }
+                    6 => { instructions.pop(); }
                     _ => {}
                 },
                 KeyCode::Char(c) if !is_ctrl_only => match field {
                     0 => name.push(c),
                     1 => description.push(c),
-                    3 => instructions.push(c),
+                    4 if c.is_ascii_digit() || c == '.' => temperature.push(c),
+                    5 if c.is_ascii_digit() || c == '.' => top_p.push(c),
+                    6 => instructions.push(c),
                     _ => {}
                 },
                 KeyCode::Enter => {
                     let trimmed_name = name.trim().to_string();
+                    let parsed_temp = if temperature.trim().is_empty() {
+                        Ok(None)
+                    } else {
+                        temperature
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| (0.0..=2.0).contains(v))
+                            .map(Some)
+                            .ok_or("Temperature must be between 0.0 and 2.0")
+                    };
+                    let parsed_top_p = if top_p.trim().is_empty() {
+                        Ok(None)
+                    } else {
+                        top_p
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| *v > 0.0 && *v <= 1.0)
+                            .map(Some)
+                            .ok_or("Top-P must be between 0.01 and 1.0")
+                    };
                     if trimmed_name.is_empty() {
                         app.set_notice("Agent name is required");
+                    } else if let Err(msg) = parsed_temp {
+                        app.set_notice(msg);
+                    } else if let Err(msg) = parsed_top_p {
+                        app.set_notice(msg);
                     } else {
                         let chosen_model = if model_idx == 0 {
                             None
@@ -1516,7 +1629,7 @@ async fn handle_key(
                         let existing = editing_id
                             .as_deref()
                             .and_then(|id| app.agents.iter().find(|a| a.id == id).cloned());
-                        let def = if let Some(mut old) = existing {
+                        let mut def = if let Some(mut old) = existing {
                             old.name = trimmed_name.clone();
                             old.description = description.trim().to_string();
                             old.model = chosen_model;
@@ -1541,13 +1654,25 @@ async fn handle_key(
                                 extra: Default::default(),
                             }
                         };
+                        if custom_prompt {
+                            def.extra.insert("promptMode".into(), json!("custom"));
+                        } else {
+                            def.extra.remove("promptMode");
+                        }
+                        match parsed_temp.unwrap() {
+                            Some(t) => { def.extra.insert("temperature".into(), json!(t)); }
+                            None => { def.extra.remove("temperature"); }
+                        }
+                        match parsed_top_p.unwrap() {
+                            Some(p) => { def.extra.insert("topP".into(), json!(p)); }
+                            None => { def.extra.remove("topP"); }
+                        }
                         match rt.products.save_agent(def) {
                             Ok(saved) => {
                                 app.agents = rt.agents();
-                                if app.active_agent_id.as_deref() == Some(saved.id.as_str()) {
-                                    app.active_agent_name = saved.name.clone();
-                                }
-                                app.set_notice(format!("Saved agent {}", saved.name));
+                                app.active_agent_id = Some(saved.id.clone());
+                                app.active_agent_name = saved.name.clone();
+                                app.set_notice(format!("Saved & activated agent {}", saved.name));
                                 app.overlay = Overlay::AgentPicker {
                                     selected: app.agents.len() + 1,
                                 };
@@ -1565,7 +1690,83 @@ async fn handle_key(
                 name,
                 description,
                 model_idx,
+                custom_prompt,
+                temperature,
+                top_p,
                 instructions,
+            };
+            return;
+        }
+        Overlay::Settings {
+            mut field,
+            mut model_idx,
+            mut effort_idx,
+            mut is_plan,
+            mut auto_compact_pct,
+            mut git_co_author,
+            mut expand_tools,
+            mut expand_reasoning,
+        } => {
+            let model_count = app.models.len().max(1);
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::None;
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Down => field = (field + 1) % 7,
+                KeyCode::BackTab | KeyCode::Up => field = if field == 0 { 6 } else { field - 1 },
+                KeyCode::Left => match field {
+                    0 => model_idx = if model_idx == 0 { model_count - 1 } else { model_idx - 1 },
+                    1 => effort_idx = if effort_idx == 0 { REASONING_EFFORTS.len() - 1 } else { effort_idx - 1 },
+                    2 => is_plan = !is_plan,
+                    3 => auto_compact_pct = auto_compact_pct.saturating_sub(5).max(50),
+                    4 => git_co_author = !git_co_author,
+                    5 => expand_tools = !expand_tools,
+                    6 => expand_reasoning = !expand_reasoning,
+                    _ => {}
+                },
+                KeyCode::Right | KeyCode::Char(' ') => match field {
+                    0 => model_idx = (model_idx + 1) % model_count,
+                    1 => effort_idx = (effort_idx + 1) % REASONING_EFFORTS.len(),
+                    2 => is_plan = !is_plan,
+                    3 => auto_compact_pct = (auto_compact_pct + 5).min(95),
+                    4 => git_co_author = !git_co_author,
+                    5 => expand_tools = !expand_tools,
+                    6 => expand_reasoning = !expand_reasoning,
+                    _ => {}
+                },
+                KeyCode::Enter => {
+                    let mut settings = rt.storage.load_settings().unwrap_or_default();
+                    if let Some(m) = app.models.get(model_idx) {
+                        settings.default_model = Some(m.id.clone());
+                        app.active_model = Some(m.id.clone());
+                        app.refresh_context_window();
+                    }
+                    settings.auto_compaction_percent = Some(auto_compact_pct);
+                    settings.git_co_author = Some(git_co_author);
+                    let _ = rt.storage.save_settings(&settings);
+
+                    app.reasoning_effort = REASONING_EFFORTS
+                        .get(effort_idx)
+                        .and_then(|(_, v)| v.map(str::to_string));
+                    app.mode = if is_plan { "plan".into() } else { "code".into() };
+                    app.expand_tools = expand_tools;
+                    app.expand_reasoning = expand_reasoning;
+                    app.overlay = Overlay::None;
+                    app.set_notice("Settings saved (synced with AjelixCode Desktop)");
+                    return;
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::Settings {
+                field,
+                model_idx,
+                effort_idx,
+                is_plan,
+                auto_compact_pct,
+                git_co_author,
+                expand_tools,
+                expand_reasoning,
             };
             return;
         }
@@ -2938,7 +3139,7 @@ async fn dispatch_user_prompt(
         model: app.active_model.clone(),
         parent_message_id: None,
         client_request_id: Some(Uuid::new_v4().to_string()),
-        reasoning_effort: None,
+        reasoning_effort: app.reasoning_effort.clone(),
         version: None,
         steer_after: false,
         files: Vec::new(),
@@ -2974,7 +3175,29 @@ async fn execute_slash_command(
         }
         "/agent" | "/agents" => {
             app.agents = rt.agents();
-            app.overlay = Overlay::AgentPicker { selected: 0 };
+            app.overlay = Overlay::AgentPicker { selected: 1 };
+        }
+        "/settings" | "/config" => {
+            let settings = rt.storage.load_settings().unwrap_or_default();
+            let model_idx = app
+                .active_model
+                .as_deref()
+                .and_then(|id| app.models.iter().position(|m| m.id == id))
+                .unwrap_or(0);
+            let effort_idx = REASONING_EFFORTS
+                .iter()
+                .position(|(_, v)| v.map(str::to_string) == app.reasoning_effort)
+                .unwrap_or(0);
+            app.overlay = Overlay::Settings {
+                field: 0,
+                model_idx,
+                effort_idx,
+                is_plan: app.mode == "plan",
+                auto_compact_pct: settings.auto_compaction_percent(),
+                git_co_author: settings.git_co_author_enabled(),
+                expand_tools: app.expand_tools,
+                expand_reasoning: app.expand_reasoning,
+            };
         }
         "/provider" | "/providers" => {
             app.providers = rt.list_providers();
