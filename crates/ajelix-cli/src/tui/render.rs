@@ -1030,15 +1030,16 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
         );
     }
 
-    // Show steady hardware cursor whenever composer is interactive (including typing a steer!).
-    let composer_interactive = app.pending_approval.is_none()
+    // Only show the steady bar cursor when actively editing non-empty composer text
+    // (never park a blinking/strobing hardware cursor over the empty placeholder).
+    let show_composer_cursor = !app.input.is_empty()
+        && app.pending_approval.is_none()
         && app.pending_question.is_none()
-        && (!app.is_running || !app.input.is_empty())
         && matches!(
             app.overlay,
             Overlay::None | Overlay::SlashCommands { .. } | Overlay::FilePicker { .. }
         );
-    if composer_interactive {
+    if show_composer_cursor {
         let before: String = app.input.chars().take(app.cursor).collect();
         let row = before.matches('\n').count() as u16;
         let col = before
