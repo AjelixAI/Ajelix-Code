@@ -545,14 +545,102 @@ async fn cmd_playbook(
 }
 
 async fn cmd_login(rt: &CliRuntime) -> ajelix_desktop_lib::error::Result<()> {
-    println!("Opening browser to sign in to Ajelix Cloud…");
-    let account = rt.auth.sign_in().await?;
+    let mut pending = rt.auth.begin_sign_in().await.map_err(|e| {
+        ajelix_desktop_lib::error::error(e.to_string())
+    })?;
+    let auth_url = pending.authorization_url().to_string();
+    let expected_state = pending.expected_state().to_string();
+    let headless = ajelix_desktop_lib::auth::is_headless_or_ssh();
+
+    if !headless {
+        println!("Opening browser to sign in to Ajelix Cloud…");
+        let opened = ajelix_desktop_lib::auth::try_open_browser(auth_url.clone()).await;
+        if !opened {
+            println!("Could not launch a local browser automatically.");
+        }
+        println!("\nIf the browser did not open, visit:\n  {auth_url}\n");
+        println!("Waiting for sign-in callback (or paste the redirected http://127.0.0.1:45871/callback?... URL and press Enter):");
+    } else {
+        println!("SSH / headless session detected.\n");
+        println!("1. Open this URL in your local browser and sign in:\n\n   {auth_url}\n");
+        println!("2. After sign-in, your browser will redirect to http://127.0.0.1:45871/callback?code=...");
+        println!("   (\"Can't reach this page\" is expected unless port 45871 is forwarded.)");
+        println!("   Copy the full URL from your browser's address bar and paste it below:\n");
+        print!("Callback URL: ");
+        let _ = io::Write::flush(&mut io::stdout());
+    }
+
+    let (code_tx, mut code_rx) = tokio::sync::mpsc::channel::<std::result::Result<String, String>>(2);
+
+    // 1. Race loopback listener (catches local browser OR `ssh -L 45871:127.0.0.1:45871`)
+    if let Some(listener) = pending.take_listener() {
+        let tx = code_tx.clone();
+        let state = expected_state.clone();
+        tokio::spawn(async move {
+            match ajelix_desktop_lib::auth::wait_for_callback_code(listener, state).await {
+                Ok(code) => {
+                    let _ = tx.send(Ok(code)).await;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string())).await;
+                }
+            }
+        });
+    }
+
+    // 2. Race stdin callback URL paste
+    {
+        let tx = code_tx.clone();
+        let state = expected_state.clone();
+        std::thread::spawn(move || {
+            let stdin = io::stdin();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stdin.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        match ajelix_desktop_lib::auth::extract_code_from_callback_url(
+                            trimmed, &state,
+                        ) {
+                            Ok(code) => {
+                                let _ = tx.blocking_send(Ok(code));
+                                break;
+                            }
+                            Err(e) => {
+                                eprintln!("Invalid callback URL: {e}");
+                                print!("Callback URL: ");
+                                let _ = io::Write::flush(&mut io::stdout());
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    let code = match code_rx.recv().await {
+        Some(Ok(code)) => code,
+        Some(Err(err)) => return Err(ajelix_desktop_lib::error::error(err)),
+        None => return Err(ajelix_desktop_lib::error::error("sign-in cancelled")),
+    };
+
+    let account = rt
+        .auth
+        .complete_sign_in_with_code(pending, code)
+        .await
+        .map_err(|e| ajelix_desktop_lib::error::error(e.to_string()))?;
     let who = account
         .email
         .as_deref()
         .or(account.name.as_deref())
         .unwrap_or(&account.subject);
-    println!("Signed in as {who}.");
+    println!("\nSigned in as {who}.");
     if let Some(billing) = rt.auth.billing_summary().await {
         let badge = format_billing_badge(&billing);
         if !badge.is_empty() {

@@ -770,6 +770,14 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 .collect(),
             *selected,
         ),
+        Overlay::Login {
+            url,
+            pasted,
+            headless,
+        } => {
+            draw_login_overlay(f, transcript_area, url, pasted, *headless);
+            return;
+        }
         Overlay::ResumePicker { selected } => (
             " Resume ",
             app.recent_chats
@@ -963,6 +971,90 @@ fn draw_mcp_add_overlay(
         .border_style(Style::default().fg(BRAND))
         .title(Span::styled(
             " Add MCP Server ",
+            Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn draw_login_overlay(
+    f: &mut Frame,
+    transcript_area: Rect,
+    url: &str,
+    pasted: &str,
+    headless: bool,
+) {
+    let height = 10u16.min(transcript_area.height);
+    let width = transcript_area.width.min(78);
+    let rect = Rect {
+        x: transcript_area.x.saturating_add(1),
+        y: transcript_area
+            .y
+            .saturating_add(transcript_area.height.saturating_sub(height)),
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+
+    let intro = if headless {
+        "SSH / headless session: open the URL below in your local browser,"
+    } else {
+        "Complete sign-in in your browser (or paste the redirected URL below):"
+    };
+
+    let pasted_display = if pasted.is_empty() {
+        "paste http://127.0.0.1:45871/callback?code=... and press Enter".to_string()
+    } else {
+        let max_vis = width.saturating_sub(18) as usize;
+        let count = pasted.chars().count();
+        if count > max_vis && max_vis > 4 {
+            let tail: String = pasted.chars().skip(count - (max_vis - 1)).collect();
+            format!("…{tail}")
+        } else {
+            pasted.to_string()
+        }
+    };
+
+    let pasted_style = if pasted.is_empty() {
+        Style::default().fg(DIM)
+    } else {
+        Style::default().fg(Color::White).bg(BRAND)
+    };
+
+    let url_short = if url.chars().count() > (width.saturating_sub(6) as usize) {
+        let take = width.saturating_sub(8) as usize;
+        format!("{}…", url.chars().take(take).collect::<String>())
+    } else {
+        url.to_string()
+    };
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(format!("  {intro}"), Style::default().fg(MUTED))),
+        Line::from(Span::styled(
+            "  then paste the redirected http://127.0.0.1:45871/callback?... URL:",
+            Style::default().fg(MUTED),
+        )),
+        Line::from(Span::styled(
+            format!("  {url_short}"),
+            Style::default().fg(BRAND_SOFT),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  ▸ Callback: ", Style::default().fg(BRAND_SOFT)),
+            Span::styled(format!(" {pasted_display} "), pasted_style),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Enter submit · Esc cancel · Tip: `ajelix login` prints full URL",
+            Style::default().fg(DIM),
+        )),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BRAND))
+        .title(Span::styled(
+            " Sign in to Ajelix Cloud ",
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(Paragraph::new(lines).block(block), rect);

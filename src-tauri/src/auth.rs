@@ -241,6 +241,116 @@ struct SessionCache {
     account: Option<Account>,
 }
 
+pub struct PendingSignIn {
+    authorization_url: String,
+    verifier: String,
+    state: String,
+    nonce: String,
+    discovery: Discovery,
+    listener: Option<TcpListener>,
+}
+
+impl PendingSignIn {
+    pub fn authorization_url(&self) -> &str {
+        &self.authorization_url
+    }
+
+    pub fn expected_state(&self) -> &str {
+        &self.state
+    }
+
+    pub fn take_listener(&mut self) -> Option<TcpListener> {
+        self.listener.take()
+    }
+}
+
+/// Returns `true` when running inside an SSH session or a headless Linux
+/// environment with no local GUI display.
+pub fn is_headless_or_ssh() -> bool {
+    if std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_CLIENT").is_some()
+        || std::env::var_os("SSH_TTY").is_some()
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = std::env::var("DISPLAY")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let has_wayland = std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if !has_display && !has_wayland {
+            return true;
+        }
+    }
+    false
+}
+
+/// Best-effort attempt to open `url` in the local desktop browser.
+pub async fn try_open_browser(url: String) -> bool {
+    task::spawn_blocking(move || webbrowser::open(&url))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some()
+}
+
+/// Waits for a loopback OIDC redirect on `listener` and validates `expected_state`.
+pub async fn wait_for_callback_code(
+    listener: TcpListener,
+    expected_state: String,
+) -> Result<String> {
+    match timeout(CALLBACK_TIMEOUT, receive_callback(&listener, &expected_state)).await {
+        Ok(result) => result,
+        Err(_) => Err(AuthError::new(
+            AuthErrorKind::Timeout,
+            "timed out waiting for browser sign-in",
+        )),
+    }
+}
+
+/// Extracts and validates the authorization `code` from a callback URL pasted
+/// by the user (e.g. `http://127.0.0.1:45871/callback?code=...&state=...`) in
+/// an SSH or headless terminal session.
+pub fn extract_code_from_callback_url(pasted: &str, expected_state: &str) -> Result<String> {
+    let trimmed = pasted.trim();
+    if trimmed.is_empty() {
+        return Err(AuthError::new(
+            AuthErrorKind::Callback,
+            "callback URL was empty",
+        ));
+    }
+    let url = Url::parse(trimmed).map_err(|_| {
+        AuthError::new(
+            AuthErrorKind::Callback,
+            "please paste the full callback URL starting with http://127.0.0.1:45871/callback?...",
+        )
+    })?;
+    let parameters = CallbackParameters::parse(&url)?;
+    if parameters.state.as_deref() != Some(expected_state) {
+        return Err(AuthError::new(
+            AuthErrorKind::InvalidState,
+            "sign-in callback state validation failed (make sure you pasted the URL from this login attempt)",
+        ));
+    }
+    if parameters.error.is_some() {
+        return Err(AuthError::new(
+            AuthErrorKind::AuthorizationDenied,
+            "identity provider did not complete authorization",
+        ));
+    }
+    nonempty(parameters.code).ok_or_else(|| {
+        AuthError::new(
+            AuthErrorKind::Callback,
+            "sign-in callback URL did not contain a code parameter",
+        )
+    })
+}
+
 pub struct AuthManager {
     data_dir: PathBuf,
     client: OnceLock<Client>,
@@ -276,6 +386,54 @@ impl AuthManager {
             signed_in: true,
             account: self.account_metadata().await?,
         })
+    }
+
+    /// Starts an OIDC PKCE sign-in flow without requiring a local browser.
+    /// Used by the CLI/TUI to support both local browser sign-in and headless
+    /// SSH sessions (where the user opens the URL locally and pastes the
+    /// redirected callback URL back into the terminal).
+    pub async fn begin_sign_in(&self) -> Result<PendingSignIn> {
+        let discovery = self.discovery().await?;
+        let (verifier, challenge) = generate_pkce();
+        let state = random_url_token();
+        let nonce = random_url_token();
+        let listener = TcpListener::bind(CALLBACK_ADDRESS).await.ok();
+
+        let mut authorization_url = discovery.endpoint(
+            &discovery.authorization_endpoint,
+            "invalid authorization endpoint in OIDC discovery",
+        )?;
+        authorization_url
+            .query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", CLIENT_ID)
+            .append_pair("redirect_uri", REDIRECT_URI)
+            .append_pair("scope", SCOPES)
+            .append_pair("state", &state)
+            .append_pair("nonce", &nonce)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256");
+
+        Ok(PendingSignIn {
+            authorization_url: authorization_url.to_string(),
+            verifier,
+            state,
+            nonce,
+            discovery,
+            listener,
+        })
+    }
+
+    /// Completes a `PendingSignIn` once an authorization `code` has been
+    /// received either from the loopback listener or from a pasted callback URL.
+    pub async fn complete_sign_in_with_code(
+        &self,
+        pending: PendingSignIn,
+        code: String,
+    ) -> Result<Account> {
+        let _operation = self.refresh_lock.lock().await;
+        self.finish_sign_in_locked(pending.discovery, &pending.verifier, &pending.nonce, &code)
+            .await
     }
 
     pub async fn sign_in(&self) -> Result<Account> {
@@ -337,6 +495,17 @@ impl AuthManager {
             }
         };
 
+        self.finish_sign_in_locked(discovery, &verifier, &nonce, &code)
+            .await
+    }
+
+    async fn finish_sign_in_locked(
+        &self,
+        discovery: Discovery,
+        verifier: &str,
+        nonce: &str,
+        code: &str,
+    ) -> Result<Account> {
         let token_request = self.client()?.post(discovery.endpoint(
             &discovery.token_endpoint,
             "invalid token endpoint in OIDC discovery",
@@ -346,8 +515,8 @@ impl AuthManager {
                 ("grant_type", "authorization_code"),
                 ("client_id", CLIENT_ID),
                 ("redirect_uri", REDIRECT_URI),
-                ("code", code.as_str()),
-                ("code_verifier", verifier.as_str()),
+                ("code", code),
+                ("code_verifier", verifier),
             ]),
             "authorization-code exchange failed",
         )
@@ -360,7 +529,7 @@ impl AuthManager {
             )
         })?;
         let claims = validate_id_token(id_token, &discovery, &self.client()?).await?;
-        if claims.nonce.as_deref() != Some(nonce.as_str()) {
+        if claims.nonce.as_deref() != Some(nonce) {
             return Err(AuthError::new(
                 AuthErrorKind::InvalidToken,
                 "ID token nonce validation failed",
