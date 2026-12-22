@@ -1,7 +1,10 @@
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
+};
 use ratatui::Frame;
 
 use super::{App, Overlay, TranscriptItem, PROVIDER_PRESETS};
@@ -48,10 +51,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),               // 0: slim top bar
+            Constraint::Length(2),               // 0: 2-row header with real mini Ajelix apex logo
             Constraint::Min(4),                  // 1: calm scrollable transcript
             Constraint::Length(dock_height),     // 2: approval or question dock
-            Constraint::Length(composer_height), // 3: hairline composer
+            Constraint::Length(composer_height), // 3: rounded composer frame
             Constraint::Length(1),               // 4: quiet bottom status bar
         ])
         .split(col);
@@ -87,13 +90,19 @@ fn centered_column(area: Rect, max_w: u16) -> Rect {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(10), Constraint::Length(36)])
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(area);
 
+    let top_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(40)])
+        .split(rows[0]);
+
     let mut left = vec![
-        Span::styled("▲ ", Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD)),
+        Span::styled(" ▄█▄ ", Style::default().fg(Color::Rgb(196, 181, 253))),
+        Span::raw(" "),
         Span::styled("ajelix", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
         Span::styled("  ", Style::default()),
         Span::styled(app.project.name.clone(), Style::default().fg(MUTED)),
@@ -109,24 +118,30 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(WARN).add_modifier(Modifier::BOLD),
         ));
     }
-    f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
+    f.render_widget(Paragraph::new(Line::from(left)), top_cols[0]);
 
     let right = Line::from(vec![
         Span::styled(app.active_agent_name.clone(), Style::default().fg(DIM)),
         Span::styled(" · ", Style::default().fg(DIM)),
         Span::styled(app.active_model_label(), Style::default().fg(MUTED)),
     ]);
-    f.render_widget(Paragraph::new(right).alignment(Alignment::Right), cols[1]);
+    f.render_widget(Paragraph::new(right).alignment(Alignment::Right), top_cols[1]);
+
+    // Row 2: lower foot of the Ajelix open-bottom apex logo + clean hairline rule
+    let rule_w = area.width.saturating_sub(7) as usize;
+    let bottom = Line::from(vec![
+        Span::styled("▀  ▀▀", Style::default().fg(Color::Rgb(130, 74, 250))),
+        Span::raw("  "),
+        Span::styled("─".repeat(rule_w), Style::default().fg(HAIRLINE)),
+    ]);
+    f.render_widget(Paragraph::new(bottom), rows[1]);
 }
 
 fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(HAIRLINE));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let inner = area;
 
     if app.items.is_empty() {
+        app.last_max_scroll.set(0);
         draw_welcome(f, app, inner);
         return;
     }
@@ -361,7 +376,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         ]));
     }
 
-    let width = inner.width.max(1) as usize;
+    let width = inner.width.saturating_sub(2).max(1) as usize;
     let total_rows: usize = lines
         .iter()
         .map(|l| {
@@ -371,12 +386,31 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         .sum();
     let visible = inner.height as usize;
     let max_scroll = total_rows.saturating_sub(visible) as u16;
-    let scroll_y = max_scroll.saturating_sub(app.scroll_from_bottom.min(max_scroll));
+    app.last_max_scroll.set(max_scroll);
+    let clamped_from_bottom = app.scroll_from_bottom.min(max_scroll);
+    let scroll_y = max_scroll.saturating_sub(clamped_from_bottom);
 
+    let text_area = Rect {
+        width: inner.width.saturating_sub(1),
+        ..inner
+    };
     let para = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((scroll_y, 0));
-    f.render_widget(para, inner);
+    f.render_widget(para, text_area);
+
+    if max_scroll > 0 {
+        let mut sb_state =
+            ScrollbarState::new(max_scroll as usize + 1).position(scroll_y as usize);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("┆"))
+            .thumb_symbol("┃")
+            .track_style(Style::default().fg(HAIRLINE))
+            .thumb_style(Style::default().fg(BRAND_SOFT));
+        f.render_stateful_widget(scrollbar, inner, &mut sb_state);
+    }
 }
 
 fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
@@ -698,10 +732,17 @@ fn draw_approval(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
-    let line_color = if app.is_running { HAIRLINE } else { BRAND };
+    let border_color = if app.is_running {
+        HAIRLINE
+    } else if app.mode == "plan" {
+        WARN
+    } else {
+        BRAND_SOFT
+    };
     let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_style(Style::default().fg(line_color));
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -771,11 +812,24 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Min(10), Constraint::Length(44)])
         .split(area);
 
-    let mode_color = if app.mode == "plan" { WARN } else { BRAND_SOFT };
-    let mut left = vec![Span::styled(
-        format!(" {} ", app.mode),
-        Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
-    )];
+    let mode_pill = if app.mode == "plan" {
+        Span::styled(
+            " PLAN ",
+            Style::default()
+                .fg(Color::Rgb(18, 18, 22))
+                .bg(WARN)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            " CODE ",
+            Style::default()
+                .fg(Color::White)
+                .bg(BRAND)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    let mut left = vec![mode_pill];
 
     if let Some(pct) = app.context_pct() {
         let ctx_color = if pct >= 90 {
@@ -783,10 +837,17 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
         } else if pct >= 70 {
             WARN
         } else {
-            DIM
+            BRAND_SOFT
         };
-        left.push(Span::styled("· ", Style::default().fg(DIM)));
-        left.push(Span::styled(format!("ctx {pct}%"), Style::default().fg(ctx_color)));
+        let filled = ((pct as usize) * 5 + 50) / 100;
+        let bar = format!(
+            "{}{}",
+            "▓".repeat(filled.min(5)),
+            "░".repeat(5usize.saturating_sub(filled.min(5)))
+        );
+        left.push(Span::styled("  ", Style::default()));
+        left.push(Span::styled(bar, Style::default().fg(ctx_color)));
+        left.push(Span::styled(format!(" {pct}%"), Style::default().fg(DIM)));
     }
 
     if !app.billing_badge.is_empty() {
@@ -1024,6 +1085,7 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
     let list = List::new(items).block(
         Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(HAIRLINE))
             .title(Span::styled(
                 title,
@@ -1239,6 +1301,7 @@ fn draw_login_overlay(
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BRAND))
         .title(Span::styled(
             " Sign in to Ajelix Cloud ",
@@ -1295,6 +1358,7 @@ fn draw_device_login_overlay(
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BRAND))
         .title(Span::styled(
             " Sign in to Ajelix Cloud ",

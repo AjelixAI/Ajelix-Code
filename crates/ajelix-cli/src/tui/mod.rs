@@ -204,6 +204,7 @@ pub struct App {
     pub expand_tools: bool,
     pub expand_reasoning: bool,
     pub scroll_from_bottom: u16,
+    pub last_max_scroll: std::cell::Cell<u16>,
     pub status_notice: Option<String>,
     pub status_notice_at: Option<Instant>,
     pub pending_approval: Option<PendingApproval>,
@@ -722,6 +723,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         expand_tools: false,
         expand_reasoning: false,
         scroll_from_bottom: 0,
+        last_max_scroll: std::cell::Cell::new(0),
         status_notice: None,
         status_notice_at: None,
         pending_approval: None,
@@ -1013,7 +1015,8 @@ async fn handle_term_event(
         }
         Event::Mouse(m) => match m.kind {
             MouseEventKind::ScrollUp => {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3);
+                let max = app.last_max_scroll.get();
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3).min(max);
                 true
             }
             MouseEventKind::ScrollDown => {
@@ -1866,10 +1869,26 @@ async fn handle_key(
             }
         }
         KeyCode::PageUp => {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(10);
+            let max = app.last_max_scroll.get();
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(10).min(max);
         }
         KeyCode::PageDown => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(10);
+        }
+        KeyCode::Up
+            if key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+        {
+            let max = app.last_max_scroll.get();
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3).min(max);
+        }
+        KeyCode::Down
+            if key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+        {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
         }
         KeyCode::Up if !app.input.contains('\n') => {
             if !app.history.is_empty() {
