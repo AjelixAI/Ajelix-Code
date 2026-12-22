@@ -1,4 +1,5 @@
 mod render;
+mod statue;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -288,6 +289,7 @@ pub struct App {
     pub turn_added: u64,
     pub turn_removed: u64,
     pub spinner_tick: usize,
+    pub shader_phase: f32,
     pub expand_tools: bool,
     pub expand_reasoning: bool,
     pub scroll_from_bottom: u16,
@@ -813,6 +815,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         turn_added: 0,
         turn_removed: 0,
         spinner_tick: 0,
+        shader_phase: 0.0,
         expand_tools: false,
         expand_reasoning: false,
         scroll_from_bottom: 0,
@@ -835,12 +838,6 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     if !app.chat.id.is_empty() {
         let id = app.chat.id.clone();
         app.load_chat_history(&rt, &id);
-    }
-    if !app.signed_in && app.models.is_empty() {
-        app.items.push(TranscriptItem::System {
-            text: "Not signed in. Type /login to sign in to Ajelix Cloud, or add a local provider via `ajelix provider add --preset ollama`.".to_string(),
-            is_error: false,
-        });
     }
 
     let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
@@ -1026,8 +1023,17 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
                 if app.drain_smooth_stream(false) {
                     needs_draw = true;
                 }
-                if app.is_running && last_spinner_at.elapsed() >= Duration::from_millis(100) {
+                if app.is_running && last_spinner_at.elapsed() >= Duration::from_millis(42) {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
+                    app.shader_phase = (app.shader_phase + 0.17) % (std::f32::consts::TAU * 8.0);
+                    last_spinner_at = Instant::now();
+                    needs_draw = true;
+                } else if !app.is_running
+                    && app.items.is_empty()
+                    && matches!(app.overlay, Overlay::None)
+                    && last_spinner_at.elapsed() >= Duration::from_millis(66)
+                {
+                    app.shader_phase = (app.shader_phase + 0.085) % (std::f32::consts::TAU * 8.0);
                     last_spinner_at = Instant::now();
                     needs_draw = true;
                 }
@@ -1252,6 +1258,14 @@ async fn handle_key(
             }
             KeyCode::Char('j') => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(10);
+                return;
+            }
+            KeyCode::Char('p') => {
+                recall_history_prev(app);
+                return;
+            }
+            KeyCode::Char('n') => {
+                recall_history_next(app);
                 return;
             }
             _ => {}
@@ -2948,6 +2962,10 @@ async fn handle_key(
             if app.is_running {
                 let _ = rt.engine.cancel_run(&app.chat.id).await;
                 app.set_notice("Stopping…");
+            } else if app.history_idx.is_some() {
+                app.history_idx = None;
+                app.input.clear();
+                app.cursor = 0;
             }
         }
         KeyCode::PageUp => {
@@ -2957,10 +2975,16 @@ async fn handle_key(
         KeyCode::PageDown => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(10);
         }
+        KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => {
+            recall_history_prev(app);
+        }
+        KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => {
+            recall_history_next(app);
+        }
         KeyCode::Up
             if key
                 .modifiers
-                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) =>
         {
             let max = app.last_max_scroll.get();
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3).min(max);
@@ -2968,37 +2992,28 @@ async fn handle_key(
         KeyCode::Down
             if key
                 .modifiers
-                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) =>
         {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
         }
         KeyCode::Up if !app.input.contains('\n') => {
-            if app.scroll_from_bottom > 0 || (app.input.is_empty() && app.history.is_empty()) {
-                let max = app.last_max_scroll.get();
+            // MobaXterm / xterm Alternate Scroll sends plain Up/Down on mouse wheel:
+            // scroll the conversation whenever it overflows (unless actively cycling history).
+            let max = app.last_max_scroll.get();
+            if app.history_idx.is_some() {
+                recall_history_prev(app);
+            } else if max > 0 && app.input.is_empty() {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3).min(max);
-            } else if !app.history.is_empty() {
-                let next = match app.history_idx {
-                    None => app.history.len() - 1,
-                    Some(i) => i.saturating_sub(1),
-                };
-                app.history_idx = Some(next);
-                app.input = app.history[next].clone();
-                app.cursor = app.input.chars().count();
+            } else {
+                recall_history_prev(app);
             }
         }
         KeyCode::Down if !app.input.contains('\n') => {
-            if app.scroll_from_bottom > 0 {
+            let max = app.last_max_scroll.get();
+            if app.history_idx.is_some() {
+                recall_history_next(app);
+            } else if max > 0 && app.input.is_empty() {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
-            } else if let Some(i) = app.history_idx {
-                if i + 1 < app.history.len() {
-                    app.history_idx = Some(i + 1);
-                    app.input = app.history[i + 1].clone();
-                    app.cursor = app.input.chars().count();
-                } else {
-                    app.history_idx = None;
-                    app.input.clear();
-                    app.cursor = 0;
-                }
             }
         }
         KeyCode::Left => {
@@ -3033,6 +3048,33 @@ async fn handle_key(
             app.insert_char(c);
         }
         _ => {}
+    }
+}
+
+fn recall_history_prev(app: &mut App) {
+    if app.history.is_empty() {
+        return;
+    }
+    let next = match app.history_idx {
+        None => app.history.len() - 1,
+        Some(i) => i.saturating_sub(1),
+    };
+    app.history_idx = Some(next);
+    app.input = app.history[next].clone();
+    app.cursor = app.input.chars().count();
+}
+
+fn recall_history_next(app: &mut App) {
+    if let Some(i) = app.history_idx {
+        if i + 1 < app.history.len() {
+            app.history_idx = Some(i + 1);
+            app.input = app.history[i + 1].clone();
+            app.cursor = app.input.chars().count();
+        } else {
+            app.history_idx = None;
+            app.input.clear();
+            app.cursor = 0;
+        }
     }
 }
 
