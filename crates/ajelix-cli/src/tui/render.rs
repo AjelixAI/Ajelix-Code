@@ -35,8 +35,9 @@ const AJELIX_LOGO: &[(&str, Color)] = &[
     (" ▀▀  ▀▀▀▀▀ ", Color::Rgb(109, 40, 217)),
 ];
 
-const PULSE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const MAX_CONTENT_WIDTH: u16 = 98;
+// Soft breathing wave (replaces harsh braille spinner for calm editorial presence).
+const BREATHE: &[&str] = &["• · ·", "· • ·", "· · •", "· • ·"];
+const MAX_CONTENT_WIDTH: u16 = 94;
 
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
@@ -139,31 +140,45 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let pulse = PULSE[app.spinner_tick % PULSE.len()];
+    let breathe = BREATHE[(app.spinner_tick / 2) % BREATHE.len()];
     let content_width = inner.width.max(24) as usize;
 
     for item in &app.items {
         match item {
             TranscriptItem::User { text } => {
                 lines.push(Line::from(""));
-                for (idx, line) in text.lines().enumerate() {
-                    let prefix = if idx == 0 { " ▎ " } else { " │ " };
+                let text_lines: Vec<&str> = text.lines().collect();
+                let max_line_w = text_lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+                // Short user prompts sit in a warm right-aligned bubble (matching AjelixCode Desktop's UserRow);
+                // long / multiline prompts align cleanly along the left rail for readability.
+                if text_lines.len() == 1 && max_line_w + 8 < content_width {
+                    let pad = content_width.saturating_sub(max_line_w + 5);
                     lines.push(Line::from(vec![
+                        Span::raw(" ".repeat(pad)),
+                        Span::styled(" ", Style::default().bg(USER_BG)),
                         Span::styled(
-                            prefix,
-                            Style::default()
-                                .fg(BRAND_SOFT)
-                                .bg(USER_BG)
-                                .add_modifier(Modifier::BOLD),
+                            format!("{} ", text_lines[0]),
+                            Style::default().fg(TEXT).bg(USER_BG),
                         ),
-                        Span::styled(
-                            format!("{line} "),
-                            Style::default()
-                                .fg(TEXT)
-                                .bg(USER_BG)
-                                .add_modifier(Modifier::BOLD),
-                        ),
+                        Span::styled("▎", Style::default().fg(BRAND_SOFT).bg(USER_BG)),
                     ]));
+                } else {
+                    for (idx, line) in text_lines.iter().enumerate() {
+                        let prefix = if idx == 0 { " ▎ " } else { " │ " };
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                prefix,
+                                Style::default()
+                                    .fg(BRAND_SOFT)
+                                    .bg(USER_BG)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("{line} "),
+                                Style::default().fg(TEXT).bg(USER_BG),
+                            ),
+                        ]));
+                    }
                 }
                 lines.push(Line::from(""));
             }
@@ -171,10 +186,10 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 if !reasoning.is_empty() {
                     if app.expand_reasoning {
                         let header = if content.is_empty() && app.is_running {
-                            format!("  {pulse} reasoning (Ctrl+T to collapse)")
+                            format!("  {breathe}  thinking (Ctrl+T to collapse)")
                         } else {
                             format!(
-                                "  ◇ reasoning · {} chars (Ctrl+T to collapse)",
+                                "  ◇ thought · {} chars (Ctrl+T to collapse)",
                                 reasoning.chars().count()
                             )
                         };
@@ -191,24 +206,21 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                         if !content.is_empty() {
                             lines.push(Line::from(""));
                         }
-                    } else {
+                    } else if content.is_empty() && app.is_running {
                         let preview = reasoning
                             .lines()
                             .rev()
                             .find(|l| !l.trim().is_empty())
                             .unwrap_or("")
                             .trim();
-                        let label = if content.is_empty() && app.is_running {
-                            let short: String = preview.chars().take(68).collect();
-                            format!("  {pulse} {short}")
-                        } else {
-                            format!(
-                                "  ◇ reasoned · {} chars (Ctrl+T)",
-                                reasoning.chars().count()
-                            )
-                        };
+                        let short: String = preview.chars().take(68).collect();
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("  {breathe}  "), Style::default().fg(BRAND_SOFT)),
+                            Span::styled(short, Style::default().fg(DIM).add_modifier(Modifier::ITALIC)),
+                        ]));
+                    } else {
                         lines.push(Line::from(Span::styled(
-                            label,
+                            "  ◇ thought (Ctrl+T)",
                             Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
                         )));
                     }
@@ -231,7 +243,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 ..
             } => {
                 let (glyph, color) = if *running {
-                    (pulse, BRAND_SOFT)
+                    ("●", BRAND_SOFT)
                 } else if *is_error {
                     ("✗", ERR)
                 } else {
@@ -241,7 +253,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                     Span::styled("  │ ", Style::default().fg(HAIRLINE)),
                     Span::styled(glyph, Style::default().fg(color)),
                     Span::raw(" "),
-                    Span::styled(name.clone(), Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
+                    Span::styled(name.clone(), Style::default().fg(MUTED)),
                 ];
                 if !summary.is_empty() {
                     spans.push(Span::styled(
@@ -353,14 +365,14 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
             _ => None,
         });
         let phase = if let Some(tool) = active_tool {
-            format!("Running {tool}…")
+            format!("Running {tool}")
         } else if !app.pending_content.is_empty() {
-            "Streaming…".to_string()
+            "Writing".to_string()
         } else {
-            "Thinking…".to_string()
+            "Thinking".to_string()
         };
         lines.push(Line::from(vec![
-            Span::styled(format!("  {pulse} "), Style::default().fg(BRAND_SOFT)),
+            Span::styled(format!("  {breathe}  "), Style::default().fg(BRAND_SOFT)),
             Span::styled(phase, Style::default().fg(MUTED)),
             Span::styled(elapsed, Style::default().fg(DIM)),
         ]));
@@ -404,42 +416,66 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
-    let top_pad = inner.height.saturating_sub(11) / 3;
+    let top_pad = inner.height.saturating_sub(12) / 3;
     let mut lines = Vec::new();
     for _ in 0..top_pad {
         lines.push(Line::from(""));
     }
 
-    let model_label = app.active_model_label();
-    let workspace_line = if let Some(b) = &app.git_branch {
-        format!("{} · {b}", app.project.name)
+    let hour = chrono::Timelike::hour(&chrono::Local::now());
+    let salutation = if hour < 5 {
+        "Working late"
+    } else if hour < 12 {
+        "Good morning"
+    } else if hour < 18 {
+        "Good afternoon"
     } else {
-        app.project.name.clone()
+        "Good evening"
     };
+    let greeting = if app.signed_in && !app.account_label.is_empty() {
+        let first = app
+            .account_label
+            .split(|c| c == '@' || c == ' ' || c == '.')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !first.is_empty() {
+            let mut chars = first.chars();
+            let cap = match chars.next() {
+                Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            };
+            format!("{salutation}, {cap}")
+        } else {
+            salutation.to_string()
+        }
+    } else {
+        format!("{salutation} — welcome to AjelixCode")
+    };
+
+    let workspace_line = if let Some(b) = &app.git_branch {
+        format!("Ready in {} · {b}", app.project.name)
+    } else {
+        format!("Ready in {}", app.project.name)
+    };
+    let model_line = format!("{} · {}", app.active_model_label(), app.active_agent_name);
     let account_line = if app.signed_in {
         if !app.billing_badge.is_empty() {
-            format!("{} · {}", app.account_label, app.billing_badge)
+            format!("{} · v{}", app.billing_badge, env!("CARGO_PKG_VERSION"))
         } else {
-            app.account_label.clone()
+            format!("{} · v{}", app.account_label, env!("CARGO_PKG_VERSION"))
         }
     } else {
         "Type /login to sign in · /providers for local models".to_string()
     };
 
     let side_info: [Vec<Span<'static>>; 5] = [
-        vec![
-            Span::styled("AjelixCode", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                format!("  v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(DIM),
-            ),
-        ],
+        vec![Span::styled(
+            greeting,
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        )],
         vec![Span::styled(workspace_line, Style::default().fg(MUTED))],
-        vec![
-            Span::styled(model_label, Style::default().fg(BRAND_SOFT)),
-            Span::styled("  ·  ", Style::default().fg(DIM)),
-            Span::styled(app.active_agent_name.clone(), Style::default().fg(MUTED)),
-        ],
+        vec![Span::styled(model_line, Style::default().fg(BRAND_SOFT))],
         vec![Span::styled(account_line, Style::default().fg(DIM))],
         vec![Span::styled(app.project.path.clone(), Style::default().fg(DIM))],
     ];
@@ -460,13 +496,13 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
     lines.push(Line::from(vec![
         Span::raw("  "),
         Span::styled(" @file ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
-        Span::styled(" attach   ", Style::default().fg(DIM)),
+        Span::styled(" attach  ", Style::default().fg(DIM)),
+        Span::styled(" /playbooks ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
+        Span::styled(" automate  ", Style::default().fg(DIM)),
+        Span::styled(" /skills ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
+        Span::styled(" extend  ", Style::default().fg(DIM)),
         Span::styled(" /model ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
-        Span::styled(" switch   ", Style::default().fg(DIM)),
-        Span::styled(" /init ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
-        Span::styled(" AGENTS.md   ", Style::default().fg(DIM)),
-        Span::styled(" Shift+Tab ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
-        Span::styled(" code / plan", Style::default().fg(DIM)),
+        Span::styled(" switch", Style::default().fg(DIM)),
     ]));
 
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -716,6 +752,8 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
         HAIRLINE
     } else if app.mode == "plan" {
         WARN
+    } else if app.input.is_empty() {
+        HAIRLINE
     } else {
         BRAND_SOFT
     };
