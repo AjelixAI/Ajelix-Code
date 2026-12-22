@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use ajelix_desktop_lib::auth::ModelSummary;
 use ajelix_desktop_lib::engine_host::{EngineStreamEvent, SendMessageRequest, ToolResultRequest};
 use ajelix_desktop_lib::error::Result;
-use ajelix_desktop_lib::models::{AgentDefinition, ChatSummary, Project, RunState};
+use ajelix_desktop_lib::models::{
+    AgentDefinition, ChatSummary, McpManifest, McpTransport, Playbook, Project, RunState, Skill,
+};
+use ajelix_desktop_lib::plugins::InstalledPlugin;
 use ajelix_desktop_lib::provider_config::{ProviderView, UpsertProviderRequest};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -97,6 +100,16 @@ pub enum Overlay {
         url: String,
         api_key: String,
     },
+    PlaybooksPicker { selected: usize },
+    SkillsPicker { selected: usize },
+    McpManager { selected: usize },
+    McpAdd {
+        is_http: bool,
+        field: usize, // 0=transport, 1=name, 2=url/command
+        name: String,
+        target: String,
+    },
+    PluginsManager { selected: usize },
 }
 
 pub const PROVIDER_PRESETS: &[(&str, &str, &str)] = &[
@@ -111,6 +124,10 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "Switch active model"),
     ("/agent", "Switch active agent"),
     ("/providers", "Manage local & custom providers"),
+    ("/playbooks", "Run or toggle scheduled playbooks"),
+    ("/skills", "Browse & toggle installed skills"),
+    ("/mcp", "Manage MCP servers"),
+    ("/plugins", "Manage installed plugins"),
     ("/diff", "Show current git diff in workspace"),
     ("/undo", "Restore last checkpoint (undo AI edits)"),
     ("/init", "Generate AGENTS.md project memory"),
@@ -134,6 +151,10 @@ pub struct App {
     pub models: Vec<ModelSummary>,
     pub agents: Vec<AgentDefinition>,
     pub providers: Vec<ProviderView>,
+    pub playbooks: Vec<Playbook>,
+    pub skills: Vec<Skill>,
+    pub mcp_servers: Vec<McpManifest>,
+    pub plugins: Vec<InstalledPlugin>,
     pub recent_chats: Vec<ChatSummary>,
     pub workspace_files: Vec<String>,
     pub active_model: Option<String>,
@@ -581,6 +602,10 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     let models = rt.models().await;
     let agents = rt.agents();
     let providers = rt.list_providers();
+    let playbooks = rt.playbooks();
+    let skills = rt.products.skills().unwrap_or_default();
+    let mcp_servers = rt.products.mcp().unwrap_or_default();
+    let plugins = rt.products.plugins().unwrap_or_default();
     let recent_chats = rt.recent_chats(&project.id);
     let workspace_files = list_workspace_files(&opts.cwd, 2000);
 
@@ -615,6 +640,10 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         models,
         agents,
         providers,
+        playbooks,
+        skills,
+        mcp_servers,
+        plugins,
         recent_chats,
         workspace_files,
         active_model,
@@ -1205,6 +1234,272 @@ async fn handle_key(
             };
             return;
         }
+        Overlay::PlaybooksPicker { selected } => {
+            let count = app.playbooks.len();
+            match key.code {
+                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Up => {
+                    app.overlay = Overlay::PlaybooksPicker {
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        app.overlay = Overlay::PlaybooksPicker {
+                            selected: (selected + 1).min(count - 1),
+                        };
+                    }
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    if let Some(mut pb) = app.playbooks.get(selected).cloned() {
+                        if let Some(sched) = pb.schedule.as_mut() {
+                            sched.enabled = !sched.enabled;
+                            let next = sched.enabled;
+                            if rt.products.save_playbook(pb.clone()).is_ok() {
+                                app.playbooks = rt.playbooks();
+                                app.set_notice(format!(
+                                    "{} schedule → {}",
+                                    pb.name,
+                                    if next { "on" } else { "off" }
+                                ));
+                            }
+                        } else {
+                            app.set_notice("Playbook has no cron schedule configured");
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(pb) = app.playbooks.get(selected).cloned() {
+                        app.overlay = Overlay::None;
+                        if !app.is_running {
+                            let prompt = if pb.content.trim().is_empty() {
+                                format!("Run playbook '{}': {}", pb.name, pb.description)
+                            } else {
+                                pb.content
+                            };
+                            dispatch_user_prompt(rt, app, prompt, engine_tx).await;
+                        } else {
+                            app.set_notice("Wait for current turn to finish");
+                        }
+                    } else {
+                        app.overlay = Overlay::None;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::SkillsPicker { selected } => {
+            let count = app.skills.len();
+            match key.code {
+                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Up => {
+                    app.overlay = Overlay::SkillsPicker {
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        app.overlay = Overlay::SkillsPicker {
+                            selected: (selected + 1).min(count - 1),
+                        };
+                    }
+                }
+                KeyCode::Char(' ') => {
+                    if let Some(mut sk) = app.skills.get(selected).cloned() {
+                        sk.enabled = !sk.enabled;
+                        let next = sk.enabled;
+                        if rt.products.save_skill(sk.clone()).is_ok() {
+                            app.skills = rt.products.skills().unwrap_or_default();
+                            app.set_notice(format!(
+                                "Skill {} → {}",
+                                sk.name,
+                                if next { "on" } else { "off" }
+                            ));
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(sk) = app.skills.get(selected).cloned() {
+                        app.overlay = Overlay::None;
+                        let prefix = format!("Use skill '{}': ", sk.name);
+                        app.input.insert_str(0, &prefix);
+                        app.cursor = app.input.chars().count();
+                    } else {
+                        app.overlay = Overlay::None;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::McpManager { selected } => {
+            let count = app.mcp_servers.len() + 1; // 0 = "+ Add MCP server…"
+            match key.code {
+                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Up => {
+                    app.overlay = Overlay::McpManager {
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        app.overlay = Overlay::McpManager {
+                            selected: (selected + 1).min(count - 1),
+                        };
+                    }
+                }
+                KeyCode::Enter => {
+                    if selected == 0 {
+                        app.overlay = Overlay::McpAdd {
+                            is_http: true,
+                            field: 0,
+                            name: String::new(),
+                            target: "https://".to_string(),
+                        };
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    if selected > 0 {
+                        if let Some(m) = app.mcp_servers.get(selected - 1).cloned() {
+                            if rt.products.delete_mcp(&m.id).is_ok() {
+                                app.mcp_servers = rt.products.mcp().unwrap_or_default();
+                                let next_sel = selected.min(app.mcp_servers.len());
+                                app.overlay = Overlay::McpManager { selected: next_sel };
+                                app.set_notice(format!("Removed MCP server {}", m.name));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::McpAdd {
+            mut is_http,
+            mut field,
+            mut name,
+            mut target,
+        } => {
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::McpManager { selected: 0 };
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Down => field = (field + 1) % 3,
+                KeyCode::BackTab | KeyCode::Up => field = if field == 0 { 2 } else { field - 1 },
+                KeyCode::Left | KeyCode::Right if field == 0 => {
+                    is_http = !is_http;
+                    if is_http && (target.is_empty() || !target.starts_with("http")) {
+                        target = "https://".to_string();
+                    } else if !is_http && target == "https://" {
+                        target.clear();
+                    }
+                }
+                KeyCode::Backspace => match field {
+                    1 => { name.pop(); }
+                    2 => { target.pop(); }
+                    _ => {}
+                },
+                KeyCode::Char(c) => match field {
+                    1 => name.push(c),
+                    2 => target.push(c),
+                    _ => {}
+                },
+                KeyCode::Enter => {
+                    let trimmed_name = name.trim().to_string();
+                    let trimmed_target = target.trim().to_string();
+                    if trimmed_name.is_empty() || trimmed_target.is_empty() {
+                        app.set_notice("Name and URL/command are required");
+                    } else {
+                        let (transport, command, args, url) = if is_http {
+                            (McpTransport::StreamableHttp, None, Vec::new(), Some(trimmed_target))
+                        } else {
+                            let mut parts = trimmed_target.split_whitespace();
+                            let cmd = parts.next().unwrap_or("").to_string();
+                            let rest: Vec<String> = parts.map(str::to_string).collect();
+                            (McpTransport::Stdio, Some(cmd), rest, None)
+                        };
+                        let manifest = McpManifest {
+                            id: String::new(),
+                            name: trimmed_name.clone(),
+                            transport,
+                            command,
+                            args,
+                            env: Default::default(),
+                            cwd: None,
+                            url,
+                            headers: Default::default(),
+                            created_at: String::new(),
+                            updated_at: String::new(),
+                            extra: Default::default(),
+                        };
+                        match rt.products.save_mcp(manifest) {
+                            Ok(_) => {
+                                app.mcp_servers = rt.products.mcp().unwrap_or_default();
+                                app.set_notice(format!("Added MCP server {trimmed_name}"));
+                                app.overlay = Overlay::McpManager {
+                                    selected: app.mcp_servers.len(),
+                                };
+                                return;
+                            }
+                            Err(e) => app.set_notice(format!("Error: {e}")),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::McpAdd {
+                is_http,
+                field,
+                name,
+                target,
+            };
+            return;
+        }
+        Overlay::PluginsManager { selected } => {
+            let count = app.plugins.len();
+            match key.code {
+                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Up => {
+                    app.overlay = Overlay::PluginsManager {
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        app.overlay = Overlay::PluginsManager {
+                            selected: (selected + 1).min(count - 1),
+                        };
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if let Some(pl) = app.plugins.get(selected).cloned() {
+                        let next = !pl.enabled;
+                        if rt.products.set_plugin_enabled(&pl.id, next).is_ok() {
+                            app.plugins = rt.products.plugins().unwrap_or_default();
+                            app.set_notice(format!(
+                                "Plugin {} → {}",
+                                pl.name,
+                                if next { "on" } else { "off" }
+                            ));
+                        }
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    if let Some(pl) = app.plugins.get(selected).cloned() {
+                        if rt.products.uninstall_plugin(&pl.id).is_ok() {
+                            app.plugins = rt.products.plugins().unwrap_or_default();
+                            let next_sel = selected.min(app.plugins.len().saturating_sub(1));
+                            app.overlay = Overlay::PluginsManager { selected: next_sel };
+                            app.set_notice(format!("Uninstalled {}", pl.name));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         Overlay::ResumePicker { selected } => {
             let count = app.recent_chats.len();
             match key.code {
@@ -1444,6 +1739,22 @@ async fn execute_slash_command(
         "/provider" | "/providers" => {
             app.providers = rt.list_providers();
             app.overlay = Overlay::ProviderManager { selected: 0 };
+        }
+        "/playbook" | "/playbooks" => {
+            app.playbooks = rt.playbooks();
+            app.overlay = Overlay::PlaybooksPicker { selected: 0 };
+        }
+        "/skill" | "/skills" => {
+            app.skills = rt.products.skills().unwrap_or_default();
+            app.overlay = Overlay::SkillsPicker { selected: 0 };
+        }
+        "/mcp" => {
+            app.mcp_servers = rt.products.mcp().unwrap_or_default();
+            app.overlay = Overlay::McpManager { selected: 0 };
+        }
+        "/plugin" | "/plugins" => {
+            app.plugins = rt.products.plugins().unwrap_or_default();
+            app.overlay = Overlay::PluginsManager { selected: 0 };
         }
         "/diff" => {
             let cwd = std::path::Path::new(&app.project.path);

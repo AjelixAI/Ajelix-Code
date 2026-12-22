@@ -696,6 +696,73 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             draw_provider_add_overlay(f, transcript_area, *preset_idx, *field, name, url, api_key);
             return;
         }
+        Overlay::PlaybooksPicker { selected } => (
+            " Playbooks  (Enter run · s toggle schedule · Esc close) ",
+            app.playbooks
+                .iter()
+                .map(|p| {
+                    let sched = p
+                        .schedule
+                        .as_ref()
+                        .map(|s| format!(" [{} {}]", s.cron, if s.enabled { "on" } else { "off" }))
+                        .unwrap_or_default();
+                    (p.name.clone(), format!("{}{}", p.description, sched))
+                })
+                .collect(),
+            *selected,
+        ),
+        Overlay::SkillsPicker { selected } => (
+            " Skills  (Enter use · Space toggle · Esc close) ",
+            app.skills
+                .iter()
+                .map(|s| {
+                    let st = if s.enabled { "on" } else { "off" };
+                    (s.name.clone(), format!("{} [{}]", s.description, st))
+                })
+                .collect(),
+            *selected,
+        ),
+        Overlay::McpManager { selected } => {
+            let mut list = vec![(
+                "+ Add MCP server…".to_string(),
+                "Streamable HTTP or Stdio command".to_string(),
+            )];
+            for m in &app.mcp_servers {
+                let detail = match m.transport {
+                    ajelix_desktop_lib::models::McpTransport::StreamableHttp => {
+                        format!("http · {}", m.url.as_deref().unwrap_or(""))
+                    }
+                    ajelix_desktop_lib::models::McpTransport::Stdio => {
+                        format!("stdio · {}", m.command.as_deref().unwrap_or(""))
+                    }
+                };
+                list.push((m.name.clone(), detail));
+            }
+            (" MCP Servers  (Enter add · d remove · Esc close) ", list, *selected)
+        }
+        Overlay::McpAdd {
+            is_http,
+            field,
+            name,
+            target,
+        } => {
+            draw_mcp_add_overlay(f, transcript_area, *is_http, *field, name, target);
+            return;
+        }
+        Overlay::PluginsManager { selected } => (
+            " Plugins  (Enter/Space toggle · d uninstall · Esc close) ",
+            app.plugins
+                .iter()
+                .map(|p| {
+                    let st = if p.enabled { "on" } else { "off" };
+                    (
+                        p.name.clone(),
+                        format!("v{} · {} skill(s) [{}]", p.version, p.skill_ids.len(), st),
+                    )
+                })
+                .collect(),
+            *selected,
+        ),
         Overlay::ResumePicker { selected } => (
             " Resume ",
             app.recent_chats
@@ -829,6 +896,66 @@ fn draw_provider_add_overlay(
         .border_style(Style::default().fg(BRAND))
         .title(Span::styled(
             " Add Provider ",
+            Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn draw_mcp_add_overlay(
+    f: &mut Frame,
+    transcript_area: Rect,
+    is_http: bool,
+    field: usize,
+    name: &str,
+    target: &str,
+) {
+    let height = 8u16.min(transcript_area.height);
+    let width = transcript_area.width.min(68);
+    let rect = Rect {
+        x: transcript_area.x.saturating_add(1),
+        y: transcript_area
+            .y
+            .saturating_add(transcript_area.height.saturating_sub(height)),
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+
+    let transport_label = if is_http { "Streamable HTTP" } else { "Stdio command" };
+    let target_label = if is_http { "URL" } else { "Command" };
+
+    let row = |idx: usize, label: &str, value: String| {
+        let active = idx == field;
+        let marker = if active { " ▸ " } else { "   " };
+        let val_style = if active {
+            Style::default().fg(Color::White).bg(BRAND)
+        } else {
+            Style::default()
+        };
+        Line::from(vec![
+            Span::styled(marker, Style::default().fg(BRAND_SOFT)),
+            Span::styled(format!("{label:<10}"), Style::default().fg(MUTED)),
+            Span::styled(format!(" {value} "), val_style),
+        ])
+    };
+
+    let lines = vec![
+        Line::from(""),
+        row(0, "Type", format!("◀ {transport_label} ▶")),
+        row(1, "Name", name.to_string()),
+        row(2, target_label, target.to_string()),
+        Line::from(""),
+        Line::from(Span::styled(
+            "   ←/→ type · Tab next field · Enter save · Esc back",
+            Style::default().fg(DIM),
+        )),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BRAND))
+        .title(Span::styled(
+            " Add MCP Server ",
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(Paragraph::new(lines).block(block), rect);
