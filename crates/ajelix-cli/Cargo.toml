@@ -16,7 +16,7 @@ path = "src/main.rs"
 ajelix-desktop-lib = { package = "ajelix-code", path = "../../src-tauri", default-features = false }
 ajelix-agent = { path = "../ajelix-agent" }
 clap = { version = "4", features = ["derive"] }
-ratatui = "0.29"
+ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 crossterm = "0.28"
 dirs = "6"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

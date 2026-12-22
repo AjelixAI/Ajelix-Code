@@ -378,28 +378,19 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         ]));
     }
 
-    let width = inner.width.saturating_sub(2).max(1) as usize;
-    let total_rows: usize = lines
-        .iter()
-        .map(|l| {
-            let len = l.width();
-            if len == 0 { 1 } else { len.div_ceil(width) }
-        })
-        .sum();
+    let text_area = Rect {
+        width: inner.width.saturating_sub(1).max(1),
+        ..inner
+    };
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_rows = para.line_count(text_area.width);
     let visible = inner.height as usize;
     let max_scroll = total_rows.saturating_sub(visible) as u16;
     app.last_max_scroll.set(max_scroll);
     let clamped_from_bottom = app.scroll_from_bottom.min(max_scroll);
     let scroll_y = max_scroll.saturating_sub(clamped_from_bottom);
 
-    let text_area = Rect {
-        width: inner.width.saturating_sub(1),
-        ..inner
-    };
-    let para = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
-    f.render_widget(para, text_area);
+    f.render_widget(para.scroll((scroll_y, 0)), text_area);
 
     if max_scroll > 0 {
         let mut sb_state =
@@ -928,11 +919,54 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             *selected,
         ),
         Overlay::AgentPicker { selected } => {
-            let mut list = vec![("General".to_string(), "Default agent".to_string())];
+            let mut list = vec![
+                (
+                    "+ New agent…".to_string(),
+                    "Create a custom agent with its own prompt & model".to_string(),
+                ),
+                ("General".to_string(), "Default built-in agent".to_string()),
+            ];
             for a in &app.agents {
                 list.push((a.name.clone(), a.description.clone()));
             }
-            (" Agent ", list, *selected)
+            (
+                " Agents  (Enter select · e edit · n new · d del · Esc close) ",
+                list,
+                *selected,
+            )
+        }
+        Overlay::AgentEdit {
+            editing_id,
+            field,
+            name,
+            description,
+            model_idx,
+            instructions,
+        } => {
+            let model_label = if *model_idx == 0 {
+                "Workspace default".to_string()
+            } else {
+                app.models
+                    .get(*model_idx - 1)
+                    .map(|m| m.name.clone().unwrap_or_else(|| m.id.clone()))
+                    .unwrap_or_else(|| "Workspace default".to_string())
+            };
+            let title = if editing_id.is_some() {
+                " Edit Agent "
+            } else {
+                " New Agent "
+            };
+            draw_agent_edit_overlay(
+                f,
+                transcript_area,
+                title,
+                *field,
+                name,
+                description,
+                &model_label,
+                instructions,
+            );
+            return;
         }
         Overlay::ProviderManager { selected } => {
             let mut list = vec![(
@@ -1537,6 +1571,81 @@ fn draw_device_login_overlay(
         .border_style(Style::default().fg(BRAND))
         .title(Span::styled(
             " Sign in to Ajelix Cloud ",
+            Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_agent_edit_overlay(
+    f: &mut Frame,
+    transcript_area: Rect,
+    title: &str,
+    field: usize,
+    name: &str,
+    description: &str,
+    model_label: &str,
+    instructions: &str,
+) {
+    let height = 10u16.min(transcript_area.height);
+    let width = transcript_area.width.min(76);
+    let rect = Rect {
+        x: transcript_area.x.saturating_add(1),
+        y: transcript_area
+            .y
+            .saturating_add(transcript_area.height.saturating_sub(height)),
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+
+    let row = |idx: usize, label: &str, val: &str| {
+        let active = idx == field;
+        let marker = if active { " ▸ " } else { "   " };
+        let val_style = if active {
+            Style::default().fg(Color::White).bg(BRAND)
+        } else if val.is_empty() {
+            Style::default().fg(DIM)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        let display = if val.is_empty() && !active {
+            "(empty)".to_string()
+        } else {
+            let max_vis = width.saturating_sub(18) as usize;
+            let count = val.chars().count();
+            if count > max_vis && max_vis > 4 {
+                let tail: String = val.chars().skip(count - (max_vis - 1)).collect();
+                format!("…{tail}")
+            } else {
+                val.to_string()
+            }
+        };
+        Line::from(vec![
+            Span::styled(marker, Style::default().fg(BRAND_SOFT)),
+            Span::styled(format!("{label:<9}"), Style::default().fg(MUTED)),
+            Span::styled(format!(" {display} "), val_style),
+        ])
+    };
+
+    let lines = vec![
+        Line::from(""),
+        row(0, "Name", name),
+        row(1, "Desc", description),
+        row(2, "Model", &format!("◀ {model_label} ▶")),
+        row(3, "Prompt", instructions),
+        Line::from(""),
+        Line::from(Span::styled(
+            "   ←/→ model · Tab next field · Enter save · Esc back",
+            Style::default().fg(DIM),
+        )),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BRAND_SOFT))
+        .title(Span::styled(
+            title,
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(Paragraph::new(lines).block(block), rect);

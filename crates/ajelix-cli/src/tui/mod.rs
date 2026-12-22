@@ -101,6 +101,14 @@ pub enum Overlay {
     FilePicker { at_char_idx: usize, selected: usize },
     ModelPicker { selected: usize },
     AgentPicker { selected: usize },
+    AgentEdit {
+        editing_id: Option<String>,
+        field: usize, // 0=name, 1=description, 2=model_idx, 3=instructions
+        name: String,
+        description: String,
+        model_idx: usize, // 0 = Workspace default, 1.. = app.models[idx - 1]
+        instructions: String,
+    },
     ResumePicker { selected: usize },
     ProviderManager { selected: usize },
     ProviderAdd {
@@ -1041,6 +1049,18 @@ async fn handle_term_event(
                 Overlay::Login { pasted, .. } => {
                     pasted.push_str(&cleaned);
                 }
+                Overlay::AgentEdit {
+                    field,
+                    name,
+                    description,
+                    instructions,
+                    ..
+                } => match *field {
+                    0 => name.push_str(&cleaned),
+                    1 => description.push_str(&cleaned),
+                    3 => instructions.push_str(&cleaned),
+                    _ => {}
+                },
                 Overlay::PlaybookCreate {
                     field,
                     name,
@@ -1196,6 +1216,15 @@ async fn handle_key(
                 app.scroll_from_bottom = 0;
                 return;
             }
+            KeyCode::Char('u') => {
+                let max = app.last_max_scroll.get();
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(10).min(max);
+                return;
+            }
+            KeyCode::Char('j') => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(10);
+                return;
+            }
             _ => {}
         }
     }
@@ -1349,7 +1378,7 @@ async fn handle_key(
             return;
         }
         Overlay::AgentPicker { selected } => {
-            let count = app.agents.len() + 1;
+            let count = app.agents.len() + 2; // 0 = "+ New agent…", 1 = "General"
             match key.code {
                 KeyCode::Esc => app.overlay = Overlay::None,
                 KeyCode::Up => {
@@ -1362,19 +1391,182 @@ async fn handle_key(
                         selected: (selected + 1).min(count - 1),
                     };
                 }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    app.overlay = Overlay::AgentEdit {
+                        editing_id: None,
+                        field: 0,
+                        name: String::new(),
+                        description: String::new(),
+                        model_idx: 0,
+                        instructions: String::new(),
+                    };
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') => {
+                    if selected >= 2 {
+                        if let Some(a) = app.agents.get(selected - 2).cloned() {
+                            let model_idx = a
+                                .model
+                                .as_deref()
+                                .and_then(|mid| app.models.iter().position(|m| m.id == mid))
+                                .map(|i| i + 1)
+                                .unwrap_or(0);
+                            app.overlay = Overlay::AgentEdit {
+                                editing_id: Some(a.id),
+                                field: 0,
+                                name: a.name,
+                                description: a.description,
+                                model_idx,
+                                instructions: a.instructions,
+                            };
+                        }
+                    } else {
+                        app.set_notice("Built-in General agent cannot be edited — press n to create a custom agent");
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    if selected >= 2 {
+                        if let Some(a) = app.agents.get(selected - 2).cloned() {
+                            if rt.products.delete_agent(&a.id).is_ok() {
+                                if app.active_agent_id.as_deref() == Some(a.id.as_str()) {
+                                    app.active_agent_id = None;
+                                    app.active_agent_name = "General".to_string();
+                                }
+                                app.agents = rt.agents();
+                                let next_sel = selected.min(app.agents.len() + 1);
+                                app.overlay = Overlay::AgentPicker { selected: next_sel };
+                                app.set_notice(format!("Deleted agent {}", a.name));
+                            }
+                        }
+                    }
+                }
                 KeyCode::Enter => {
                     if selected == 0 {
+                        app.overlay = Overlay::AgentEdit {
+                            editing_id: None,
+                            field: 0,
+                            name: String::new(),
+                            description: String::new(),
+                            model_idx: 0,
+                            instructions: String::new(),
+                        };
+                    } else if selected == 1 {
                         app.active_agent_id = None;
                         app.active_agent_name = "General".to_string();
-                    } else if let Some(a) = app.agents.get(selected - 1) {
+                        app.set_notice("Agent → General");
+                        app.overlay = Overlay::None;
+                    } else if let Some(a) = app.agents.get(selected - 2) {
                         app.active_agent_id = Some(a.id.clone());
                         app.active_agent_name = a.name.clone();
+                        app.set_notice(format!("Agent → {}", app.active_agent_name));
+                        app.overlay = Overlay::None;
                     }
-                    app.set_notice(format!("Agent → {}", app.active_agent_name));
-                    app.overlay = Overlay::None;
                 }
                 _ => {}
             }
+            return;
+        }
+        Overlay::AgentEdit {
+            editing_id,
+            mut field,
+            mut name,
+            mut description,
+            mut model_idx,
+            mut instructions,
+        } => {
+            let model_count = app.models.len() + 1; // 0 = Workspace default
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::AgentPicker { selected: 1 };
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Down => field = (field + 1) % 4,
+                KeyCode::BackTab | KeyCode::Up => field = if field == 0 { 3 } else { field - 1 },
+                KeyCode::Left if field == 2 => {
+                    model_idx = if model_idx == 0 {
+                        model_count - 1
+                    } else {
+                        model_idx - 1
+                    };
+                }
+                KeyCode::Right if field == 2 => {
+                    model_idx = (model_idx + 1) % model_count;
+                }
+                KeyCode::Backspace => match field {
+                    0 => { name.pop(); }
+                    1 => { description.pop(); }
+                    3 => { instructions.pop(); }
+                    _ => {}
+                },
+                KeyCode::Char(c) if !is_ctrl_only => match field {
+                    0 => name.push(c),
+                    1 => description.push(c),
+                    3 => instructions.push(c),
+                    _ => {}
+                },
+                KeyCode::Enter => {
+                    let trimmed_name = name.trim().to_string();
+                    if trimmed_name.is_empty() {
+                        app.set_notice("Agent name is required");
+                    } else {
+                        let chosen_model = if model_idx == 0 {
+                            None
+                        } else {
+                            app.models.get(model_idx - 1).map(|m| m.id.clone())
+                        };
+                        let existing = editing_id
+                            .as_deref()
+                            .and_then(|id| app.agents.iter().find(|a| a.id == id).cloned());
+                        let def = if let Some(mut old) = existing {
+                            old.name = trimmed_name.clone();
+                            old.description = description.trim().to_string();
+                            old.model = chosen_model;
+                            old.instructions = instructions.trim().to_string();
+                            old
+                        } else {
+                            AgentDefinition {
+                                id: String::new(),
+                                name: trimmed_name.clone(),
+                                description: description.trim().to_string(),
+                                instructions: instructions.trim().to_string(),
+                                model: chosen_model,
+                                skill_ids: Vec::new(),
+                                plugin_ids: Vec::new(),
+                                mcp_ids: Vec::new(),
+                                playbook_ids: Vec::new(),
+                                tools: None,
+                                disabled_tools: Vec::new(),
+                                enabled: true,
+                                created_at: String::new(),
+                                updated_at: String::new(),
+                                extra: Default::default(),
+                            }
+                        };
+                        match rt.products.save_agent(def) {
+                            Ok(saved) => {
+                                app.agents = rt.agents();
+                                if app.active_agent_id.as_deref() == Some(saved.id.as_str()) {
+                                    app.active_agent_name = saved.name.clone();
+                                }
+                                app.set_notice(format!("Saved agent {}", saved.name));
+                                app.overlay = Overlay::AgentPicker {
+                                    selected: app.agents.len() + 1,
+                                };
+                                return;
+                            }
+                            Err(e) => app.set_notice(format!("Error: {e}")),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::AgentEdit {
+                editing_id,
+                field,
+                name,
+                description,
+                model_idx,
+                instructions,
+            };
             return;
         }
         Overlay::ProviderManager { selected } => {
@@ -2580,7 +2772,10 @@ async fn handle_key(
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
         }
         KeyCode::Up if !app.input.contains('\n') => {
-            if !app.history.is_empty() {
+            if app.scroll_from_bottom > 0 || (app.input.is_empty() && app.history.is_empty()) {
+                let max = app.last_max_scroll.get();
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3).min(max);
+            } else if !app.history.is_empty() {
                 let next = match app.history_idx {
                     None => app.history.len() - 1,
                     Some(i) => i.saturating_sub(1),
@@ -2591,7 +2786,9 @@ async fn handle_key(
             }
         }
         KeyCode::Down if !app.input.contains('\n') => {
-            if let Some(i) = app.history_idx {
+            if app.scroll_from_bottom > 0 {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
+            } else if let Some(i) = app.history_idx {
                 if i + 1 < app.history.len() {
                     app.history_idx = Some(i + 1);
                     app.input = app.history[i + 1].clone();
