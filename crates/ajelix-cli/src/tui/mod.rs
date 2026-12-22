@@ -7,9 +7,12 @@ use std::time::{Duration, Instant};
 use ajelix_desktop_lib::auth::{Account, ModelSummary};
 use ajelix_desktop_lib::engine_host::{EngineStreamEvent, SendMessageRequest, ToolResultRequest};
 use ajelix_desktop_lib::error::Result;
+use ajelix_desktop_lib::hooks::{
+    is_workspace_hooks_trusted, set_workspace_hooks_trusted, HookRule, HooksConfig,
+};
 use ajelix_desktop_lib::models::{
-    AgentDefinition, ChatSummary, McpManifest, McpTransport, Playbook, PlaybookRunRecord,
-    PlaybookSchedule, Project, RunState, SecretRef, Skill,
+    AgentDefinition, ChatMessage, ChatSummary, McpManifest, McpTransport, Playbook,
+    PlaybookRunRecord, PlaybookSchedule, Project, RunState, SecretRef, Skill, TodoItem,
 };
 use ajelix_desktop_lib::plugins::{CatalogPlugin, InstalledPlugin};
 use ajelix_desktop_lib::provider_config::{ProviderView, UpsertProviderRequest};
@@ -30,6 +33,11 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::features::{
+    build_attachment_for_path, capture_clipboard_image, ensure_git_worktree,
+    extract_prompt_attachments, list_git_worktrees, load_custom_commands, remove_git_worktree,
+    CustomSlashCommand, PendingAttachment, WorktreeEntry,
+};
 use crate::runtime::{detect_git_branch, list_workspace_files, CliRuntime};
 
 pub struct TuiOptions {
@@ -124,7 +132,7 @@ pub enum Overlay {
         expand_tools: bool,
         expand_reasoning: bool,
     },
-    ResumePicker { selected: usize },
+    ResumePicker { selected: usize, query: String },
     ProviderManager { selected: usize },
     ProviderAdd {
         preset_idx: usize,
@@ -177,11 +185,26 @@ pub enum Overlay {
     },
     PluginsManager { selected: usize },
     PluginCatalog { selected: usize },
+    HooksManager { selected: usize },
+    HookAdd {
+        event_idx: usize, // 0=PreToolUse, 1=PostToolUse, 2=Stop
+        field: usize,     // 0=event, 1=matcher, 2=command
+        matcher: String,
+        command: String,
+    },
+    WorktreeManager { selected: usize },
+    WorktreeCreate { name: String },
     DeviceLogin {
         verification_uri: String,
         user_code: String,
     },
 }
+
+pub const HOOK_EVENTS: &[&str] = &[
+    "PostToolUse (after edits/tools)",
+    "PreToolUse (guardrail before tool)",
+    "Stop (must-pass gate before finishing)",
+];
 
 pub const SCHEDULE_PRESETS: &[(&str, &str)] = &[
     ("Every 5 min", "*/5 * * * *"),
@@ -218,23 +241,30 @@ pub const REASONING_EFFORTS: &[(&str, Option<&str>)] = &[
 ];
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
-    ("/model", "Switch active model"),
+    ("/model", "Switch active model (Ctrl+G)"),
     ("/agent", "Switch, create, or edit agents & hyperparameters"),
     ("/settings", "Workspace settings, reasoning effort & compaction"),
     ("/providers", "Manage local & custom providers"),
-    ("/playbooks", "Run or toggle scheduled playbooks"),
-    ("/skills", "Browse & toggle installed skills"),
+    ("/playbooks", "Run, schedule, or toggle 24/7 background daemon"),
+    ("/skills", "Browse, create, or import skills from GitHub"),
     ("/mcp", "Manage MCP servers"),
-    ("/plugins", "Manage installed plugins"),
+    ("/plugins", "Manage & install catalog plugins"),
+    ("/hooks", "Deterministic Pre/Post/Stop hooks & workspace trust"),
+    ("/worktree", "Create or switch isolated parallel git worktrees"),
+    ("/attach", "Attach a file, screenshot, or PDF (/attach <path> or Alt+V)"),
+    ("/commit", "Stage & commit changes with an explanatory message"),
+    ("/review", "Run pre-push diff & bug/security review on branch"),
+    ("/fork", "Branch current conversation to test an alternative"),
+    ("/search", "Full-text search across past conversations (Ctrl+F)"),
     ("/diff", "Show current git diff in workspace"),
     ("/undo", "Restore last checkpoint (undo AI edits)"),
     ("/copy", "Copy last reply (/copy code for last code block)"),
     ("/init", "Generate AGENTS.md project memory"),
     ("/update", "Check for CLI updates"),
-    ("/mode", "Toggle Code / Plan mode"),
+    ("/mode", "Toggle Code / Plan mode (Shift+Tab)"),
     ("/compact", "Compact conversation context"),
     ("/new", "Start a fresh conversation"),
-    ("/resume", "Resume a recent conversation"),
+    ("/resume", "Resume or search recent conversations (Ctrl+R)"),
     ("/tools", "Toggle expanded tool outputs (Ctrl+O)"),
     ("/thinking", "Toggle expanded reasoning (Ctrl+T)"),
     ("/login", "Sign in to Ajelix Cloud"),
@@ -257,6 +287,13 @@ pub struct App {
     pub mcp_servers: Vec<McpManifest>,
     pub plugins: Vec<InstalledPlugin>,
     pub plugin_catalog: Vec<CatalogPlugin>,
+    pub hooks_config: HooksConfig,
+    pub hooks_trusted: bool,
+    pub worktrees: Vec<WorktreeEntry>,
+    pub custom_commands: Vec<CustomSlashCommand>,
+    pub pending_attachments: Vec<PendingAttachment>,
+    pub todos: Vec<TodoItem>,
+    pub daemon_service_active: bool,
     pub recent_chats: Vec<ChatSummary>,
     pub workspace_files: Vec<String>,
     pub active_model: Option<String>,
@@ -301,13 +338,57 @@ pub struct App {
 }
 
 impl App {
-    pub fn filtered_slash_commands(&self) -> Vec<(&'static str, &'static str)> {
+    pub fn filtered_slash_commands(&self) -> Vec<(String, String)> {
         let q = self.input.trim().to_ascii_lowercase();
-        SLASH_COMMANDS
+        let mut out: Vec<(String, String)> = SLASH_COMMANDS
             .iter()
-            .copied()
             .filter(|(cmd, _)| q.is_empty() || cmd.starts_with(&q))
-            .collect()
+            .map(|(c, d)| ((*c).to_string(), (*d).to_string()))
+            .collect();
+        for custom in &self.custom_commands {
+            if (q.is_empty() || custom.trigger.starts_with(&q))
+                && !out.iter().any(|(c, _)| c == &custom.trigger)
+            {
+                out.push((custom.trigger.clone(), custom.description.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn flattened_hooks(&self) -> Vec<(&'static str, usize, HookRule)> {
+        let mut out = Vec::new();
+        for (i, r) in self.hooks_config.pre_tool_use.iter().cloned().enumerate() {
+            out.push(("PreToolUse", i, r));
+        }
+        for (i, r) in self.hooks_config.post_tool_use.iter().cloned().enumerate() {
+            out.push(("PostToolUse", i, r));
+        }
+        for (i, r) in self.hooks_config.stop.iter().cloned().enumerate() {
+            out.push(("Stop", i, r));
+        }
+        out
+    }
+
+    pub fn switch_workspace(&mut self, rt: &CliRuntime, new_cwd: &std::path::Path) -> Result<()> {
+        let project = rt.ensure_project(new_cwd)?;
+        let new_chat = rt.storage.create_chat(&project.id, self.active_agent_id.clone())?;
+        self.git_branch = detect_git_branch(new_cwd);
+        self.workspace_files = list_workspace_files(new_cwd, 2000);
+        self.custom_commands = load_custom_commands(new_cwd, rt.storage.root());
+        self.hooks_config = HooksConfig::load_untrusted(new_cwd);
+        self.hooks_trusted = is_workspace_hooks_trusted(Some(rt.storage.root()), new_cwd);
+        self.worktrees = list_git_worktrees(new_cwd);
+        self.recent_chats = rt.recent_chats(&project.id);
+        self.project = project;
+        self.chat = new_chat;
+        self.items.clear();
+        self.pending_content.clear();
+        self.todos.clear();
+        self.context_tokens = 0;
+        self.scroll_from_bottom = 0;
+        self.welcome_gleam_ticks = 0;
+        self.shader_phase = HERO_REST_PHASE;
+        Ok(())
     }
 
     pub fn filtered_workspace_files(&self, at_char_idx: usize) -> Vec<String> {
@@ -478,6 +559,15 @@ impl App {
         self.items.clear();
         self.pending_content.clear();
         self.context_tokens = 0;
+        let tasks_path = rt
+            .storage
+            .root()
+            .join("tasks")
+            .join(format!("{chat_id}.json"));
+        self.todos = std::fs::read_to_string(tasks_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<TodoItem>>(&raw).ok())
+            .unwrap_or_default();
         if let Ok(hist) = rt.storage.load_chat(chat_id) {
             self.chat = hist.summary;
             for msg in hist.messages {
@@ -703,6 +793,32 @@ impl App {
                             is_error: false,
                         });
                     }
+                    "todo_updated" => {
+                        if let Ok(list) = serde_json::from_value::<Vec<TodoItem>>(data) {
+                            self.todos = list;
+                        }
+                    }
+                    "stream_reset" => {
+                        self.pending_content.clear();
+                        if let Some(TranscriptItem::Assistant {
+                            reasoning, content, ..
+                        }) = self.items.last_mut()
+                        {
+                            reasoning.clear();
+                            content.clear();
+                        }
+                    }
+                    "retrying" => {
+                        self.set_notice("Network hiccup — retrying stream…");
+                    }
+                    "checkpoint" => {
+                        self.drain_smooth_stream(true);
+                        self.context_tokens = 0;
+                        self.items.push(TranscriptItem::System {
+                            text: "Context auto-compacted.".to_string(),
+                            is_error: false,
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -753,6 +869,11 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     let plugins = rt.products.plugins().unwrap_or_default();
     let recent_chats = rt.recent_chats(&project.id);
     let workspace_files = list_workspace_files(&opts.cwd, 2000);
+    let custom_commands = load_custom_commands(&opts.cwd, rt.storage.root());
+    let hooks_config = HooksConfig::load_untrusted(&opts.cwd);
+    let hooks_trusted = is_workspace_hooks_trusted(Some(rt.storage.root()), &opts.cwd);
+    let worktrees = list_git_worktrees(&opts.cwd);
+    let daemon_service_active = crate::service::query_status().active;
 
     let settings = rt.storage.load_settings().unwrap_or_default();
     let active_model = opts
@@ -791,6 +912,13 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         mcp_servers,
         plugins,
         plugin_catalog: Vec::new(),
+        hooks_config,
+        hooks_trusted,
+        worktrees,
+        custom_commands,
+        pending_attachments: Vec::new(),
+        todos: Vec::new(),
+        daemon_service_active,
         recent_chats,
         workspace_files,
         active_model,
@@ -828,7 +956,10 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         pending_approval: None,
         pending_question: None,
         overlay: if opts.open_resume_picker {
-            Overlay::ResumePicker { selected: 0 }
+            Overlay::ResumePicker {
+                selected: 0,
+                query: String::new(),
+            }
         } else {
             Overlay::None
         },
@@ -1146,6 +1277,24 @@ async fn handle_term_event(
                     3 => auth_token.push_str(&cleaned),
                     _ => {}
                 },
+                Overlay::HookAdd {
+                    field,
+                    matcher,
+                    command,
+                    ..
+                } => match *field {
+                    1 => matcher.push_str(&cleaned),
+                    2 => command.push_str(&cleaned),
+                    _ => {}
+                },
+                Overlay::WorktreeCreate { name } => {
+                    name.push_str(&cleaned);
+                }
+                Overlay::ResumePicker { selected, query } => {
+                    query.push_str(&cleaned);
+                    app.recent_chats = rt.search_chats(&app.project.id, query);
+                    *selected = 0;
+                }
                 _ => {
                     for c in text.chars() {
                         if c != '\r' {
@@ -1277,8 +1426,43 @@ async fn handle_key(
             }
             KeyCode::Char('r') => {
                 app.recent_chats = rt.recent_chats(&app.project.id);
-                app.overlay = Overlay::ResumePicker { selected: 0 };
+                app.overlay = Overlay::ResumePicker {
+                    selected: 0,
+                    query: String::new(),
+                };
                 return;
+            }
+            KeyCode::Char('f') => {
+                app.recent_chats = rt.recent_chats(&app.project.id);
+                app.overlay = Overlay::ResumePicker {
+                    selected: 0,
+                    query: String::new(),
+                };
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    if key.modifiers.contains(KeyModifiers::ALT) && !key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('v') | KeyCode::Char('V') => {
+                match capture_clipboard_image() {
+                    Ok(att) => {
+                        let label = att.label.clone();
+                        app.pending_attachments.push(att);
+                        app.set_notice(format!("Attached {label} (Alt+X to clear)"));
+                    }
+                    Err(e) => app.set_notice(e),
+                }
+                return;
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Backspace => {
+                if !app.pending_attachments.is_empty() {
+                    app.pending_attachments.clear();
+                    app.set_notice("Cleared pending attachments");
+                    return;
+                }
             }
             _ => {}
         }
@@ -2011,6 +2195,19 @@ async fn handle_key(
                         content: String::new(),
                     };
                 }
+                KeyCode::Char('b') | KeyCode::Char('B') => {
+                    let cwd = std::path::Path::new(&app.project.path);
+                    let res = if app.daemon_service_active {
+                        crate::service::uninstall_service()
+                    } else {
+                        crate::service::install_service(cwd)
+                    };
+                    app.daemon_service_active = crate::service::query_status().active;
+                    match res {
+                        Ok(msg) => app.set_notice(msg),
+                        Err(e) => app.set_notice(format!("Service error: {e}")),
+                    }
+                }
                 KeyCode::Char('c') | KeyCode::Char('C') => {
                     if selected > 0 {
                         if let Some(pb) = app.playbooks.get(selected - 1).cloned() {
@@ -2735,6 +2932,19 @@ async fn handle_key(
                         };
                     }
                 }
+                KeyCode::Char('b') | KeyCode::Char('B') => {
+                    let cwd = std::path::Path::new(&app.project.path);
+                    let res = if app.daemon_service_active {
+                        crate::service::uninstall_service()
+                    } else {
+                        crate::service::install_service(cwd)
+                    };
+                    app.daemon_service_active = crate::service::query_status().active;
+                    match res {
+                        Ok(msg) => app.set_notice(msg),
+                        Err(e) => app.set_notice(format!("Service error: {e}")),
+                    }
+                }
                 KeyCode::Char('c') | KeyCode::Char('C') => {
                     app.set_notice("Fetching plugin catalog…");
                     match ajelix_desktop_lib::plugins::fetch_catalog(
@@ -2843,6 +3053,272 @@ async fn handle_key(
             }
             return;
         }
+        Overlay::HooksManager { selected } => {
+            let flat = app.flattened_hooks();
+            let count = flat.len() + 1; // 0 = "+ Add hook rule…"
+            match key.code {
+                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Up => {
+                    app.overlay = Overlay::HooksManager {
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        app.overlay = Overlay::HooksManager {
+                            selected: (selected + 1).min(count - 1),
+                        };
+                    }
+                }
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    let cwd = std::path::Path::new(&app.project.path);
+                    let next = !app.hooks_trusted;
+                    match set_workspace_hooks_trusted(rt.storage.root(), cwd, next) {
+                        Ok(()) => {
+                            app.hooks_trusted = next;
+                            app.set_notice(if next {
+                                "Workspace hooks TRUSTED & active"
+                            } else {
+                                "Workspace hooks disabled (untrusted)"
+                            });
+                        }
+                        Err(e) => app.set_notice(format!("Error: {e}")),
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    app.overlay = Overlay::HookAdd {
+                        event_idx: 0,
+                        field: 0,
+                        matcher: "edit_file|write_file".to_string(),
+                        command: String::new(),
+                    };
+                }
+                KeyCode::Enter => {
+                    if selected == 0 {
+                        app.overlay = Overlay::HookAdd {
+                            event_idx: 0,
+                            field: 0,
+                            matcher: "edit_file|write_file".to_string(),
+                            command: String::new(),
+                        };
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    if selected > 0 {
+                        if let Some((phase, idx, _)) = flat.get(selected - 1) {
+                            match *phase {
+                                "PreToolUse" => {
+                                    app.hooks_config.pre_tool_use.remove(*idx);
+                                }
+                                "PostToolUse" => {
+                                    app.hooks_config.post_tool_use.remove(*idx);
+                                }
+                                "Stop" => {
+                                    app.hooks_config.stop.remove(*idx);
+                                }
+                                _ => {}
+                            }
+                            let cwd = std::path::Path::new(&app.project.path);
+                            match app.hooks_config.save_to_workspace(cwd) {
+                                Ok(()) => {
+                                    let next_len = app.flattened_hooks().len();
+                                    app.overlay = Overlay::HooksManager {
+                                        selected: selected.min(next_len),
+                                    };
+                                    app.set_notice("Removed hook rule from .ajelix/hooks.json");
+                                }
+                                Err(e) => app.set_notice(format!("Error: {e}")),
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::HookAdd {
+            mut event_idx,
+            mut field,
+            mut matcher,
+            mut command,
+        } => {
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::HooksManager { selected: 0 };
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Down => field = (field + 1) % 3,
+                KeyCode::BackTab | KeyCode::Up => field = if field == 0 { 2 } else { field - 1 },
+                KeyCode::Left if field == 0 => {
+                    event_idx = if event_idx == 0 {
+                        HOOK_EVENTS.len() - 1
+                    } else {
+                        event_idx - 1
+                    };
+                    matcher = match event_idx {
+                        0 => "edit_file|write_file".to_string(),
+                        1 => "bash".to_string(),
+                        _ => "*".to_string(),
+                    };
+                }
+                KeyCode::Right if field == 0 => {
+                    event_idx = (event_idx + 1) % HOOK_EVENTS.len();
+                    matcher = match event_idx {
+                        0 => "edit_file|write_file".to_string(),
+                        1 => "bash".to_string(),
+                        _ => "*".to_string(),
+                    };
+                }
+                KeyCode::Backspace => match field {
+                    1 => { matcher.pop(); }
+                    2 => { command.pop(); }
+                    _ => {}
+                },
+                KeyCode::Char(c) if !is_ctrl_only => match field {
+                    1 => matcher.push(c),
+                    2 => command.push(c),
+                    _ => {}
+                },
+                KeyCode::Enter => {
+                    let cmd_trim = command.trim().to_string();
+                    if cmd_trim.is_empty() {
+                        app.set_notice("Hook shell command is required");
+                    } else {
+                        let rule = HookRule {
+                            matcher: if matcher.trim().is_empty() {
+                                "*".to_string()
+                            } else {
+                                matcher.trim().to_string()
+                            },
+                            command: cmd_trim,
+                            timeout_ms: Some(15_000),
+                        };
+                        match event_idx {
+                            0 => app.hooks_config.post_tool_use.push(rule),
+                            1 => app.hooks_config.pre_tool_use.push(rule),
+                            _ => app.hooks_config.stop.push(rule),
+                        }
+                        let cwd = std::path::Path::new(&app.project.path);
+                        match app.hooks_config.save_to_workspace(cwd) {
+                            Ok(()) => {
+                                let _ = set_workspace_hooks_trusted(rt.storage.root(), cwd, true);
+                                app.hooks_trusted = true;
+                                app.set_notice("Saved hook to .ajelix/hooks.json (trusted)");
+                                app.overlay = Overlay::HooksManager {
+                                    selected: app.flattened_hooks().len(),
+                                };
+                                return;
+                            }
+                            Err(e) => app.set_notice(format!("Error: {e}")),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::HookAdd {
+                event_idx,
+                field,
+                matcher,
+                command,
+            };
+            return;
+        }
+        Overlay::WorktreeManager { selected } => {
+            let count = app.worktrees.len() + 1; // 0 = "+ New isolated worktree…"
+            match key.code {
+                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Up => {
+                    app.overlay = Overlay::WorktreeManager {
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        app.overlay = Overlay::WorktreeManager {
+                            selected: (selected + 1).min(count - 1),
+                        };
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    app.overlay = Overlay::WorktreeCreate {
+                        name: String::new(),
+                    };
+                }
+                KeyCode::Enter => {
+                    if selected == 0 {
+                        app.overlay = Overlay::WorktreeCreate {
+                            name: String::new(),
+                        };
+                    } else if let Some(wt) = app.worktrees.get(selected - 1).cloned() {
+                        if app.is_running {
+                            app.set_notice("Stop active run before switching worktrees");
+                        } else {
+                            match app.switch_workspace(rt, &wt.path) {
+                                Ok(()) => {
+                                    app.overlay = Overlay::None;
+                                    app.set_notice(format!("Switched to worktree {}", wt.branch));
+                                }
+                                Err(e) => app.set_notice(format!("Switch failed: {e}")),
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    if selected > 0 {
+                        if let Some(wt) = app.worktrees.get(selected - 1).cloned() {
+                            if wt.is_current {
+                                app.set_notice("Switch out of this worktree before removing it");
+                            } else {
+                                let cwd = std::path::Path::new(&app.project.path);
+                                match remove_git_worktree(cwd, &wt.path) {
+                                    Ok(()) => {
+                                        app.worktrees = list_git_worktrees(cwd);
+                                        app.overlay = Overlay::WorktreeManager {
+                                            selected: selected.min(app.worktrees.len()),
+                                        };
+                                        app.set_notice(format!("Removed worktree {}", wt.branch));
+                                    }
+                                    Err(e) => app.set_notice(format!("Remove failed: {e}")),
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::WorktreeCreate { mut name } => {
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::WorktreeManager { selected: 0 };
+                    return;
+                }
+                KeyCode::Backspace => {
+                    name.pop();
+                }
+                KeyCode::Char(c) if !is_ctrl_only => {
+                    name.push(c);
+                }
+                KeyCode::Enter => {
+                    let cwd = std::path::PathBuf::from(&app.project.path);
+                    match ensure_git_worktree(&cwd, rt.storage.root(), &name) {
+                        Ok((wt_path, branch)) => match app.switch_workspace(rt, &wt_path) {
+                            Ok(()) => {
+                                app.overlay = Overlay::None;
+                                app.set_notice(format!("Switched to isolated worktree {branch}"));
+                                return;
+                            }
+                            Err(e) => app.set_notice(format!("Switch failed: {e}")),
+                        },
+                        Err(e) => app.set_notice(format!("Worktree error: {e}")),
+                    }
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::WorktreeCreate { name };
+            return;
+        }
         Overlay::DeviceLogin { .. } => {
             if matches!(key.code, KeyCode::Esc) {
                 app.overlay = Overlay::None;
@@ -2850,21 +3326,33 @@ async fn handle_key(
             }
             return;
         }
-        Overlay::ResumePicker { selected } => {
+        Overlay::ResumePicker {
+            mut selected,
+            mut query,
+        } => {
             let count = app.recent_chats.len();
             match key.code {
-                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Esc => {
+                    app.overlay = Overlay::None;
+                    return;
+                }
                 KeyCode::Up => {
-                    app.overlay = Overlay::ResumePicker {
-                        selected: selected.saturating_sub(1),
-                    };
+                    selected = selected.saturating_sub(1);
                 }
                 KeyCode::Down => {
                     if count > 0 {
-                        app.overlay = Overlay::ResumePicker {
-                            selected: (selected + 1).min(count - 1),
-                        };
+                        selected = (selected + 1).min(count - 1);
                     }
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    app.recent_chats = rt.search_chats(&app.project.id, &query);
+                    selected = 0;
+                }
+                KeyCode::Char(c) if !is_ctrl_only => {
+                    query.push(c);
+                    app.recent_chats = rt.search_chats(&app.project.id, &query);
+                    selected = 0;
                 }
                 KeyCode::Enter => {
                     if let Some(c) = app.recent_chats.get(selected).cloned() {
@@ -2872,9 +3360,11 @@ async fn handle_key(
                         app.set_notice(format!("Resumed: {}", c.topic));
                     }
                     app.overlay = Overlay::None;
+                    return;
                 }
                 _ => {}
             }
+            app.overlay = Overlay::ResumePicker { selected, query };
             return;
         }
         Overlay::SlashCommands { selected } => match key.code {
@@ -3061,9 +3551,10 @@ async fn submit_input(
     app.overlay = Overlay::None;
 
     if text.starts_with('/') {
-        let mut parts = text.split_whitespace();
-        let cmd = parts.next().unwrap_or("");
-        let arg = parts.next().unwrap_or("");
+        let (cmd, arg) = match text.find(char::is_whitespace) {
+            Some(i) => (&text[..i], text[i..].trim()),
+            None => (text.as_str(), ""),
+        };
         execute_slash_command(rt, app, cmd, arg, engine_tx, device_tx).await;
         return;
     }
@@ -3133,8 +3624,25 @@ async fn dispatch_user_prompt(
         app.set_notice("Type /login to sign in");
         return;
     }
+    let cwd = std::path::Path::new(&app.project.path);
+    let mut files: Vec<ajelix_desktop_lib::engine_host::AttachedFile> = Vec::new();
+    let mut explicit_labels: Vec<String> = Vec::new();
+    for att in std::mem::take(&mut app.pending_attachments) {
+        explicit_labels.push(att.label);
+        files.push(att.file);
+    }
+    for auto_file in extract_prompt_attachments(&text, cwd) {
+        files.push(auto_file);
+    }
+
+    let display_text = if explicit_labels.is_empty() {
+        text.clone()
+    } else {
+        format!("{text}\n[attached: {}]", explicit_labels.join(", "))
+    };
+
     app.history.push(text.clone());
-    app.items.push(TranscriptItem::User { text: text.clone() });
+    app.items.push(TranscriptItem::User { text: display_text });
     app.scroll_from_bottom = 0;
     app.is_running = true;
     app.run_started_at = Some(Instant::now());
@@ -3155,7 +3663,7 @@ async fn dispatch_user_prompt(
         reasoning_effort: app.reasoning_effort.clone(),
         version: None,
         steer_after: false,
-        files: Vec::new(),
+        files,
         mode: Some(app.mode.clone()),
         notice: false,
     };
@@ -3217,7 +3725,88 @@ async fn execute_slash_command(
         }
         "/playbook" | "/playbooks" => {
             app.playbooks = rt.playbooks();
+            app.daemon_service_active = crate::service::query_status().active;
             app.overlay = Overlay::PlaybooksPicker { selected: 0 };
+        }
+        "/hook" | "/hooks" => {
+            let cwd = std::path::Path::new(&app.project.path);
+            app.hooks_config = HooksConfig::load_untrusted(cwd);
+            app.hooks_trusted = is_workspace_hooks_trusted(Some(rt.storage.root()), cwd);
+            app.overlay = Overlay::HooksManager { selected: 0 };
+        }
+        "/worktree" | "/worktrees" => {
+            let cwd = std::path::PathBuf::from(&app.project.path);
+            if !arg.is_empty() {
+                if app.is_running {
+                    app.set_notice("Stop active run before switching worktrees");
+                    return;
+                }
+                match ensure_git_worktree(&cwd, rt.storage.root(), arg) {
+                    Ok((wt_path, branch)) => match app.switch_workspace(rt, &wt_path) {
+                        Ok(()) => app.set_notice(format!("Switched to isolated worktree {branch}")),
+                        Err(e) => app.set_notice(format!("Switch failed: {e}")),
+                    },
+                    Err(e) => app.set_notice(format!("Worktree error: {e}")),
+                }
+            } else {
+                app.worktrees = list_git_worktrees(&cwd);
+                app.overlay = Overlay::WorktreeManager { selected: 0 };
+            }
+        }
+        "/attach" => {
+            if arg.is_empty() {
+                app.set_notice("Usage: /attach <path/to/file-or-image> (or press Alt+V for clipboard screenshot)");
+            } else {
+                let cwd = std::path::Path::new(&app.project.path);
+                match build_attachment_for_path(arg, cwd) {
+                    Ok(att) => {
+                        let label = att.label.clone();
+                        app.pending_attachments.push(att);
+                        app.set_notice(format!("Attached {label} (Alt+X to clear)"));
+                    }
+                    Err(e) => app.set_notice(format!("Attach failed: {e}")),
+                }
+            }
+        }
+        "/commit" => {
+            if app.is_running {
+                app.set_notice("Wait for current turn to finish");
+                return;
+            }
+            let prompt = if arg.is_empty() {
+                "Inspect uncommitted changes in this workspace (`git status` / `git diff`), craft a concise, accurate commit message explaining WHY the change was made, and commit using `git_commit`.".to_string()
+            } else {
+                format!("Inspect uncommitted changes in this workspace and commit them using `git_commit`. Context/focus from user: {arg}")
+            };
+            dispatch_user_prompt(rt, app, prompt, engine_tx).await;
+        }
+        "/review" => {
+            if app.is_running {
+                app.set_notice("Wait for current turn to finish");
+                return;
+            }
+            let prompt = if arg.is_empty() {
+                "Run `git_review` (and inspect `git diff` if uncommitted changes exist) to perform a rigorous pre-push code review. Report only concrete bugs, security issues, race conditions, or regressions with file & line references.".to_string()
+            } else {
+                format!("Run `git_review` against base `{arg}` (and uncommitted `git diff`) to perform a rigorous pre-push code review. Report concrete bugs, security issues, and regressions.")
+            };
+            dispatch_user_prompt(rt, app, prompt, engine_tx).await;
+        }
+        "/fork" => {
+            if app.is_running {
+                app.set_notice("Stop the active run before forking (Esc)");
+                return;
+            }
+            match fork_current_chat(rt, app) {
+                Ok(topic) => {
+                    app.items.push(TranscriptItem::System {
+                        text: format!("Forked session → {topic}"),
+                        is_error: false,
+                    });
+                    app.set_notice(format!("Forked → {topic}"));
+                }
+                Err(e) => app.set_notice(format!("Fork failed: {e}")),
+            }
         }
         "/skill" | "/skills" => {
             app.skills = rt.products.skills().unwrap_or_default();
@@ -3421,6 +4010,7 @@ async fn execute_slash_command(
                 app.chat = new_chat;
                 app.items.clear();
                 app.pending_content.clear();
+                app.todos.clear();
                 app.context_tokens = 0;
                 app.scroll_from_bottom = 0;
                 app.welcome_gleam_ticks = 0;
@@ -3428,9 +4018,12 @@ async fn execute_slash_command(
                 app.set_notice("New conversation");
             }
         }
-        "/resume" => {
-            app.recent_chats = rt.recent_chats(&app.project.id);
-            app.overlay = Overlay::ResumePicker { selected: 0 };
+        "/resume" | "/search" => {
+            app.recent_chats = rt.search_chats(&app.project.id, arg);
+            app.overlay = Overlay::ResumePicker {
+                selected: 0,
+                query: arg.to_string(),
+            };
         }
         "/tools" => {
             app.expand_tools = !app.expand_tools;
@@ -3522,7 +4115,7 @@ async fn execute_slash_command(
         }
         "/help" => {
             app.items.push(TranscriptItem::System {
-                text: "Enter send/steer · Shift+Enter newline · @ file · / or Ctrl+K commands · Ctrl+G model · Ctrl+R resume · Shift+Tab Code/Plan · Ctrl+T thought · Ctrl+O tools · Esc stop · Ctrl+C quit".to_string(),
+                text: "Enter send/steer · Shift+Enter newline · @ file/image · Alt+V paste screenshot · / or Ctrl+K commands · Ctrl+F search · Ctrl+G model · Ctrl+R resume · Shift+Tab Code/Plan · Ctrl+T thought · Ctrl+O tools · Esc stop · Ctrl+C quit".to_string(),
                 is_error: false,
             });
         }
@@ -3530,12 +4123,66 @@ async fn execute_slash_command(
             app.should_quit = true;
         }
         _ => {
+            if let Some(custom) = app
+                .custom_commands
+                .iter()
+                .find(|c| c.trigger.eq_ignore_ascii_case(cmd))
+                .cloned()
+            {
+                if app.is_running {
+                    app.set_notice("Wait for current turn to finish");
+                    return;
+                }
+                let expanded = custom.expand(arg);
+                dispatch_user_prompt(rt, app, expanded, engine_tx).await;
+                return;
+            }
             app.items.push(TranscriptItem::System {
                 text: format!("Unknown command: {cmd}. Type /help for available commands."),
                 is_error: true,
             });
         }
     }
+}
+
+fn fork_current_chat(rt: &CliRuntime, app: &mut App) -> std::result::Result<String, String> {
+    let hist = rt
+        .storage
+        .load_chat(&app.chat.id)
+        .map_err(|e| e.to_string())?;
+    let mut forked = rt
+        .storage
+        .create_chat(&app.project.id, app.active_agent_id.clone())
+        .map_err(|e| e.to_string())?;
+    let base_topic = hist.summary.topic.trim_end_matches(" (fork)");
+    let topic = format!("{base_topic} (fork)");
+    forked.topic = topic.clone();
+    rt.storage
+        .save_chat_summary(&forked)
+        .map_err(|e| e.to_string())?;
+
+    let mut prev_id: Option<String> = None;
+    let mut cloned_msgs: Vec<ChatMessage> = Vec::with_capacity(hist.messages.len());
+    for m in hist.messages {
+        let new_id = Uuid::new_v4().to_string();
+        cloned_msgs.push(ChatMessage {
+            id: new_id.clone(),
+            role: m.role,
+            content: m.content,
+            parent_message_id: prev_id,
+            created_at: m.created_at,
+            reasoning: m.reasoning,
+            metadata: m.metadata,
+        });
+        prev_id = Some(new_id);
+    }
+    if !cloned_msgs.is_empty() {
+        rt.storage
+            .append_messages(&forked.id, &cloned_msgs)
+            .map_err(|e| e.to_string())?;
+    }
+    app.chat = forked;
+    Ok(topic)
 }
 
 async fn install_catalog_plugin(
@@ -3841,15 +4488,30 @@ fn summarize_tool_args(tool: &str, args: Option<&Value>, workspace_root: &str) -
         Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
         other => other.clone(),
     };
+    if tool == "todo_write" {
+        if let Some(arr) = parsed.get("todos").and_then(Value::as_array) {
+            let done = arr
+                .iter()
+                .filter(|t| t.get("status").and_then(Value::as_str) == Some("completed"))
+                .count();
+            return format!("{done}/{} completed", arr.len());
+        }
+    }
     let pick = |k: &str| parsed.get(k).and_then(Value::as_str).map(str::to_string);
-    let raw = pick("path")
+    let mut raw = pick("path")
         .or_else(|| pick("file_path"))
         .or_else(|| pick("command"))
+        .or_else(|| pick("description"))
         .or_else(|| pick("pattern"))
         .or_else(|| pick("query"))
         .or_else(|| pick("url"))
         .or_else(|| pick("glob"))
         .unwrap_or_default();
+    if tool == "subagent"
+        && parsed.get("isolation").and_then(Value::as_str) == Some("worktree")
+    {
+        raw.push_str(" [worktree]");
+    }
     let first_line = raw.lines().next().unwrap_or("").trim();
     if first_line.is_empty() {
         let _ = tool;

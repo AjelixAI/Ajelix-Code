@@ -62,22 +62,31 @@ pub enum HookDecision {
 }
 
 impl HooksConfig {
-    /// Load `.ajelix/hooks.json` from `project_root`.
-    ///
-    /// Project-local hooks execute arbitrary shell commands from the repository
-    /// and are disabled by default to prevent unapproved RCE when opening an
-    /// untrusted workspace. Set `AJELIX_ENABLE_PROJECT_HOOKS=1` to opt in.
-    /// Returns an empty config (zero runtime overhead) when disabled, when the
-    /// file does not exist, or when it cannot be parsed.
+    /// Load `.ajelix/hooks.json` from `project_root` when hooks are enabled
+    /// globally (`AJELIX_ENABLE_PROJECT_HOOKS=1`) or when `project_root` has
+    /// been explicitly trusted by the user in app-data (`trusted-hooks.json`).
     pub fn load(project_root: &Path) -> Self {
-        if !project_hooks_enabled() {
+        if !project_hooks_enabled_for(project_root) {
             return Self::default();
         }
+        Self::load_untrusted(project_root)
+    }
+
+    /// Parse `.ajelix/hooks.json` for inspection in UI (without executing anything).
+    pub fn load_untrusted(project_root: &Path) -> Self {
         let path = project_root.join(".ajelix").join("hooks.json");
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
         serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Save `.ajelix/hooks.json` inside `project_root`.
+    pub fn save_to_workspace(&self, project_root: &Path) -> std::io::Result<()> {
+        let dir = project_root.join(".ajelix");
+        std::fs::create_dir_all(&dir)?;
+        let json = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_owned());
+        std::fs::write(dir.join("hooks.json"), format!("{json}\n"))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -183,10 +192,110 @@ pub fn matches_tool(matcher: &str, tool_name: &str) -> bool {
     })
 }
 
-fn project_hooks_enabled() -> bool {
-    std::env::var("AJELIX_ENABLE_PROJECT_HOOKS")
+fn default_app_data_dir() -> Option<std::path::PathBuf> {
+    if let Ok(raw) = std::env::var("AJELIX_DATA_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("APPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| std::path::PathBuf::from(d).join("com.ajelix.desktop"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|h| {
+                std::path::PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("com.ajelix.desktop")
+            })
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return Some(std::path::PathBuf::from(xdg).join("com.ajelix.desktop"));
+            }
+        }
+        std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|h| {
+                std::path::PathBuf::from(h)
+                    .join(".local")
+                    .join("share")
+                    .join("com.ajelix.desktop")
+            })
+    }
+}
+
+fn normalize_trust_key(project_root: &Path) -> String {
+    let canonical = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let s = canonical.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
+pub fn is_workspace_hooks_trusted(app_data: Option<&Path>, project_root: &Path) -> bool {
+    if std::env::var("AJELIX_ENABLE_PROJECT_HOOKS")
         .ok()
         .is_some_and(|v| v.trim() == "1")
+    {
+        return true;
+    }
+    let Some(root) = app_data
+        .map(Path::to_path_buf)
+        .or_else(default_app_data_dir)
+    else {
+        return false;
+    };
+    let file = root.join("trusted-hooks.json");
+    let Ok(raw) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return false;
+    };
+    let key = normalize_trust_key(project_root);
+    list.iter().any(|entry| entry == &key)
+}
+
+pub fn set_workspace_hooks_trusted(
+    app_data: &Path,
+    project_root: &Path,
+    trusted: bool,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(app_data)?;
+    let file = app_data.join("trusted-hooks.json");
+    let mut list: Vec<String> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let key = normalize_trust_key(project_root);
+    list.retain(|entry| entry != &key);
+    if trusted {
+        list.push(key);
+    }
+    let json = serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".to_owned());
+    std::fs::write(file, format!("{json}\n"))
+}
+
+fn project_hooks_enabled_for(project_root: &Path) -> bool {
+    is_workspace_hooks_trusted(None, project_root)
 }
 
 async fn run_hook_rule(

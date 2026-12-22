@@ -1,6 +1,8 @@
 mod daemon;
+mod features;
 mod oneshot;
 mod runtime;
+mod service;
 mod tui;
 
 use std::io::{self, IsTerminal, Read};
@@ -27,6 +29,10 @@ struct Cli {
     /// Working directory (defaults to current directory)
     #[arg(short = 'C', long = "cwd", global = true)]
     cwd: Option<PathBuf>,
+
+    /// Launch inside an isolated git worktree (`ajelix/<NAME>`) for parallel agent runs
+    #[arg(short = 'w', long = "worktree", value_name = "NAME", global = true)]
+    worktree: Option<String>,
 
     /// Override data directory (defaults to shared AjelixCode Desktop data dir)
     #[arg(long = "data-dir", global = true)]
@@ -103,6 +109,21 @@ enum Commands {
         #[arg(short = 'y', long = "yes")]
         yes: bool,
     },
+    /// Install, remove, or check the 24/7 background playbook service (systemd / schtasks / launchd)
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ServiceAction {
+    /// Show whether the 24/7 background playbook daemon service is active
+    Status,
+    /// Install & start the 24/7 background playbook daemon service
+    Install,
+    /// Stop & remove the 24/7 background playbook daemon service
+    Uninstall,
 }
 
 #[derive(Subcommand, Debug)]
@@ -179,6 +200,21 @@ async fn main() -> ExitCode {
             eprintln!("Error: failed to initialize Ajelix runtime: {e}");
             return ExitCode::from(1);
         }
+    };
+
+    let cwd = if let Some(wt_name) = cli.worktree.as_deref() {
+        match features::ensure_git_worktree(&cwd, rt.storage.root(), wt_name) {
+            Ok((wt_path, branch)) => {
+                eprintln!("Worktree ready: {} ({branch})", wt_path.display());
+                wt_path
+            }
+            Err(e) => {
+                eprintln!("Error creating git worktree '{wt_name}': {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        cwd
     };
 
     match cli.command {
@@ -259,6 +295,43 @@ async fn main() -> ExitCode {
                 eprintln!("Daemon error: {e}");
                 ExitCode::from(1)
             }
+        },
+        Some(Commands::Service { action }) => match action {
+            ServiceAction::Status => {
+                let st = service::query_status();
+                println!(
+                    "24/7 Playbook Daemon: {} · {}",
+                    if st.active {
+                        "ACTIVE"
+                    } else if st.installed {
+                        "INSTALLED (inactive)"
+                    } else {
+                        "NOT INSTALLED"
+                    },
+                    st.detail
+                );
+                ExitCode::SUCCESS
+            }
+            ServiceAction::Install => match service::install_service(&cwd) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Service install failed: {e}");
+                    ExitCode::from(1)
+                }
+            },
+            ServiceAction::Uninstall => match service::uninstall_service() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Service uninstall failed: {e}");
+                    ExitCode::from(1)
+                }
+            },
         },
         Some(Commands::Resume { chat_id }) => {
             let opts = tui::TuiOptions {
@@ -564,7 +637,7 @@ pub(crate) fn copy_via_osc52(text: &str) {
     let _ = io::Write::flush(&mut out);
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
     for chunk in input.chunks(3) {

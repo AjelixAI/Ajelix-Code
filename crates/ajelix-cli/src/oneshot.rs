@@ -30,6 +30,7 @@ pub async fn run_oneshot(rt: &CliRuntime, cwd: &Path, opts: OneShotOptions) -> R
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let files = crate::features::extract_prompt_attachments(&opts.prompt, cwd);
     let req = SendMessageRequest {
         chat_id: chat.id.clone(),
         content: opts.prompt,
@@ -40,7 +41,7 @@ pub async fn run_oneshot(rt: &CliRuntime, cwd: &Path, opts: OneShotOptions) -> R
         reasoning_effort: None,
         version: None,
         steer_after: false,
-        files: Vec::new(),
+        files,
         mode: Some(opts.mode),
         notice: false,
     };

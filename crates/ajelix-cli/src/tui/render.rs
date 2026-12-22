@@ -7,8 +7,8 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use super::{
-    next_cron_preview, App, Overlay, TranscriptItem, PROVIDER_PRESETS, REASONING_EFFORTS,
-    SCHEDULE_MODES, SCHEDULE_PRESETS,
+    next_cron_preview, App, Overlay, TranscriptItem, HOOK_EVENTS, PROVIDER_PRESETS,
+    REASONING_EFFORTS, SCHEDULE_MODES, SCHEDULE_PRESETS,
 };
 
 // 1:1 with Ajelix Design System `.app-dark` (src/assets/tokens.css), WCAG AA/AAA verified.
@@ -43,10 +43,14 @@ pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
     let col = centered_column(area, MAX_CONTENT_WIDTH);
 
+    let has_active_todos = !app.todos.is_empty()
+        && app.todos.iter().any(|t| t.status != "completed");
     let dock_height = if let Some(q) = &app.pending_question {
         (q.options.len().clamp(1, 6) as u16) + 3
     } else if app.pending_approval.is_some() {
         3
+    } else if has_active_todos {
+        1
     } else {
         0
     };
@@ -58,7 +62,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         .constraints([
             Constraint::Length(1),               // 0: clean 1-row top bar
             Constraint::Min(4),                  // 1: calm scrollable transcript
-            Constraint::Length(dock_height),     // 2: approval or question dock
+            Constraint::Length(dock_height),     // 2: approval, question, or 1-row task dock
             Constraint::Length(composer_height), // 3: rounded composer frame
             Constraint::Length(1),               // 4: quiet bottom status bar
         ])
@@ -69,8 +73,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     if dock_height > 0 {
         if app.pending_question.is_some() {
             draw_question(f, app, chunks[2]);
-        } else {
+        } else if app.pending_approval.is_some() {
             draw_approval(f, app, chunks[2]);
+        } else {
+            draw_todo_dock(f, app, chunks[2]);
         }
     }
     draw_composer(f, app, chunks[3]);
@@ -143,6 +149,13 @@ fn compact_tool_name(raw: &str) -> &str {
         "glob_search" | "find_by_name" => "glob",
         "web_search" => "search",
         "fetch_url" | "read_url" => "fetch",
+        "subagent" => "agent",
+        "todo_write" => "tasks",
+        "git_commit" => "commit",
+        "git_review" => "review",
+        "job_start" => "job",
+        "job_output" => "job-log",
+        "job_kill" => "job-stop",
         other => other,
     }
 }
@@ -733,10 +746,10 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
                 "─".repeat(rule_w),
                 Style::default().fg(HAIRLINE),
             )),
-            dual_cmd("@file", "attach files", "Ctrl+K", "commands"),
-            dual_cmd("/playbooks", "schedule & runs", "Ctrl+G", "switch model"),
-            dual_cmd("/skills", "skills & GitHub", "Ctrl+R", "resume chat"),
-            dual_cmd("/agent", "prompts & params", "Shift+Tab", "code / plan"),
+            dual_cmd("@file", "0-trip context", "Ctrl+K", "commands"),
+            dual_cmd("/playbooks", "24/7 daemon & cron", "Ctrl+F", "search chats"),
+            dual_cmd("/worktree", "parallel branches", "Ctrl+G", "switch model"),
+            dual_cmd("/hooks", "guardrails & tests", "Alt+V", "paste image"),
             Line::from(Span::styled(clipped_path, Style::default().fg(DIM))),
         ];
 
@@ -1503,6 +1516,40 @@ fn draw_question(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+fn draw_todo_dock(f: &mut Frame, app: &App, area: Rect) {
+    let total = app.todos.len();
+    if total == 0 {
+        return;
+    }
+    let done = app
+        .todos
+        .iter()
+        .filter(|t| t.status == "completed")
+        .count();
+    let active = app
+        .todos
+        .iter()
+        .find(|t| t.status == "in_progress")
+        .or_else(|| app.todos.iter().find(|t| t.status != "completed"));
+    let label = active
+        .map(|t| {
+            t.active_form
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&t.content)
+        })
+        .unwrap_or("All tasks completed");
+    let avail = (area.width as usize).saturating_sub(20).max(12);
+    let (clipped, _) = clip_str_to_width(label, avail);
+    let row = Line::from(vec![
+        Span::styled("  ✓ ", Style::default().fg(OK)),
+        Span::styled(format!("{done}/{total} tasks"), Style::default().fg(MUTED)),
+        Span::styled("  ·  ▸ ", Style::default().fg(BRAND_SOFT)),
+        Span::styled(clipped, Style::default().fg(DIM)),
+    ]);
+    f.render_widget(Paragraph::new(row), area);
+}
+
 fn draw_approval(f: &mut Frame, app: &App, area: Rect) {
     let Some(pending) = &app.pending_approval else {
         return;
@@ -1550,7 +1597,26 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color));
     let line_count = app.input.lines().count();
-    if app.mode == "plan" {
+    if !app.pending_attachments.is_empty() {
+        let names: Vec<&str> = app
+            .pending_attachments
+            .iter()
+            .take(2)
+            .map(|a| a.label.as_str())
+            .collect();
+        let extra = if app.pending_attachments.len() > 2 {
+            format!(" +{}", app.pending_attachments.len() - 2)
+        } else {
+            String::new()
+        };
+        block = block.title_top(
+            Line::from(Span::styled(
+                format!(" + {}{extra} (Alt+X clear) ", names.join(", ")),
+                Style::default().fg(BRAND_SOFT),
+            ))
+            .alignment(Alignment::Left),
+        );
+    } else if app.mode == "plan" {
         block = block.title_top(
             Line::from(Span::styled(" plan · read-only ", Style::default().fg(WARN)))
                 .alignment(Alignment::Left),
@@ -1708,10 +1774,7 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
     let (title, rows, selected): (&str, Vec<(String, String)>, usize) = match &app.overlay {
         Overlay::SlashCommands { selected } => (
             " Commands ",
-            app.filtered_slash_commands()
-                .into_iter()
-                .map(|(c, d)| (c.to_string(), d.to_string()))
-                .collect(),
+            app.filtered_slash_commands(),
             *selected,
         ),
         Overlay::FilePicker {
@@ -1873,11 +1936,16 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 };
                 list.push((p.name.clone(), sched));
             }
-            (
-                " Playbooks  (Enter run · c schedule · s toggle · r runs · d del) ",
-                list,
-                *selected,
-            )
+            let daemon_tag = if app.daemon_service_active {
+                "24/7: ON"
+            } else {
+                "24/7: OFF"
+            };
+            let title_owned = format!(
+                " Playbooks [{daemon_tag}]  (Enter run · c sched · b 24/7 · r runs · d del) "
+            );
+            draw_list_overlay(f, transcript_area, &title_owned, list, *selected);
+            return;
         }
         Overlay::PlaybookCreate {
             field,
@@ -2057,6 +2125,82 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 *selected,
             )
         }
+        Overlay::HooksManager { selected } => {
+            let mut list = vec![(
+                "+ Add hook rule…".to_string(),
+                "Auto-format on edit, guard bash, or require tests on stop".to_string(),
+            )];
+            for (phase, _, rule) in app.flattened_hooks() {
+                list.push((
+                    format!("[{phase}] {}", rule.matcher),
+                    rule.command,
+                ));
+            }
+            let trust_tag = if app.hooks_trusted {
+                "TRUSTED: ON"
+            } else {
+                "TRUSTED: OFF"
+            };
+            let title_owned = format!(
+                " Hooks [{trust_tag}]  (Enter add · t trust · d del · Esc close) "
+            );
+            draw_list_overlay(f, transcript_area, &title_owned, list, *selected);
+            return;
+        }
+        Overlay::HookAdd {
+            event_idx,
+            field,
+            matcher,
+            command,
+        } => {
+            let ev_label = format!("◀ {} ▶", HOOK_EVENTS[*event_idx % HOOK_EVENTS.len()]);
+            draw_three_field_form(
+                f,
+                transcript_area,
+                " Add Lifecycle Hook (.ajelix/hooks.json) ",
+                *field,
+                ("Event", &ev_label),
+                ("Matcher", matcher),
+                ("Command", command),
+                "←/→ event · Tab next · Enter save & trust · Esc back",
+            );
+            return;
+        }
+        Overlay::WorktreeManager { selected } => {
+            let mut list = vec![(
+                "+ New isolated worktree…".to_string(),
+                "Create branch ajelix/<name> for parallel collision-free runs".to_string(),
+            )];
+            for wt in &app.worktrees {
+                let marker = if wt.is_current { "● " } else { "  " };
+                list.push((
+                    format!("{marker}{}", wt.branch),
+                    format!("{} · {}", wt.head_short, wt.path.display()),
+                ));
+            }
+            (
+                " Git Worktrees  (Enter switch · n new · d remove · Esc close) ",
+                list,
+                *selected,
+            )
+        }
+        Overlay::WorktreeCreate { name } => {
+            let preview = if name.trim().is_empty() {
+                "(e.g. feat-auth → branch ajelix/feat-auth)".to_string()
+            } else {
+                format!("branch ajelix/{}", name.trim())
+            };
+            draw_two_field_form(
+                f,
+                transcript_area,
+                " New Isolated Git Worktree ",
+                0,
+                ("Name", name, "feat-auth"),
+                ("Branch", &preview, ""),
+                "Type slug · Enter create & switch · Esc back",
+            );
+            return;
+        }
         Overlay::DeviceLogin {
             verification_uri,
             user_code,
@@ -2064,14 +2208,29 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             draw_device_login_overlay(f, transcript_area, verification_uri, user_code);
             return;
         }
-        Overlay::ResumePicker { selected } => (
-            " Resume ",
-            app.recent_chats
+        Overlay::ResumePicker { selected, query } => {
+            let list: Vec<(String, String)> = app
+                .recent_chats
                 .iter()
-                .map(|c| (c.topic.clone(), c.updated_at.chars().take(10).collect()))
-                .collect(),
-            *selected,
-        ),
+                .map(|c| {
+                    let detail = if let Some(snip) = c.match_snippet.as_deref() {
+                        let one_line = snip.replace(['\r', '\n'], " ");
+                        let (clipped, _) = clip_str_to_width(one_line.trim(), 44);
+                        clipped
+                    } else {
+                        c.updated_at.chars().take(10).collect()
+                    };
+                    (c.topic.clone(), detail)
+                })
+                .collect();
+            let title_owned = if query.is_empty() {
+                " Resume / Search  (type to search transcripts · Enter open · Esc) ".to_string()
+            } else {
+                format!(" Search: \"{query}\"  (Enter open · Backspace edit · Esc) ")
+            };
+            draw_list_overlay(f, transcript_area, &title_owned, list, *selected);
+            return;
+        }
         Overlay::None => return,
     };
 

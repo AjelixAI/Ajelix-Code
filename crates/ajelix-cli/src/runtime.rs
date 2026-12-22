@@ -103,8 +103,14 @@ impl CliRuntime {
     }
 
     pub fn recent_chats(&self, project_id: &str) -> Vec<ChatSummary> {
+        self.search_chats(project_id, "")
+    }
+
+    pub fn search_chats(&self, project_id: &str, query: &str) -> Vec<ChatSummary> {
+        let q = query.trim();
+        let opt = if q.is_empty() { None } else { Some(q) };
         self.storage
-            .list_chats(project_id, None)
+            .list_chats(project_id, opt)
             .unwrap_or_default()
             .into_iter()
             .filter(|c| c.parent_chat_id.is_none())
