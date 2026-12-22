@@ -1074,7 +1074,7 @@ fn draw_device_login_overlay(
     user_code: &str,
 ) {
     let height = 9u16.min(transcript_area.height);
-    let width = transcript_area.width.min(62);
+    let width = transcript_area.width.min(66);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -1085,12 +1085,13 @@ fn draw_device_login_overlay(
     };
     f.render_widget(Clear, rect);
 
+    let full_link = format!("{verification_uri}?code={user_code}");
     let lines = vec![
         Line::from(""),
         Line::from(vec![
             Span::styled("  1. Open:  ", Style::default().fg(MUTED)),
             Span::styled(
-                verification_uri.to_string(),
+                full_link,
                 Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
             ),
         ]),

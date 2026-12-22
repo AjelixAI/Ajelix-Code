@@ -767,7 +767,7 @@ async fn run_device_login_cli(
         .map_err(|e| ajelix_desktop_lib::error::error(e.to_string()))?;
 
     println!("\nSign in to Ajelix Cloud\n");
-    println!("  1. Open:  {}", dev.verification_uri);
+    println!("  1. Open:  {}?code={}", dev.verification_uri, dev.user_code);
     println!("  2. Code:  {}\n", dev.user_code);
     println!("Waiting for approval in your browser… (Ctrl+C to cancel)");
 

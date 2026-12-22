@@ -753,8 +753,18 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_spinner_at = Instant::now();
     let mut needs_draw = true;
+    let mut mouse_captured = true;
 
     let res = loop {
+        let want_mouse = !matches!(app.overlay, Overlay::DeviceLogin { .. });
+        if want_mouse != mouse_captured {
+            if want_mouse {
+                let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+            } else {
+                let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
+            }
+            mouse_captured = want_mouse;
+        }
         if app.pending_suspend_login {
             app.pending_suspend_login = false;
             input_paused.store(true, std::sync::atomic::Ordering::Relaxed);
