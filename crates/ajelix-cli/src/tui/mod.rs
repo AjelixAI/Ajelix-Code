@@ -242,36 +242,36 @@ pub const REASONING_EFFORTS: &[(&str, Option<&str>)] = &[
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "Switch active model (Ctrl+G)"),
-    ("/agent", "Switch, create, or edit agents & hyperparameters"),
-    ("/settings", "Workspace settings, reasoning effort & compaction"),
+    ("/agent", "Switch, create, or edit agents"),
+    ("/settings", "Default model, reasoning effort & preferences"),
     ("/providers", "Manage local & custom providers"),
-    ("/playbooks", "Run, schedule, or toggle 24/7 background daemon"),
+    ("/playbooks", "Run or schedule automated tasks"),
     ("/skills", "Browse, create, or import skills from GitHub"),
     ("/mcp", "Manage MCP servers"),
     ("/plugins", "Manage & install catalog plugins"),
-    ("/hooks", "Deterministic Pre/Post/Stop hooks & workspace trust"),
-    ("/worktree", "Create or switch isolated parallel git worktrees"),
+    ("/hooks", "Run shell checks before or after AI actions"),
+    ("/worktree", "Create or switch isolated parallel git branches"),
     ("/attach", "Attach a file, screenshot, or PDF (/attach <path> or Alt+V)"),
-    ("/commit", "Stage & commit changes with an explanatory message"),
-    ("/review", "Run pre-push diff & bug/security review on branch"),
-    ("/fork", "Branch current conversation to test an alternative"),
-    ("/search", "Full-text search across past conversations (Ctrl+F)"),
+    ("/commit", "Stage & commit changes with a clear message"),
+    ("/review", "Review current branch diff for bugs & security"),
+    ("/fork", "Branch current conversation to try another direction"),
+    ("/search", "Search past conversations (Ctrl+F)"),
     ("/diff", "Show current git diff in workspace"),
-    ("/undo", "Restore last checkpoint (undo AI edits)"),
+    ("/undo", "Undo last AI file edits"),
     ("/copy", "Copy last reply (/copy code for last code block)"),
-    ("/init", "Generate AGENTS.md project memory"),
+    ("/init", "Generate AGENTS.md project instructions"),
     ("/update", "Check for CLI updates"),
     ("/mode", "Toggle Code / Plan mode (Shift+Tab)"),
-    ("/compact", "Compact conversation context"),
+    ("/compact", "Summarize conversation to free up context"),
     ("/new", "Start a fresh conversation"),
-    ("/resume", "Resume or search recent conversations (Ctrl+R)"),
-    ("/tools", "Toggle expanded tool outputs (Ctrl+O)"),
-    ("/thinking", "Toggle expanded reasoning (Ctrl+T)"),
+    ("/resume", "Open a recent conversation (Ctrl+R)"),
+    ("/tools", "Show or hide full tool outputs (Ctrl+O)"),
+    ("/thinking", "Show or hide AI reasoning (Ctrl+T)"),
     ("/login", "Sign in to Ajelix Cloud"),
     ("/logout", "Sign out of Ajelix Cloud"),
-    ("/clear", "Clear visible transcript"),
+    ("/clear", "Clear screen"),
     ("/help", "Show keyboard shortcuts"),
-    ("/quit", "Exit AjelixCode"),
+    ("/quit", "Exit Ajelix Code"),
 ];
 
 pub struct App {
@@ -1003,6 +1003,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     let (device_tx, mut device_rx) =
         mpsc::unbounded_channel::<std::result::Result<Account, String>>();
     let (update_tx, mut update_rx) = mpsc::unbounded_channel::<String>();
+    let (billing_tx, mut billing_rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
         if let Some(ver) = check_latest_cli_version().await {
             let _ = update_tx.send(ver);
@@ -1079,8 +1080,23 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
                     if let Ok(updated) = rt.storage.find_chat(&app.chat.id) {
                         app.chat = updated;
                     }
+                    if app.signed_in {
+                        let auth = rt.auth.clone();
+                        let b_tx = billing_tx.clone();
+                        tokio::spawn(async move {
+                            if let Some(summary) = auth.billing_summary().await {
+                                let _ = b_tx.send(crate::runtime::format_billing_badge(&summary));
+                            }
+                        });
+                    }
                 }
                 needs_draw = true;
+            }
+            Some(fresh_badge) = billing_rx.recv() => {
+                if !fresh_badge.is_empty() && app.billing_badge != fresh_badge {
+                    app.billing_badge = fresh_badge;
+                    needs_draw = true;
+                }
             }
             Some(new_ver) = update_rx.recv() => {
                 app.update_available = Some(new_ver);

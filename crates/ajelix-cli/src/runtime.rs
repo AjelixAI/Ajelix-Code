@@ -186,8 +186,33 @@ pub fn list_workspace_files(root: &Path, limit: usize) -> Vec<String> {
     out
 }
 
+pub fn resolve_plan_tier_name(b: &BillingSummary) -> &'static str {
+    let max_tier = b
+        .seats
+        .iter()
+        .filter(|s| s.count > 0)
+        .map(|s| s.tier)
+        .max()
+        .unwrap_or(0);
+    if max_tier >= 100 {
+        "Max"
+    } else if max_tier >= 50 {
+        "Pro"
+    } else if max_tier > 0 {
+        "Lite"
+    } else if b.billing_mode.eq_ignore_ascii_case("BankTransfer") {
+        "Enterprise"
+    } else {
+        "Plan"
+    }
+}
+
 pub fn format_billing_badge(b: &BillingSummary) -> String {
-    let sym = if b.currency.as_deref() == Some("USD") {
+    let sym = if b
+        .currency
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("USD"))
+    {
         "$"
     } else {
         "€"
@@ -195,13 +220,33 @@ pub fn format_billing_badge(b: &BillingSummary) -> String {
     let credits = b.credit_balance_usd;
     let mode = b.access_mode.as_deref().unwrap_or("").to_ascii_lowercase();
     let status = b.billing_status.to_ascii_lowercase();
-    if mode == "prepaid" || ((status == "pendingsetup" || status == "canceled") && credits > 0.0) {
+    let is_bank_transfer = b.billing_mode.eq_ignore_ascii_case("BankTransfer");
+
+    if mode == "prepaid"
+        || (!is_bank_transfer && (status == "pendingsetup" || status == "canceled") && credits > 0.0)
+    {
         return format!("Prepaid · {sym}{credits:.2}");
     }
+
+    if status == "trialing" || mode == "trial" {
+        let pct = b.allowance_used_pct.unwrap_or(0);
+        if pct >= 100 && credits > 0.005 {
+            return format!("Trial · {pct}% · {sym}{credits:.2}");
+        }
+        return format!("Trial · {pct}%");
+    }
+
+    if status == "active" || mode == "plan" || mode == "invoice" || is_bank_transfer {
+        let plan = resolve_plan_tier_name(b);
+        let pct = b.allowance_used_pct.unwrap_or(0);
+        if pct >= 100 && credits > 0.005 {
+            return format!("{plan} · {pct}% · {sym}{credits:.2}");
+        }
+        return format!("{plan} · {pct}%");
+    }
+
     match status.as_str() {
-        "active" => "Plan active".to_string(),
-        "trialing" => "7-day trial".to_string(),
-        "pastdue" => "Payment past due".to_string(),
+        "pastdue" => "Past due".to_string(),
         "canceled" => "Canceled".to_string(),
         "pendingsetup" => "No plan".to_string(),
         _ => String::new(),
@@ -262,5 +307,53 @@ fn paths_equal(a: &str, b: &str) -> bool {
     #[cfg(not(windows))]
     {
         a == b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ajelix_desktop_lib::auth::BillingSeatTier;
+
+    fn base_summary() -> BillingSummary {
+        BillingSummary {
+            needs_subscription_setup: false,
+            billing_mode: "Stripe".to_string(),
+            billing_status: "Active".to_string(),
+            can_manage_billing: Some(true),
+            credit_balance_usd: 0.0,
+            currency: Some("EUR".to_string()),
+            access_mode: Some("plan".to_string()),
+            can_use_ai: Some(true),
+            has_subscription: Some(true),
+            allowance_used_pct: Some(24),
+            seats: vec![BillingSeatTier { tier: 50, count: 1 }],
+        }
+    }
+
+    #[test]
+    fn formats_plan_name_and_usage_across_all_tiers() {
+        let mut s = base_summary();
+        assert_eq!(format_billing_badge(&s), "Pro · 24%");
+
+        s.seats = vec![BillingSeatTier { tier: 25, count: 1 }];
+        s.allowance_used_pct = Some(7);
+        assert_eq!(format_billing_badge(&s), "Lite · 7%");
+
+        s.seats = vec![BillingSeatTier { tier: 100, count: 2 }];
+        s.allowance_used_pct = Some(62);
+        assert_eq!(format_billing_badge(&s), "Max · 62%");
+
+        // Trialing shows Trial + percentage
+        s.billing_status = "Trialing".to_string();
+        s.access_mode = Some("trial".to_string());
+        s.allowance_used_pct = Some(40);
+        assert_eq!(format_billing_badge(&s), "Trial · 40%");
+
+        // Prepaid credits
+        s.billing_status = "PendingSetup".to_string();
+        s.access_mode = Some("prepaid".to_string());
+        s.credit_balance_usd = 8.92;
+        assert_eq!(format_billing_badge(&s), "Prepaid · €8.92");
     }
 }

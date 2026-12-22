@@ -159,6 +159,36 @@ fn gradient_rule_line(width: usize, phase: f32, active: bool) -> Line<'static> {
     Line::from(spans)
 }
 
+fn render_billing_spans(badge: &str) -> Vec<Span<'static>> {
+    let parts: Vec<&str> = badge.split(" · ").collect();
+    let mut out = Vec::with_capacity(parts.len() * 2);
+    for (i, part) in parts.into_iter().enumerate() {
+        if i > 0 {
+            out.push(Span::styled(" · ", Style::default().fg(HAIRLINE).bg(CODE_BG)));
+        }
+        let color = if i == 0 {
+            match part {
+                "Past due" | "Canceled" => ERR,
+                "No plan" => WARN,
+                _ => INLINE_CODE_FG,
+            }
+        } else if let Some(num_str) = part.strip_suffix('%') {
+            match num_str.parse::<u32>().unwrap_or(0) {
+                p if p >= 95 => ERR,
+                p if p >= 80 => WARN,
+                _ => MUTED,
+            }
+        } else {
+            MUTED
+        };
+        out.push(Span::styled(
+            part.to_string(),
+            Style::default().fg(color).bg(CODE_BG),
+        ));
+    }
+    out
+}
+
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     if area.height == 0 || area.width < 20 {
         return;
@@ -190,25 +220,23 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             .add_modifier(Modifier::BOLD),
     ));
 
-    if area.width >= 76 {
-        let acct = if !app.billing_badge.is_empty() {
-            // Keep compact badge (e.g. "€8.92" or "Plan active") so topnav stays uncluttered
-            app.billing_badge
-                .rsplit(" · ")
-                .next()
-                .unwrap_or(&app.billing_badge)
-                .to_string()
+    if area.width >= 68 {
+        right_spans.push(Span::styled("  ", Style::default().bg(CODE_BG)));
+        if !app.billing_badge.is_empty() {
+            right_spans.extend(render_billing_spans(&app.billing_badge));
+            right_spans.push(Span::styled(" ", Style::default().bg(CODE_BG)));
         } else if !app.account_label.is_empty() {
             let (short_acc, _) = clip_str_to_width(&app.account_label, 16);
-            short_acc
+            right_spans.push(Span::styled(
+                format!("{short_acc} "),
+                Style::default().fg(DIM).bg(CODE_BG),
+            ));
         } else {
-            "/login".to_string()
-        };
-        right_spans.push(Span::styled("  ", Style::default().bg(CODE_BG)));
-        right_spans.push(Span::styled(
-            format!("{acct} "),
-            Style::default().fg(DIM).bg(CODE_BG),
-        ));
+            right_spans.push(Span::styled(
+                "/login ",
+                Style::default().fg(DIM).bg(CODE_BG),
+            ));
+        }
     } else {
         right_spans.push(Span::styled(" ", Style::default().bg(CODE_BG)));
     }
@@ -237,17 +265,6 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         left_spans.push(Span::styled(" · ", Style::default().fg(HAIRLINE).bg(CODE_BG)));
         left_spans.push(Span::styled(
             branch.clone(),
-            Style::default().fg(BRAND_SOFT).bg(CODE_BG),
-        ));
-    }
-    if app.daemon_service_active {
-        left_spans.push(Span::styled(" · ", Style::default().fg(HAIRLINE).bg(CODE_BG)));
-        left_spans.push(Span::styled("● 24/7", Style::default().fg(OK).bg(CODE_BG)));
-    }
-    if app.hooks_trusted && !app.hooks_config.is_empty() {
-        left_spans.push(Span::styled(" · ", Style::default().fg(HAIRLINE).bg(CODE_BG)));
-        left_spans.push(Span::styled(
-            "hooks",
             Style::default().fg(BRAND_SOFT).bg(CODE_BG),
         ));
     }
@@ -940,10 +957,10 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
                 "─".repeat(rule_w),
                 Style::default().fg(HAIRLINE),
             )),
-            dual_cmd("@file", "0-trip context", "Ctrl+K", "commands"),
-            dual_cmd("/playbooks", "24/7 daemon & cron", "Ctrl+F", "search chats"),
-            dual_cmd("/worktree", "parallel branches", "Ctrl+G", "switch model"),
-            dual_cmd("/hooks", "guardrails & tests", "Alt+V", "paste image"),
+            dual_cmd("@file", "attach files", "/model", "switch model"),
+            dual_cmd("/playbooks", "scheduled tasks", "Ctrl+F", "search chats"),
+            dual_cmd("/worktree", "parallel branches", "/skills", "reusable skills"),
+            dual_cmd("/hooks", "auto-run checks", "Alt+V", "paste image"),
             Line::from(Span::styled(clipped_path, Style::default().fg(DIM))),
         ];
 
@@ -1999,7 +2016,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     } else if app.is_running {
         "Esc stop · Ctrl+T thought · Ctrl+O tools"
     } else {
-        "Shift+Tab mode · Ctrl+K cmds · Ctrl+F search"
+        "Shift+Tab mode · / commands · Ctrl+F search"
     };
     f.render_widget(
         Paragraph::new(Span::styled(hint, Style::default().fg(DIM))).alignment(Alignment::Right),
@@ -2048,7 +2065,7 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 list.push((a.name.clone(), a.description.clone()));
             }
             (
-                " Agents  (Enter select · e edit · n new · d del · Esc close) ",
+                " Agents  (Enter select · e edit · n new · d delete · Esc close) ",
                 list,
                 *selected,
             )
@@ -2175,12 +2192,12 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 list.push((p.name.clone(), sched));
             }
             let daemon_tag = if app.daemon_service_active {
-                "24/7: ON"
+                "Background: ON"
             } else {
-                "24/7: OFF"
+                "Background: OFF"
             };
             let title_owned = format!(
-                " Playbooks [{daemon_tag}]  (Enter run · c sched · b 24/7 · r runs · d del) "
+                " Playbooks [{daemon_tag}]  (Enter run · c schedule · b background · r history · d delete) "
             );
             draw_list_overlay(f, transcript_area, &title_owned, list, *selected);
             return;
@@ -2266,7 +2283,7 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 list.push((s.name.clone(), format!("{} [{st}]", s.description)));
             }
             (
-                " Skills  (Enter use · Space toggle · g GitHub · n new · d del) ",
+                " Skills  (Enter use · Space toggle · g GitHub · n new · d delete) ",
                 list,
                 *selected,
             )
@@ -2375,12 +2392,12 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 ));
             }
             let trust_tag = if app.hooks_trusted {
-                "TRUSTED: ON"
+                "Active: ON"
             } else {
-                "TRUSTED: OFF"
+                "Active: OFF"
             };
             let title_owned = format!(
-                " Hooks [{trust_tag}]  (Enter add · t trust · d del · Esc close) "
+                " Hooks [{trust_tag}]  (Enter add · t toggle · d delete · Esc close) "
             );
             draw_list_overlay(f, transcript_area, &title_owned, list, *selected);
             return;
@@ -2462,7 +2479,7 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 })
                 .collect();
             let title_owned = if query.is_empty() {
-                " Resume / Search  (type to search transcripts · Enter open · Esc) ".to_string()
+                " Conversations  (type to search · Enter open · Esc close) ".to_string()
             } else {
                 format!(" Search: \"{query}\"  (Enter open · Backspace edit · Esc) ")
             };

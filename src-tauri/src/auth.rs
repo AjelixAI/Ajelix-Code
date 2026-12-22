@@ -138,6 +138,15 @@ impl std::error::Error for AuthError {}
 
 pub type Result<T, E = AuthError> = std::result::Result<T, E>;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BillingSeatTier {
+    #[serde(default)]
+    pub tier: i32,
+    #[serde(default)]
+    pub count: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BillingSummary {
@@ -159,6 +168,10 @@ pub struct BillingSummary {
     pub can_use_ai: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_subscription: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance_used_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seats: Vec<BillingSeatTier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

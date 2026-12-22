@@ -45,10 +45,33 @@ const billingStatusLabel = computed(() => {
   const raw = b?.billingStatus;
   if (!raw || typeof raw !== 'string') return '';
   const st = raw.toLowerCase();
+  const isBankTransfer = String(b?.billingMode || '').toLowerCase() === 'banktransfer';
   const credits = Number(b?.creditBalanceUsd ?? 0);
-  if (b?.accessMode === 'prepaid' || ((st === 'pendingsetup' || st === 'canceled') && credits > 0)) {
-    const sym = b?.currency === 'USD' ? '$' : '€';
+  const sym = b?.currency === 'USD' ? '$' : '€';
+  if (
+    b?.accessMode === 'prepaid' ||
+    (!isBankTransfer && (st === 'pendingsetup' || st === 'canceled') && credits > 0)
+  ) {
     return `Prepaid · ${sym}${credits.toFixed(2)}`;
+  }
+  const pct = Number(b?.allowanceUsedPct ?? 0);
+  if (st === 'trialing' || b?.accessMode === 'trial') {
+    return `Trial · ${pct}% used`;
+  }
+  if (st === 'active' || b?.accessMode === 'plan' || b?.accessMode === 'invoice' || isBankTransfer) {
+    const activeSeats = Array.isArray(b?.seats) ? b.seats.filter((s) => Number(s?.count) > 0) : [];
+    const maxTier = activeSeats.reduce((m, s) => Math.max(m, Number(s?.tier) || 0), 0);
+    const plan =
+      maxTier >= 100
+        ? 'Max'
+        : maxTier >= 50
+          ? 'Pro'
+          : maxTier > 0
+            ? 'Lite'
+            : isBankTransfer
+              ? 'Enterprise'
+              : 'Plan';
+    return `${plan} · ${pct}% used`;
   }
   return raw.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 });
