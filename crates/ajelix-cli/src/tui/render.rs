@@ -43,6 +43,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
     let col = centered_column(area, MAX_CONTENT_WIDTH);
 
+    let header_rows: u16 = if col.height >= 18 && col.width >= 64 { 3 } else { 1 };
     let has_active_todos = !app.todos.is_empty()
         && app.todos.iter().any(|t| t.status != "completed");
     let dock_height = if let Some(q) = &app.pending_question {
@@ -60,8 +61,8 @@ pub fn draw(f: &mut Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),               // 0: clean 1-row top bar
-            Constraint::Min(4),                  // 1: calm scrollable transcript
+            Constraint::Length(header_rows),     // 0: 3-row Jewel Top Bar (or 1-row compact)
+            Constraint::Min(4),                  // 1: gradient hairline + calm scrollable transcript
             Constraint::Length(dock_height),     // 2: approval, question, or 1-row task dock
             Constraint::Length(composer_height), // 3: rounded composer frame
             Constraint::Length(1),               // 4: quiet bottom status bar
@@ -100,42 +101,281 @@ fn centered_column(area: Rect, max_w: u16) -> Rect {
     }
 }
 
+const MINI_LOGO_MASK: [&[u8; 7]; 6] = [
+    b"...#...",
+    b"..###..",
+    b"..###..",
+    b".##.##.",
+    b".#..##.",
+    b"##.####",
+];
+
+/// Renders the 1/3-scale (`7×3` cells = 6 TrueColor sub-pixel bands) miniature
+/// Ajelix open-bottom Delta mark with the same living iris gleam as the Hero logo.
+fn render_mini_ajelix_logo_rows(phase: f32) -> [Vec<Span<'static>>; 3] {
+    let shade = |x: usize, y: usize| -> Option<(u8, u8, u8)> {
+        if MINI_LOGO_MASK[y][x] != b'#' {
+            return None;
+        }
+        let v = (y as f32 / 5.0).clamp(0.0, 1.0);
+        let base_r = 206.0 + (104.0 - 206.0) * v;
+        let base_g = 190.0 + (46.0 - 190.0) * v;
+        let base_b = 255.0 + (224.0 - 255.0) * v;
+
+        let facet = ((3.0 - x as f32) * 0.03).clamp(-0.10, 0.12);
+        let wave = ((x as f32) * 0.55 - (y as f32) * 0.42 - phase).cos();
+        let gleam = wave.max(0.0).powf(2.4) * 0.36;
+        let breath = (phase * 0.5).sin() * 0.06;
+        let lift = (facet + gleam + breath).max(-0.10);
+
+        let r = (base_r + 118.0 * lift).clamp(0.0, 255.0) as u8;
+        let g = (base_g + 124.0 * lift).clamp(0.0, 255.0) as u8;
+        let b = (base_b + 78.0 * lift).clamp(0.0, 255.0) as u8;
+        Some((r, g, b))
+    };
+
+    std::array::from_fn(|row| {
+        let yt = row * 2;
+        let yb = yt + 1;
+        let mut spans = Vec::with_capacity(8);
+        for x in 0..7 {
+            match (shade(x, yt), shade(x, yb)) {
+                (None, None) => spans.push(Span::raw(" ")),
+                (Some((tr, tg, tb)), None) => {
+                    spans.push(Span::styled("▀", Style::default().fg(Color::Rgb(tr, tg, tb))));
+                }
+                (None, Some((br, bg, bb))) => {
+                    spans.push(Span::styled("▄", Style::default().fg(Color::Rgb(br, bg, bb))));
+                }
+                (Some((tr, tg, tb)), Some((br, bg, bb))) => {
+                    spans.push(Span::styled(
+                        "▀",
+                        Style::default()
+                            .fg(Color::Rgb(tr, tg, tb))
+                            .bg(Color::Rgb(br, bg, bb)),
+                    ));
+                }
+            }
+        }
+        spans
+    })
+}
+
+fn compact_home_path(raw: &str) -> String {
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let h = home.trim_end_matches(['/', '\\']);
+        if !h.is_empty() && raw.starts_with(h) {
+            let rest = &raw[h.len()..];
+            if rest.is_empty() {
+                return "~".to_string();
+            }
+            if rest.starts_with('/') || rest.starts_with('\\') {
+                return format!("~{}", rest.replace('\\', "/"));
+            }
+        }
+    }
+    raw.to_string()
+}
+
+/// 24-bit TrueColor tapered iris gradient divider rule (`─`).
+fn gradient_rule_line(width: usize, phase: f32, active: bool) -> Line<'static> {
+    let w = width.max(1);
+    let focus = if active {
+        ((phase * 0.45).sin() * 0.5 + 0.5) * 0.72 + 0.10
+    } else {
+        0.12
+    };
+    let mut spans = Vec::with_capacity(w);
+    for i in 0..w {
+        let u = (i as f32) / (w.saturating_sub(1).max(1) as f32);
+        // Taper gently at outer 6% edges into canvas, glow subtly around `focus`
+        let edge = (u * 14.0).min((1.0 - u) * 14.0).clamp(0.18, 1.0);
+        let dist = ((u - focus) / 0.24).abs();
+        let iris = (1.0 - dist).max(0.0).powf(2.0) * if active { 0.75 } else { 0.45 };
+        let r = ((44.0 + 78.0 * iris) * edge) as u8;
+        let g = ((46.0 + 38.0 * iris) * edge) as u8;
+        let b = ((54.0 + 156.0 * iris) * edge) as u8;
+        spans.push(Span::styled("─", Style::default().fg(Color::Rgb(r, g, b))));
+    }
+    Line::from(spans)
+}
+
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+    if area.height < 3 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(46)])
+            .split(area);
+
+        let mut left = vec![
+            Span::styled("ajelix", Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD)),
+            Span::styled("  ", Style::default()),
+            Span::styled(app.project.name.clone(), Style::default().fg(MUTED)),
+        ];
+        if let Some(branch) = &app.git_branch {
+            left.push(Span::styled(" · ", Style::default().fg(DIM)));
+            left.push(Span::styled(branch.clone(), Style::default().fg(BRAND_SOFT)));
+        }
+        if let Some(ver) = &app.update_available {
+            left.push(Span::styled("  ", Style::default()));
+            left.push(Span::styled(
+                format!("↑ v{ver}"),
+                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+            ));
+        }
+        f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
+
+        let mut right_spans = vec![
+            Span::styled(app.active_agent_name.clone(), Style::default().fg(DIM)),
+            Span::styled(" · ", Style::default().fg(DIM)),
+            Span::styled(app.active_model_label(), Style::default().fg(MUTED)),
+        ];
+        if let Some(eff) = &app.reasoning_effort {
+            right_spans.push(Span::styled(" · ", Style::default().fg(DIM)));
+            right_spans.push(Span::styled(eff.clone(), Style::default().fg(BRAND_SOFT)));
+        }
+        f.render_widget(
+            Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+            cols[1],
+        );
+        return;
+    }
+
+    // 3-Row Jewel Top Bar: `7×3` 6-band TrueColor Ajelix Delta mark + Structured Identity & Telemetry
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(10), Constraint::Length(46)])
+        .constraints([
+            Constraint::Length(10), // 1 pad + 7 mini Delta + 2 gap
+            Constraint::Min(20),    // left workspace & live session stack
+            Constraint::Length(36), // right model pill, agent & billing stack
+        ])
         .split(area);
 
-    let mut left = vec![
-        Span::styled("ajelix", Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD)),
-        Span::styled("  ", Style::default()),
-        Span::styled(app.project.name.clone(), Style::default().fg(MUTED)),
+    let mini_rows = render_mini_ajelix_logo_rows(app.shader_phase);
+    let logo_lines: Vec<Line<'static>> = mini_rows
+        .into_iter()
+        .map(|mut r| {
+            let mut row = Vec::with_capacity(9);
+            row.push(Span::raw(" "));
+            row.append(&mut r);
+            Line::from(row)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(logo_lines), cols[0]);
+
+    // Left Row 0: `ajelix` [CODE]  <project> · <branch>  [↑ vX.Y]
+    let mut l0 = vec![
+        Span::styled(
+            "ajelix ",
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " CODE ",
+            Style::default()
+                .fg(BRAND_SOFT)
+                .bg(BRAND_TINT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            app.project.name.clone(),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
     ];
     if let Some(branch) = &app.git_branch {
-        left.push(Span::styled(" · ", Style::default().fg(DIM)));
-        left.push(Span::styled(branch.clone(), Style::default().fg(BRAND_SOFT)));
+        l0.push(Span::styled(" · ", Style::default().fg(HAIRLINE)));
+        l0.push(Span::styled(branch.clone(), Style::default().fg(BRAND_SOFT)));
     }
     if let Some(ver) = &app.update_available {
-        left.push(Span::styled("  ", Style::default()));
-        left.push(Span::styled(
+        l0.push(Span::raw("  "));
+        l0.push(Span::styled(
             format!("↑ v{ver}"),
             Style::default().fg(WARN).add_modifier(Modifier::BOLD),
         ));
     }
-    f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
 
-    let mut right_spans = vec![
-        Span::styled(app.active_agent_name.clone(), Style::default().fg(DIM)),
-        Span::styled(" · ", Style::default().fg(DIM)),
-        Span::styled(app.active_model_label(), Style::default().fg(MUTED)),
-    ];
-    if let Some(eff) = &app.reasoning_effort {
-        right_spans.push(Span::styled(" · ", Style::default().fg(DIM)));
-        right_spans.push(Span::styled(eff.clone(), Style::default().fg(BRAND_SOFT)));
+    // Left Row 1: compact `~/...` path + active capability pills
+    let left_avail = (cols[1].width as usize).saturating_sub(2).max(12);
+    let pretty_path = compact_home_path(&app.project.path);
+    let (clipped_path, _) = clip_str_to_width(&pretty_path, left_avail.saturating_sub(18).max(12));
+    let mut l1 = vec![Span::styled(clipped_path, Style::default().fg(DIM))];
+    if app.daemon_service_active {
+        l1.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
+        l1.push(Span::styled("● 24/7", Style::default().fg(OK)));
     }
+    if app.hooks_trusted && !app.hooks_config.is_empty() {
+        l1.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
+        l1.push(Span::styled("hooks", Style::default().fg(BRAND_SOFT)));
+    }
+
+    // Left Row 2: live shimmering status during runs, or active session topic
+    let l2 = if app.is_running {
+        let elapsed = app
+            .run_started_at
+            .map(|t| format!(" · {:.1}s", t.elapsed().as_secs_f32()))
+            .unwrap_or_default();
+        let active_tool = app.items.iter().rev().find_map(|it| match it {
+            TranscriptItem::Tool { name, running: true, .. } => Some(compact_tool_name(name)),
+            _ => None,
+        });
+        let phase_label = if let Some(t) = active_tool {
+            format!("Running {t}")
+        } else if !app.pending_content.is_empty() {
+            "Writing response".to_string()
+        } else {
+            "Thinking".to_string()
+        };
+        let mut row = vec![Span::styled("● ", Style::default().fg(BRAND_SOFT))];
+        row.extend(shimmer_spans(&phase_label, app.shader_phase));
+        row.push(Span::styled(elapsed, Style::default().fg(DIM)));
+        Line::from(row)
+    } else {
+        let topic = if app.chat.topic.trim().is_empty() || app.chat.topic == "New chat" {
+            "Ready · type / or Ctrl+K for studios".to_string()
+        } else {
+            let (t, _) = clip_str_to_width(&app.chat.topic, left_avail);
+            t
+        };
+        Line::from(Span::styled(topic, Style::default().fg(MUTED)))
+    };
+
     f.render_widget(
-        Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+        Paragraph::new(vec![Line::from(l0), Line::from(l1), l2]),
         cols[1],
+    );
+
+    // Right Stack: Row 0 = elevated model pill, Row 1 = agent · effort, Row 2 = billing / account
+    let (model_clipped, _) = clip_str_to_width(&app.active_model_label(), 32);
+    let r0 = Line::from(Span::styled(
+        format!(" {model_clipped} "),
+        Style::default()
+            .fg(TEXT)
+            .bg(USER_BG)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    let mut r1_spans = vec![Span::styled(
+        app.active_agent_name.clone(),
+        Style::default().fg(MUTED),
+    )];
+    if let Some(eff) = &app.reasoning_effort {
+        r1_spans.push(Span::styled(" · ", Style::default().fg(HAIRLINE)));
+        r1_spans.push(Span::styled(eff.clone(), Style::default().fg(BRAND_SOFT)));
+    }
+    let r1 = Line::from(r1_spans);
+
+    let acct = if !app.billing_badge.is_empty() {
+        Span::styled(app.billing_badge.clone(), Style::default().fg(DIM))
+    } else if !app.account_label.is_empty() {
+        Span::styled(app.account_label.clone(), Style::default().fg(DIM))
+    } else {
+        Span::styled("/login · cloud & local", Style::default().fg(DIM))
+    };
+    let r2 = Line::from(acct);
+
+    f.render_widget(
+        Paragraph::new(vec![r0, r1, r2]).alignment(Alignment::Right),
+        cols[2],
     );
 }
 
@@ -161,11 +401,29 @@ fn compact_tool_name(raw: &str) -> &str {
 }
 
 fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(HAIRLINE));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    if area.height == 0 {
+        return;
+    }
+    let rule_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: 1,
+    };
+    f.render_widget(
+        Paragraph::new(gradient_rule_line(
+            area.width as usize,
+            app.shader_phase,
+            app.is_running,
+        )),
+        rule_area,
+    );
+    let inner = Rect {
+        x: area.x,
+        y: area.y.saturating_add(1),
+        width: area.width,
+        height: area.height.saturating_sub(1),
+    };
 
     if app.items.is_empty() {
         app.last_max_scroll.set(0);
@@ -1282,8 +1540,11 @@ fn render_markdown_lines(
     out: &mut Vec<Line<'static>>,
 ) {
     let mut in_code = false;
-    // Card spans cols 2..max_width: "  │" (3) + " " (1) + card_inner_w + " " (1) + "│" (1) = max_width
-    let card_inner_w = max_width.saturating_sub(6).max(16);
+    // Borderless `--ws-surface` (#17181c) code card with `--ws-surface-100` (#1f2024)
+    // header bar and `▀` half-row bottom bevel — zero `│` side pipes so dragging
+    // the mouse across code lines copies 100% pure, compilable code!
+    let card_w = max_width.saturating_sub(4).max(20);
+    let card_inner_w = card_w.saturating_sub(4).max(16);
     let raw_lines: Vec<&str> = text.lines().collect();
     let mut idx = 0usize;
 
@@ -1296,24 +1557,27 @@ fn render_markdown_lines(
             let lang = trimmed.trim_start_matches('`').trim();
             if in_code {
                 let label = if lang.is_empty() { "code" } else { lang };
-                let label_w = str_width(label);
-                let rule_len = (card_inner_w + 2).saturating_sub(label_w + 4);
+                let (clipped_lang, lw) = clip_str_to_width(label, card_inner_w.saturating_sub(14).max(6));
+                let hint = "/copy code";
+                let hint_w = hint.len();
+                let mid_pad = card_w.saturating_sub(2 + lw + hint_w + 2);
                 out.push(Line::from(vec![
-                    Span::styled("  ╭─ ", Style::default().fg(HAIRLINE)),
+                    Span::raw("  "),
                     Span::styled(
-                        label.to_string(),
-                        Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+                        format!("  {clipped_lang}"),
+                        Style::default()
+                            .fg(BRAND_SOFT)
+                            .bg(USER_BG)
+                            .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        format!(" {}╮", "─".repeat(rule_len)),
-                        Style::default().fg(HAIRLINE),
-                    ),
+                    Span::styled(" ".repeat(mid_pad), Style::default().bg(USER_BG)),
+                    Span::styled(format!("{hint}  "), Style::default().fg(DIM).bg(USER_BG)),
                 ]));
             } else {
-                out.push(Line::from(Span::styled(
-                    format!("  ╰{}╯", "─".repeat(card_inner_w + 2)),
-                    Style::default().fg(HAIRLINE),
-                )));
+                out.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("▀".repeat(card_w), Style::default().fg(CODE_BG)),
+                ]));
             }
             idx += 1;
             continue;
@@ -1322,11 +1586,13 @@ fn render_markdown_lines(
         if in_code {
             let clean = raw.replace('\t', "    ");
             let (clipped, used_w) = clip_str_to_width(&clean, card_inner_w);
-            let padded = format!(" {clipped}{} ", " ".repeat(card_inner_w.saturating_sub(used_w)));
+            let padded = format!(
+                "  {clipped}{}  ",
+                " ".repeat(card_inner_w.saturating_sub(used_w))
+            );
             out.push(Line::from(vec![
-                Span::styled("  │", Style::default().fg(HAIRLINE)),
+                Span::raw("  "),
                 Span::styled(padded, Style::default().fg(TEXT).bg(CODE_BG)),
-                Span::styled("│", Style::default().fg(HAIRLINE)),
             ]));
             idx += 1;
             continue;
@@ -1349,10 +1615,10 @@ fn render_markdown_lines(
                 || rule_trim.chars().all(|c| c == '*')
                 || rule_trim.chars().all(|c| c == '_'))
         {
-            out.push(Line::from(Span::styled(
-                format!("  {}", "─".repeat(max_width.saturating_sub(4).min(48))),
-                Style::default().fg(HAIRLINE),
-            )));
+            let rw = max_width.saturating_sub(4).min(52);
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(gradient_rule_line(rw, 0.0, false).spans);
+            out.push(Line::from(spans));
             idx += 1;
             continue;
         }
@@ -1466,10 +1732,10 @@ fn render_markdown_lines(
         idx += 1;
     }
     if in_code {
-        out.push(Line::from(Span::styled(
-            format!("  ╰{}╯", "─".repeat(card_inner_w + 2)),
-            Style::default().fg(HAIRLINE),
-        )));
+        out.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled("▀".repeat(card_w), Style::default().fg(CODE_BG)),
+        ]));
     }
 }
 
@@ -1540,11 +1806,19 @@ fn draw_todo_dock(f: &mut Frame, app: &App, area: Rect) {
                 .unwrap_or(&t.content)
         })
         .unwrap_or("All tasks completed");
-    let avail = (area.width as usize).saturating_sub(20).max(12);
+    let bar_cells = 8usize;
+    let filled = ((done * bar_cells) + (total / 2)) / total.max(1);
+    let filled = filled.min(bar_cells);
+    let avail = (area.width as usize).saturating_sub(28).max(12);
     let (clipped, _) = clip_str_to_width(label, avail);
     let row = Line::from(vec![
-        Span::styled("  ✓ ", Style::default().fg(OK)),
-        Span::styled(format!("{done}/{total} tasks"), Style::default().fg(MUTED)),
+        Span::raw("  "),
+        Span::styled("━".repeat(filled), Style::default().fg(OK)),
+        Span::styled(
+            "─".repeat(bar_cells.saturating_sub(filled)),
+            Style::default().fg(HAIRLINE),
+        ),
+        Span::styled(format!("  {done}/{total}"), Style::default().fg(MUTED)),
         Span::styled("  ·  ▸ ", Style::default().fg(BRAND_SOFT)),
         Span::styled(clipped, Style::default().fg(DIM)),
     ]);
@@ -1730,26 +2004,24 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let mut left = vec![mode_pill];
 
     if let Some(pct) = app.context_pct() {
-        let ctx_color = if pct >= 90 {
-            ERR
+        let (bar_color, txt_color) = if pct >= 90 {
+            (ERR, ERR)
         } else if pct >= 70 {
-            WARN
+            (WARN, WARN)
         } else {
-            DIM
+            (BRAND_SOFT, DIM)
         };
-        left.push(Span::styled("  ", Style::default()));
+        let filled = (((pct as usize) * 5 + 50) / 100).min(5);
+        left.push(Span::raw("  "));
+        left.push(Span::styled("━".repeat(filled), Style::default().fg(bar_color)));
         left.push(Span::styled(
-            format!("{pct}% ctx"),
-            Style::default().fg(ctx_color),
+            "─".repeat(5usize.saturating_sub(filled)),
+            Style::default().fg(HAIRLINE),
         ));
-    }
-
-    if !app.billing_badge.is_empty() {
-        left.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
-        left.push(Span::styled(app.billing_badge.clone(), Style::default().fg(MUTED)));
-    } else if !app.account_label.is_empty() {
-        left.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
-        left.push(Span::styled(app.account_label.clone(), Style::default().fg(DIM)));
+        left.push(Span::styled(
+            format!(" {pct}% ctx"),
+            Style::default().fg(txt_color),
+        ));
     }
 
     if let Some(notice) = &app.status_notice {
@@ -1763,7 +2035,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     } else if app.is_running {
         "Esc stop · Ctrl+T thought · Ctrl+O tools"
     } else {
-        "Shift+Tab mode · Ctrl+K cmds · Ctrl+G model"
+        "Shift+Tab mode · Ctrl+K cmds · Ctrl+F search"
     };
     f.render_widget(
         Paragraph::new(Span::styled(hint, Style::default().fg(DIM))).alignment(Alignment::Right),
@@ -2245,8 +2517,9 @@ fn draw_list_overlay(
     rows: Vec<(String, String)>,
     selected: usize,
 ) {
-    let height = (rows.len().clamp(1, 10) as u16) + 2;
-    let width = transcript_area.width.min(72);
+    let total = rows.len();
+    let height = (total.clamp(1, 11) as u16) + 2;
+    let width = transcript_area.width.min(78);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -2257,49 +2530,90 @@ fn draw_list_overlay(
     };
 
     f.render_widget(Clear, rect);
+    let inner_w = width.saturating_sub(2) as usize;
     let rows_empty = rows.is_empty();
     let items: Vec<ListItem> = if rows_empty {
-        vec![ListItem::new(Span::styled("  (no matches)", Style::default().fg(DIM)))]
+        vec![ListItem::new(Span::styled(
+            "   (no matches)",
+            Style::default().fg(DIM).bg(CODE_BG),
+        ))]
     } else {
         rows.into_iter()
             .enumerate()
             .map(|(i, (left, right))| {
                 let is_sel = i == selected;
-                let style = if is_sel {
+                let row_bg = if is_sel { BRAND_TINT } else { CODE_BG };
+                let marker = if is_sel {
+                    Span::styled(
+                        " ▸ ",
+                        Style::default()
+                            .fg(BRAND_SOFT)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled("   ", Style::default().bg(row_bg))
+                };
+                let left_style = if is_sel {
                     Style::default()
                         .fg(Color::White)
-                        .bg(BRAND)
+                        .bg(row_bg)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default()
+                    Style::default().fg(TEXT).bg(row_bg)
                 };
                 let right_style = if is_sel {
-                    Style::default().fg(Color::White).bg(BRAND)
+                    Style::default().fg(INLINE_CODE_FG).bg(row_bg)
                 } else {
-                    Style::default().fg(DIM)
+                    Style::default().fg(DIM).bg(row_bg)
                 };
+
                 if right.is_empty() {
-                    ListItem::new(Line::from(Span::styled(format!(" {left} "), style)))
-                } else {
+                    let (cl, lw) = clip_str_to_width(&left, inner_w.saturating_sub(4));
+                    let pad = inner_w.saturating_sub(3 + lw);
                     ListItem::new(Line::from(vec![
-                        Span::styled(format!(" {left:<22} "), style),
-                        Span::styled(right, right_style),
+                        marker,
+                        Span::styled(cl, left_style),
+                        Span::styled(" ".repeat(pad), Style::default().bg(row_bg)),
+                    ]))
+                } else {
+                    let left_col_w = 22usize.min(inner_w / 2);
+                    let (cl, lw) = clip_str_to_width(&left, left_col_w);
+                    let left_pad = left_col_w.saturating_sub(lw) + 2;
+                    let right_avail = inner_w.saturating_sub(3 + lw + left_pad + 1);
+                    let (cr, rw) = clip_str_to_width(&right, right_avail);
+                    let tail_pad = inner_w.saturating_sub(3 + lw + left_pad + rw);
+                    ListItem::new(Line::from(vec![
+                        marker,
+                        Span::styled(cl, left_style),
+                        Span::styled(" ".repeat(left_pad), Style::default().bg(row_bg)),
+                        Span::styled(cr, right_style),
+                        Span::styled(" ".repeat(tail_pad), Style::default().bg(row_bg)),
                     ]))
                 }
             })
             .collect()
     };
 
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(HAIRLINE))
-            .title(Span::styled(
-                title,
-                Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
-            )),
-    );
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(Style::default().bg(CODE_BG))
+        .border_style(Style::default().fg(BRAND_SOFT))
+        .title(Span::styled(
+            title,
+            Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+        ));
+    if total > 1 {
+        block = block.title_top(
+            Line::from(Span::styled(
+                format!(" {}/{} ", selected.min(total - 1) + 1, total),
+                Style::default().fg(DIM),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
+    let list = List::new(items).block(block);
     let mut state = ListState::default();
     if !rows_empty {
         state.select(Some(selected));
@@ -2365,7 +2679,9 @@ fn draw_provider_add_overlay(
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(BRAND))
+        .border_type(BorderType::Rounded)
+        .style(Style::default().bg(CODE_BG))
+        .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
             " Add Provider ",
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
@@ -2435,6 +2751,7 @@ fn draw_mcp_add_overlay(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
+        .style(Style::default().bg(CODE_BG))
         .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
             " Add MCP Server ",
@@ -2492,7 +2809,8 @@ fn draw_device_login_overlay(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BRAND))
+        .style(Style::default().bg(CODE_BG))
+        .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
             " Sign in to Ajelix Cloud ",
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
@@ -2579,6 +2897,7 @@ fn draw_agent_edit_overlay(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
+        .style(Style::default().bg(CODE_BG))
         .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
             title,
@@ -2646,6 +2965,7 @@ fn draw_settings_overlay(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
+        .style(Style::default().bg(CODE_BG))
         .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
             " Settings ",
@@ -2714,6 +3034,7 @@ fn draw_two_field_form(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
+        .style(Style::default().bg(CODE_BG))
         .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
             title,
@@ -2771,6 +3092,7 @@ fn draw_three_field_form(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
+        .style(Style::default().bg(CODE_BG))
         .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
             title,
@@ -2861,6 +3183,7 @@ fn draw_playbook_schedule_overlay(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
+        .style(Style::default().bg(CODE_BG))
         .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
             title,
