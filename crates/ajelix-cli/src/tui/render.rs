@@ -581,11 +581,12 @@ fn render_ajelix_logo_lines(phase: f32) -> Vec<Line<'static>> {
         let base_g = 188.0 + (44.0 - 188.0) * v;
         let base_b = 255.0 + (222.0 - 255.0) * v;
 
-        // Subtle left-facet key light + 1.2s startup specular gleam settling on the upper apex bevel
+        // Continuous living iris gleam + gentle ambient breath across the Ajelix Delta facets
         let facet = ((10.0 - x as f32) * 0.014).clamp(-0.12, 0.14);
-        let wave = ((x as f32) * 0.24 - (y as f32) * 0.18 - phase).cos();
-        let gleam = wave.max(0.0).powf(3.0) * 0.34;
-        let lift = (facet + gleam).max(-0.10);
+        let wave = ((x as f32) * 0.22 - (y as f32) * 0.17 - phase).cos();
+        let gleam = wave.max(0.0).powf(2.6) * 0.36;
+        let breath = (phase * 0.5).sin() * 0.06;
+        let lift = (facet + gleam + breath).max(-0.12);
 
         let r = (base_r + 120.0 * lift).clamp(0.0, 255.0) as u8;
         let g = (base_g + 128.0 * lift).clamp(0.0, 255.0) as u8;

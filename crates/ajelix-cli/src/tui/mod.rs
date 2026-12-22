@@ -324,7 +324,6 @@ pub struct App {
     pub turn_had_reasoning: bool,
     pub spinner_tick: usize,
     pub shader_phase: f32,
-    pub welcome_gleam_ticks: u8,
     pub expand_tools: bool,
     pub expand_reasoning: bool,
     pub scroll_from_bottom: u16,
@@ -386,8 +385,6 @@ impl App {
         self.todos.clear();
         self.context_tokens = 0;
         self.scroll_from_bottom = 0;
-        self.welcome_gleam_ticks = 0;
-        self.shader_phase = HERO_REST_PHASE;
         Ok(())
     }
 
@@ -945,8 +942,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         turn_removed: 0,
         turn_had_reasoning: false,
         spinner_tick: 0,
-        shader_phase: HERO_REST_PHASE - (WELCOME_GLEAM_TICKS as f32) * 0.11,
-        welcome_gleam_ticks: WELCOME_GLEAM_TICKS,
+        shader_phase: 0.0,
         expand_tools: false,
         expand_reasoning: false,
         scroll_from_bottom: 0,
@@ -1094,18 +1090,12 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
                     last_spinner_at = Instant::now();
                     needs_draw = true;
                 } else if !app.is_running
-                    && app.welcome_gleam_ticks > 0
                     && app.items.is_empty()
-                    && app.input.is_empty()
                     && matches!(app.overlay, Overlay::None)
-                    && last_spinner_at.elapsed() >= Duration::from_millis(55)
+                    && last_spinner_at.elapsed() >= Duration::from_millis(62)
                 {
-                    app.welcome_gleam_ticks -= 1;
-                    if app.welcome_gleam_ticks == 0 {
-                        app.shader_phase = HERO_REST_PHASE;
-                    } else {
-                        app.shader_phase += 0.11;
-                    }
+                    app.shader_phase =
+                        (app.shader_phase + 0.088) % (std::f32::consts::TAU * 8.0);
                     last_spinner_at = Instant::now();
                     needs_draw = true;
                 }
@@ -1136,9 +1126,6 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     terminal.show_cursor()?;
     res
 }
-
-const HERO_REST_PHASE: f32 = 7.73;
-const WELCOME_GLEAM_TICKS: u8 = 22;
 
 /// Buffers an entire TUI frame (including `CrosstermBackend`'s intermediate
 /// `hide_cursor` / `show_cursor` flushes) so every frame reaches the local
@@ -1193,10 +1180,6 @@ async fn handle_term_event(
     match ev {
         Event::Resize(_, _) => true,
         Event::Paste(text) => {
-            if app.welcome_gleam_ticks > 0 {
-                app.welcome_gleam_ticks = 0;
-                app.shader_phase = HERO_REST_PHASE;
-            }
             let cleaned = text.replace(['\r', '\n'], "");
             match &mut app.overlay {
                 Overlay::DeviceLogin { .. } => {}
@@ -1321,10 +1304,6 @@ async fn handle_term_event(
             if key.kind != KeyEventKind::Press {
                 return false;
             }
-            if app.welcome_gleam_ticks > 0 {
-                app.welcome_gleam_ticks = 0;
-                app.shader_phase = HERO_REST_PHASE;
-            }
             handle_key(rt, app, key, engine_tx, device_tx).await;
             true
         }
@@ -1390,8 +1369,6 @@ async fn handle_key(
             KeyCode::Char('l') => {
                 app.items.clear();
                 app.scroll_from_bottom = 0;
-                app.welcome_gleam_ticks = 0;
-                app.shader_phase = HERO_REST_PHASE;
                 return;
             }
             KeyCode::Char('u') => {
@@ -4013,8 +3990,6 @@ async fn execute_slash_command(
                 app.todos.clear();
                 app.context_tokens = 0;
                 app.scroll_from_bottom = 0;
-                app.welcome_gleam_ticks = 0;
-                app.shader_phase = HERO_REST_PHASE;
                 app.set_notice("New conversation");
             }
         }
@@ -4110,8 +4085,6 @@ async fn execute_slash_command(
             app.items.clear();
             app.pending_content.clear();
             app.scroll_from_bottom = 0;
-            app.welcome_gleam_ticks = 0;
-            app.shader_phase = HERO_REST_PHASE;
         }
         "/help" => {
             app.items.push(TranscriptItem::System {
