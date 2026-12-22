@@ -770,6 +770,13 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 .collect(),
             *selected,
         ),
+        Overlay::DeviceLogin {
+            verification_uri,
+            user_code,
+        } => {
+            draw_device_login_overlay(f, transcript_area, verification_uri, user_code);
+            return;
+        }
         Overlay::Login {
             url,
             pasted,
@@ -1046,6 +1053,61 @@ fn draw_login_overlay(
         Line::from(""),
         Line::from(Span::styled(
             "  Enter submit · Esc cancel · Tip: `ajelix login` prints full URL",
+            Style::default().fg(DIM),
+        )),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BRAND))
+        .title(Span::styled(
+            " Sign in to Ajelix Cloud ",
+            Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn draw_device_login_overlay(
+    f: &mut Frame,
+    transcript_area: Rect,
+    verification_uri: &str,
+    user_code: &str,
+) {
+    let height = 9u16.min(transcript_area.height);
+    let width = transcript_area.width.min(62);
+    let rect = Rect {
+        x: transcript_area.x.saturating_add(1),
+        y: transcript_area
+            .y
+            .saturating_add(transcript_area.height.saturating_sub(height)),
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  1. Open:  ", Style::default().fg(MUTED)),
+            Span::styled(
+                verification_uri.to_string(),
+                Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  2. Code:  ", Style::default().fg(MUTED)),
+            Span::styled(
+                format!(" {user_code} "),
+                Style::default()
+                    .fg(Color::White)
+                    .bg(BRAND)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Waiting for approval in your browser…   (Esc to cancel)",
             Style::default().fg(DIM),
         )),
     ];

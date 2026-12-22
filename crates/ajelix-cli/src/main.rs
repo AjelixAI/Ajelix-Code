@@ -62,10 +62,18 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Sign in to Ajelix Cloud in your browser (shared with AjelixCode Desktop)
-    Login,
+    /// Sign in to Ajelix Cloud (browser locally, or 8-character device code over SSH)
+    Login {
+        /// Force 8-character device-code login (recommended for SSH / remote servers)
+        #[arg(long)]
+        device: bool,
+    },
     /// Sign out of Ajelix Cloud
     Logout,
+    /// Update AjelixCode CLI to the latest release
+    Update,
+    /// Uninstall AjelixCode CLI binary
+    Uninstall,
     /// Show account, billing, active workspace, and available models
     Status,
     /// Resume a recent conversation in the interactive TUI
@@ -174,7 +182,7 @@ async fn main() -> ExitCode {
     };
 
     match cli.command {
-        Some(Commands::Login) => match cmd_login(&rt).await {
+        Some(Commands::Login { device }) => match cmd_login(&rt, device).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("Sign-in failed: {e}");
@@ -191,6 +199,8 @@ async fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some(Commands::Update) => cmd_update().await,
+        Some(Commands::Uninstall) => cmd_uninstall(),
         Some(Commands::Status) => match cmd_status(&rt, &cwd).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -687,8 +697,103 @@ pub(crate) async fn run_interactive_login(
         .map_err(|e| ajelix_desktop_lib::error::error(e.to_string()))
 }
 
-async fn cmd_login(rt: &CliRuntime) -> ajelix_desktop_lib::error::Result<()> {
-    let account = run_interactive_login(rt, false).await?;
+async fn cmd_update() -> ExitCode {
+    println!("Updating AjelixCode CLI (current v{})…", env!("CARGO_PKG_VERSION"));
+    #[cfg(windows)]
+    let status = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "irm https://console.ajelix.com/install.ps1 | iex",
+        ])
+        .status();
+    #[cfg(not(windows))]
+    let status = std::process::Command::new("sh")
+        .args(["-c", "curl -fsSL https://console.ajelix.com/install.sh | sh"])
+        .status();
+
+    match status {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(s) => {
+            eprintln!("Update exited with status {s}.");
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("Update failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_uninstall() -> ExitCode {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            #[cfg(windows)]
+            {
+                println!("To uninstall AjelixCode CLI on Windows, remove:\n  {}", exe.display());
+                println!("Run in PowerShell: Remove-Item -Force \"{}\"", exe.display());
+                ExitCode::SUCCESS
+            }
+            #[cfg(not(windows))]
+            {
+                match std::fs::remove_file(&exe) {
+                    Ok(()) => {
+                        println!("Removed AjelixCode CLI ({}).", exe.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("Could not remove {}: {e}", exe.display());
+                        ExitCode::from(1)
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("Could not locate current executable: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn run_device_login_cli(
+    rt: &CliRuntime,
+) -> ajelix_desktop_lib::error::Result<ajelix_desktop_lib::auth::Account> {
+    let dev = rt
+        .auth
+        .begin_device_sign_in()
+        .await
+        .map_err(|e| ajelix_desktop_lib::error::error(e.to_string()))?;
+
+    println!("\nSign in to Ajelix Cloud\n");
+    println!("  1. Open:  {}", dev.verification_uri);
+    println!("  2. Code:  {}\n", dev.user_code);
+    println!("Waiting for approval in your browser… (Ctrl+C to cancel)");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(dev.expires_in);
+    let interval = std::time::Duration::from_secs(dev.interval.max(3));
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(ajelix_desktop_lib::error::error(
+                "device sign-in timed out — please run `ajelix login` again",
+            ));
+        }
+        tokio::time::sleep(interval).await;
+        match rt.auth.poll_device_sign_in(&dev).await {
+            Ok(Some(account)) => return Ok(account),
+            Ok(None) => continue,
+            Err(e) => return Err(ajelix_desktop_lib::error::error(e.to_string())),
+        }
+    }
+}
+
+async fn cmd_login(rt: &CliRuntime, force_device: bool) -> ajelix_desktop_lib::error::Result<()> {
+    let account = if force_device || ajelix_desktop_lib::auth::is_headless_or_ssh() {
+        run_device_login_cli(rt).await?
+    } else {
+        run_interactive_login(rt, false).await?
+    };
     let who = account
         .email
         .as_deref()

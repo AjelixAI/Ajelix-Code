@@ -241,6 +241,32 @@ struct SessionCache {
     account: Option<Account>,
 }
 
+pub struct DeviceAuthorization {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Deserialize)]
+struct DeviceAuthorizationResponse {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    #[serde(default = "default_device_expires")]
+    expires_in: u64,
+    #[serde(default = "default_device_interval")]
+    interval: u64,
+}
+
+fn default_device_expires() -> u64 {
+    600
+}
+fn default_device_interval() -> u64 {
+    5
+}
+
 pub struct PendingSignIn {
     authorization_url: String,
     verifier: String,
@@ -386,6 +412,149 @@ impl AuthManager {
             signed_in: true,
             account: self.account_metadata().await?,
         })
+    }
+
+    /// Starts an RFC 8628 Device Authorization flow (`POST /connect/device`).
+    /// Ideal for SSH and headless terminals: the user opens a short URL
+    /// (`https://auth.ajelix.com/device`) and types an 8-character code with
+    /// zero copy/paste required.
+    pub async fn begin_device_sign_in(&self) -> Result<DeviceAuthorization> {
+        let discovery = self.discovery().await?;
+        let device_endpoint = discovery
+            .device_authorization_endpoint
+            .as_deref()
+            .unwrap_or("https://auth.ajelix.com/connect/device");
+        let url = discovery.endpoint(
+            device_endpoint,
+            "invalid device_authorization_endpoint in OIDC discovery",
+        )?;
+        let response = send(
+            self.client()?.post(url).form(&[
+                ("client_id", CLIENT_ID),
+                ("scope", SCOPES),
+            ]),
+            "device authorization request failed",
+        )
+        .await?;
+        if !response.status().is_success() {
+            return Err(AuthError::new(
+                AuthErrorKind::Api,
+                format!(
+                    "device authorization endpoint returned HTTP {}",
+                    response.status().as_u16()
+                ),
+            ));
+        }
+        let body = read_body(response, MAX_TOKEN_BODY, "device authorization response").await?;
+        let parsed: DeviceAuthorizationResponse = serde_json::from_slice(&body).map_err(|_| {
+            AuthError::new(
+                AuthErrorKind::InvalidToken,
+                "device authorization response was malformed",
+            )
+        })?;
+        Ok(DeviceAuthorization {
+            device_code: parsed.device_code,
+            user_code: parsed.user_code,
+            verification_uri: parsed.verification_uri,
+            expires_in: parsed.expires_in,
+            interval: parsed.interval.max(2),
+        })
+    }
+
+    /// Polls the token endpoint once for an RFC 8628 device authorization.
+    /// Returns `Ok(None)` while waiting for the user to approve in their browser,
+    /// `Ok(Some(account))` once approved and stored, or `Err` if denied/expired.
+    pub async fn poll_device_sign_in(
+        &self,
+        device: &DeviceAuthorization,
+    ) -> Result<Option<Account>> {
+        let discovery = self.discovery().await?;
+        let token_url = discovery.endpoint(
+            &discovery.token_endpoint,
+            "invalid token endpoint in OIDC discovery",
+        )?;
+        let response = send(
+            self.client()?.post(token_url).form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("client_id", CLIENT_ID),
+                ("device_code", device.device_code.as_str()),
+            ]),
+            "device token poll failed",
+        )
+        .await?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = read_body(response, MAX_TOKEN_BODY, "device token error")
+                .await
+                .unwrap_or_default();
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                if let Some(err_code) = v.get("error").and_then(serde_json::Value::as_str) {
+                    match err_code {
+                        "authorization_pending" | "slow_down" => return Ok(None),
+                        "access_denied" => {
+                            return Err(AuthError::new(
+                                AuthErrorKind::AuthorizationDenied,
+                                "sign-in request was cancelled in the browser",
+                            ));
+                        }
+                        "expired_token" => {
+                            return Err(AuthError::new(
+                                AuthErrorKind::Timeout,
+                                "device code expired — please run /login again",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Err(AuthError::new(
+                AuthErrorKind::Api,
+                format!("device sign-in failed (HTTP {})", status.as_u16()),
+            ));
+        }
+
+        let _operation = self.refresh_lock.lock().await;
+        let token_response = token_response(response, false).await?;
+        let id_token = token_response.id_token.as_deref().ok_or_else(|| {
+            AuthError::new(
+                AuthErrorKind::InvalidToken,
+                "token response did not contain an ID token",
+            )
+        })?;
+        let claims = validate_id_token(id_token, &discovery, &self.client()?).await?;
+        if claims.sub.is_empty() {
+            return Err(AuthError::new(
+                AuthErrorKind::InvalidToken,
+                "ID token did not contain a subject",
+            ));
+        }
+        let access_token = require_access_token(&token_response)?.to_owned();
+        let refresh_token = nonempty(token_response.refresh_token).ok_or_else(|| {
+            AuthError::new(
+                AuthErrorKind::InvalidToken,
+                "token response did not contain a refresh token; offline_access is required",
+            )
+        })?;
+        let account = self
+            .load_userinfo(&discovery, &access_token, &claims.sub)
+            .await?;
+        let cached_token = CachedAccessToken {
+            value: access_token,
+            expires_at: token_expiry(token_response.expires_in)?,
+        };
+
+        write_refresh_token(&refresh_token).await?;
+        if let Err(error) = write_account(&self.data_dir, &account).await {
+            let _ = delete_refresh_token().await;
+            self.clear_cache().await;
+            return Err(error);
+        }
+
+        let mut cache = self.cache.lock().await;
+        cache.access_token = Some(cached_token);
+        cache.account = Some(account.clone());
+        Ok(Some(account))
     }
 
     /// Starts an OIDC PKCE sign-in flow without requiring a local browser.
@@ -971,6 +1140,8 @@ struct Discovery {
     userinfo_endpoint: String,
     #[serde(default)]
     revocation_endpoint: Option<String>,
+    #[serde(default)]
+    device_authorization_endpoint: Option<String>,
 }
 
 impl Discovery {
