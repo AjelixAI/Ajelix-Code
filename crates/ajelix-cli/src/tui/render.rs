@@ -7,7 +7,10 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use super::{App, Overlay, TranscriptItem, PROVIDER_PRESETS};
+use super::{
+    next_cron_preview, App, Overlay, TranscriptItem, PROVIDER_PRESETS, SCHEDULE_MODES,
+    SCHEDULE_PRESETS,
+};
 
 // WCAG AA/AAA compliant calm Ajelix terminal palette (all readable text >= 5.9:1 on #121216).
 const BRAND: Color = Color::Rgb(110, 24, 245); // #6E18F5 — fills with white text (7.1:1 AAA) & borders
@@ -932,32 +935,130 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             draw_provider_add_overlay(f, transcript_area, *preset_idx, *field, name, url, api_key);
             return;
         }
-        Overlay::PlaybooksPicker { selected } => (
-            " Playbooks  (Enter run · s toggle schedule · Esc close) ",
-            app.playbooks
+        Overlay::PlaybooksPicker { selected } => {
+            let mut list = vec![(
+                "+ New playbook…".to_string(),
+                "Create a reusable prompt or scheduled job".to_string(),
+            )];
+            for p in &app.playbooks {
+                let sched = match p.schedule.as_ref() {
+                    Some(s) if !s.cron.trim().is_empty() => {
+                        let st = if s.enabled { "on" } else { "off" };
+                        let last = s
+                            .last_status
+                            .as_deref()
+                            .map(|st| format!(" · {st}"))
+                            .unwrap_or_default();
+                        format!("⏱ {} [{st}]{last}", s.cron)
+                    }
+                    _ => "manual".to_string(),
+                };
+                list.push((p.name.clone(), sched));
+            }
+            (
+                " Playbooks  (Enter run · c schedule · s toggle · r runs · d del) ",
+                list,
+                *selected,
+            )
+        }
+        Overlay::PlaybookCreate {
+            field,
+            name,
+            description,
+            content,
+        } => {
+            draw_three_field_form(
+                f,
+                transcript_area,
+                " New Playbook ",
+                *field,
+                ("Name", name),
+                ("Desc", description),
+                ("Prompt", content),
+                "Tab next field · Enter save · Esc back",
+            );
+            return;
+        }
+        Overlay::PlaybookSchedule {
+            playbook_name,
+            preset_idx,
+            field,
+            cron,
+            mode_idx,
+            script,
+            enabled,
+            ..
+        } => {
+            draw_playbook_schedule_overlay(
+                f,
+                transcript_area,
+                playbook_name,
+                *preset_idx,
+                *field,
+                cron,
+                *mode_idx,
+                script,
+                *enabled,
+            );
+            return;
+        }
+        Overlay::PlaybookRuns {
+            playbook_name,
+            selected,
+            ..
+        } => {
+            let list: Vec<(String, String)> = app
+                .playbook_runs
                 .iter()
-                .map(|p| {
-                    let sched = p
-                        .schedule
-                        .as_ref()
-                        .map(|s| format!(" [{} {}]", s.cron, if s.enabled { "on" } else { "off" }))
-                        .unwrap_or_default();
-                    (p.name.clone(), format!("{}{}", p.description, sched))
+                .map(|r| {
+                    let glyph = if r.status == "succeeded" { "✓" } else { "✗" };
+                    let ts: String = r.started_at.chars().take(16).collect();
+                    let dur = format!("{:.1}s", (r.duration_ms as f32) / 1000.0);
+                    (
+                        format!("{glyph} {ts}"),
+                        format!("{dur} · {} · {}", r.mode, r.summary),
+                    )
                 })
-                .collect(),
-            *selected,
-        ),
-        Overlay::SkillsPicker { selected } => (
-            " Skills  (Enter use · Space toggle · Esc close) ",
-            app.skills
-                .iter()
-                .map(|s| {
-                    let st = if s.enabled { "on" } else { "off" };
-                    (s.name.clone(), format!("{} [{}]", s.description, st))
-                })
-                .collect(),
-            *selected,
-        ),
+                .collect();
+            let title_owned = format!(
+                " Runs: {playbook_name}  (Enter inspect · x clear · Esc back) "
+            );
+            draw_list_overlay(f, transcript_area, &title_owned, list, *selected);
+            return;
+        }
+        Overlay::SkillsPicker { selected } => {
+            let mut list = vec![(
+                "+ New skill…".to_string(),
+                "Add reusable instructions for the agent".to_string(),
+            )];
+            for s in &app.skills {
+                let st = if s.enabled { "on" } else { "off" };
+                list.push((s.name.clone(), format!("{} [{st}]", s.description)));
+            }
+            (
+                " Skills  (Enter use · Space toggle · n new · d del · Esc close) ",
+                list,
+                *selected,
+            )
+        }
+        Overlay::SkillCreate {
+            field,
+            name,
+            description,
+            content,
+        } => {
+            draw_three_field_form(
+                f,
+                transcript_area,
+                " New Skill ",
+                *field,
+                ("Name", name),
+                ("Desc", description),
+                ("Rules", content),
+                "Tab next field · Enter save · Esc back",
+            );
+            return;
+        }
         Overlay::McpManager { selected } => {
             let mut list = vec![(
                 "+ Add MCP server…".to_string(),
@@ -1025,8 +1126,18 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
         Overlay::None => return,
     };
 
+    draw_list_overlay(f, transcript_area, title, rows, selected);
+}
+
+fn draw_list_overlay(
+    f: &mut Frame,
+    transcript_area: Rect,
+    title: &str,
+    rows: Vec<(String, String)>,
+    selected: usize,
+) {
     let height = (rows.len().clamp(1, 10) as u16) + 2;
-    let width = transcript_area.width.min(66);
+    let width = transcript_area.width.min(72);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -1350,6 +1461,153 @@ fn draw_device_login_overlay(
         .border_style(Style::default().fg(BRAND))
         .title(Span::styled(
             " Sign in to Ajelix Cloud ",
+            Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn draw_three_field_form(
+    f: &mut Frame,
+    transcript_area: Rect,
+    title: &str,
+    field: usize,
+    f0: (&str, &str),
+    f1: (&str, &str),
+    f2: (&str, &str),
+    footer: &str,
+) {
+    let height = 9u16.min(transcript_area.height);
+    let width = transcript_area.width.min(72);
+    let rect = Rect {
+        x: transcript_area.x.saturating_add(1),
+        y: transcript_area
+            .y
+            .saturating_add(transcript_area.height.saturating_sub(height)),
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+
+    let row = |idx: usize, label: &str, val: &str| {
+        let active = idx == field;
+        let marker = if active { " ▸ " } else { "   " };
+        let val_style = if active {
+            Style::default().fg(Color::White).bg(BRAND)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        let display = if val.is_empty() && !active { "(empty)" } else { val };
+        Line::from(vec![
+            Span::styled(marker, Style::default().fg(BRAND_SOFT)),
+            Span::styled(format!("{label:<9}"), Style::default().fg(MUTED)),
+            Span::styled(format!(" {display} "), val_style),
+        ])
+    };
+
+    let lines = vec![
+        Line::from(""),
+        row(0, f0.0, f0.1),
+        row(1, f1.0, f1.1),
+        row(2, f2.0, f2.1),
+        Line::from(""),
+        Line::from(Span::styled(format!("   {footer}"), Style::default().fg(DIM))),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BRAND_SOFT))
+        .title(Span::styled(
+            title,
+            Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_playbook_schedule_overlay(
+    f: &mut Frame,
+    transcript_area: Rect,
+    playbook_name: &str,
+    preset_idx: usize,
+    field: usize,
+    cron: &str,
+    mode_idx: usize,
+    script: &str,
+    enabled: bool,
+) {
+    let height = 11u16.min(transcript_area.height);
+    let width = transcript_area.width.min(76);
+    let rect = Rect {
+        x: transcript_area.x.saturating_add(1),
+        y: transcript_area
+            .y
+            .saturating_add(transcript_area.height.saturating_sub(height)),
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+
+    let (preset_label, _) = SCHEDULE_PRESETS[preset_idx % SCHEDULE_PRESETS.len()];
+    let mode_label = SCHEDULE_MODES[mode_idx % SCHEDULE_MODES.len()];
+    let next_preview = match next_cron_preview(cron) {
+        Some(t) => Span::styled(format!("  next: {t}"), Style::default().fg(OK)),
+        None => Span::styled("  invalid cron", Style::default().fg(ERR)),
+    };
+
+    let row = |idx: usize, label: &str, value: String, extra: Option<Span<'static>>| {
+        let active = idx == field;
+        let marker = if active { " ▸ " } else { "   " };
+        let val_style = if active {
+            Style::default().fg(Color::White).bg(BRAND)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        let mut spans = vec![
+            Span::styled(marker, Style::default().fg(BRAND_SOFT)),
+            Span::styled(format!("{label:<10}"), Style::default().fg(MUTED)),
+            Span::styled(format!(" {value} "), val_style),
+        ];
+        if let Some(ex) = extra {
+            spans.push(ex);
+        }
+        Line::from(spans)
+    };
+
+    let lines = vec![
+        Line::from(""),
+        row(0, "Preset", format!("◀ {preset_label} ▶"), None),
+        row(1, "Cron", cron.to_string(), Some(next_preview)),
+        row(2, "Mode", format!("◀ {mode_label} ▶"), None),
+        row(
+            3,
+            "Script",
+            if script.is_empty() {
+                "(optional shell check)".to_string()
+            } else {
+                script.to_string()
+            },
+            None,
+        ),
+        row(
+            4,
+            "Status",
+            if enabled { "◀ Enabled ▶".to_string() } else { "◀ Paused ▶".to_string() },
+            None,
+        ),
+        Line::from(""),
+        Line::from(Span::styled(
+            "   ←/→ change option · Tab next · Enter save · Esc back",
+            Style::default().fg(DIM),
+        )),
+    ];
+
+    let title = format!(" Schedule: {playbook_name} ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BRAND_SOFT))
+        .title(Span::styled(
+            title,
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(Paragraph::new(lines).block(block), rect);

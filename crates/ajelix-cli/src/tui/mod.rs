@@ -8,7 +8,8 @@ use ajelix_desktop_lib::auth::{Account, ModelSummary, PendingSignIn};
 use ajelix_desktop_lib::engine_host::{EngineStreamEvent, SendMessageRequest, ToolResultRequest};
 use ajelix_desktop_lib::error::Result;
 use ajelix_desktop_lib::models::{
-    AgentDefinition, ChatSummary, McpManifest, McpTransport, Playbook, Project, RunState, Skill,
+    AgentDefinition, ChatSummary, McpManifest, McpTransport, Playbook, PlaybookRunRecord,
+    PlaybookSchedule, Project, RunState, Skill,
 };
 use ajelix_desktop_lib::plugins::InstalledPlugin;
 use ajelix_desktop_lib::provider_config::{ProviderView, UpsertProviderRequest};
@@ -109,7 +110,34 @@ pub enum Overlay {
         api_key: String,
     },
     PlaybooksPicker { selected: usize },
+    PlaybookCreate {
+        field: usize, // 0=name, 1=description, 2=prompt
+        name: String,
+        description: String,
+        content: String,
+    },
+    PlaybookSchedule {
+        playbook_id: String,
+        playbook_name: String,
+        preset_idx: usize,
+        field: usize, // 0=preset, 1=cron, 2=mode, 3=script, 4=enabled
+        cron: String,
+        mode_idx: usize, // 0=AI Agent, 1=Hybrid (Script -> AI), 2=Script only
+        script: String,
+        enabled: bool,
+    },
+    PlaybookRuns {
+        playbook_id: String,
+        playbook_name: String,
+        selected: usize,
+    },
     SkillsPicker { selected: usize },
+    SkillCreate {
+        field: usize, // 0=name, 1=description, 2=instructions
+        name: String,
+        description: String,
+        content: String,
+    },
     McpManager { selected: usize },
     McpAdd {
         is_http: bool,
@@ -128,6 +156,23 @@ pub enum Overlay {
         user_code: String,
     },
 }
+
+pub const SCHEDULE_PRESETS: &[(&str, &str)] = &[
+    ("Every 5 min", "*/5 * * * *"),
+    ("Every 15 min", "*/15 * * * *"),
+    ("Hourly", "0 * * * *"),
+    ("Every 6 hours", "0 */6 * * *"),
+    ("Daily 09:00", "0 9 * * *"),
+    ("Weekdays 09:00", "0 9 * * 1-5"),
+    ("Weekly Mon 09:00", "0 9 * * 1"),
+    ("Custom cron", ""),
+];
+
+pub const SCHEDULE_MODES: &[&str] = &[
+    "AI Agent",
+    "Hybrid (Script → AI, 0 tokens when idle)",
+    "Script only",
+];
 
 pub const PROVIDER_PRESETS: &[(&str, &str, &str)] = &[
     ("ollama", "Ollama", "http://localhost:11434/v1"),
@@ -171,6 +216,7 @@ pub struct App {
     pub agents: Vec<AgentDefinition>,
     pub providers: Vec<ProviderView>,
     pub playbooks: Vec<Playbook>,
+    pub playbook_runs: Vec<PlaybookRunRecord>,
     pub skills: Vec<Skill>,
     pub mcp_servers: Vec<McpManifest>,
     pub plugins: Vec<InstalledPlugin>,
@@ -696,6 +742,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         agents,
         providers,
         playbooks,
+        playbook_runs: Vec::new(),
         skills,
         mcp_servers,
         plugins,
@@ -984,6 +1031,38 @@ async fn handle_term_event(
                 Overlay::Login { pasted, .. } => {
                     pasted.push_str(&cleaned);
                 }
+                Overlay::PlaybookCreate {
+                    field,
+                    name,
+                    description,
+                    content,
+                } => match *field {
+                    0 => name.push_str(&cleaned),
+                    1 => description.push_str(&cleaned),
+                    2 => content.push_str(&cleaned),
+                    _ => {}
+                },
+                Overlay::PlaybookSchedule {
+                    field,
+                    cron,
+                    script,
+                    ..
+                } => match *field {
+                    1 => cron.push_str(&cleaned),
+                    3 => script.push_str(&cleaned),
+                    _ => {}
+                },
+                Overlay::SkillCreate {
+                    field,
+                    name,
+                    description,
+                    content,
+                } => match *field {
+                    0 => name.push_str(&cleaned),
+                    1 => description.push_str(&cleaned),
+                    2 => content.push_str(&cleaned),
+                    _ => {}
+                },
                 Overlay::ProviderAdd {
                     field,
                     name,
@@ -1473,7 +1552,7 @@ async fn handle_key(
             return;
         }
         Overlay::PlaybooksPicker { selected } => {
-            let count = app.playbooks.len();
+            let count = app.playbooks.len() + 1; // 0 = "+ New playbook…"
             match key.code {
                 KeyCode::Esc => app.overlay = Overlay::None,
                 KeyCode::Up => {
@@ -1488,26 +1567,79 @@ async fn handle_key(
                         };
                     }
                 }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    app.overlay = Overlay::PlaybookCreate {
+                        field: 0,
+                        name: String::new(),
+                        description: String::new(),
+                        content: String::new(),
+                    };
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    if selected > 0 {
+                        if let Some(pb) = app.playbooks.get(selected - 1).cloned() {
+                            app.overlay = open_schedule_editor(&pb);
+                        }
+                    }
+                }
                 KeyCode::Char('s') | KeyCode::Char('S') => {
-                    if let Some(mut pb) = app.playbooks.get(selected).cloned() {
-                        if let Some(sched) = pb.schedule.as_mut() {
-                            sched.enabled = !sched.enabled;
-                            let next = sched.enabled;
-                            if rt.products.save_playbook(pb.clone()).is_ok() {
-                                app.playbooks = rt.playbooks();
-                                app.set_notice(format!(
-                                    "{} schedule → {}",
-                                    pb.name,
-                                    if next { "on" } else { "off" }
-                                ));
+                    if selected > 0 {
+                        if let Some(mut pb) = app.playbooks.get(selected - 1).cloned() {
+                            if let Some(sched) = pb.schedule.as_mut() {
+                                if sched.cron.trim().is_empty() {
+                                    app.overlay = open_schedule_editor(&pb);
+                                } else {
+                                    sched.enabled = !sched.enabled;
+                                    let next = sched.enabled;
+                                    if rt.products.save_playbook(pb.clone()).is_ok() {
+                                        app.playbooks = rt.playbooks();
+                                        app.set_notice(format!(
+                                            "{} schedule → {}",
+                                            pb.name,
+                                            if next { "on" } else { "off" }
+                                        ));
+                                    }
+                                }
+                            } else {
+                                app.overlay = open_schedule_editor(&pb);
                             }
-                        } else {
-                            app.set_notice("Playbook has no cron schedule configured");
+                        }
+                    }
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    if selected > 0 {
+                        if let Some(pb) = app.playbooks.get(selected - 1).cloned() {
+                            app.playbook_runs =
+                                rt.products.playbook_runs(&pb.id, 30).unwrap_or_default();
+                            app.overlay = Overlay::PlaybookRuns {
+                                playbook_id: pb.id,
+                                playbook_name: pb.name,
+                                selected: 0,
+                            };
+                        }
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    if selected > 0 {
+                        if let Some(pb) = app.playbooks.get(selected - 1).cloned() {
+                            if rt.products.delete_playbook(&pb.id).is_ok() {
+                                app.playbooks = rt.playbooks();
+                                let next_sel = selected.min(app.playbooks.len());
+                                app.overlay = Overlay::PlaybooksPicker { selected: next_sel };
+                                app.set_notice(format!("Deleted playbook {}", pb.name));
+                            }
                         }
                     }
                 }
                 KeyCode::Enter => {
-                    if let Some(pb) = app.playbooks.get(selected).cloned() {
+                    if selected == 0 {
+                        app.overlay = Overlay::PlaybookCreate {
+                            field: 0,
+                            name: String::new(),
+                            description: String::new(),
+                            content: String::new(),
+                        };
+                    } else if let Some(pb) = app.playbooks.get(selected - 1).cloned() {
                         app.overlay = Overlay::None;
                         if !app.is_running {
                             let prompt = if pb.content.trim().is_empty() {
@@ -1527,8 +1659,277 @@ async fn handle_key(
             }
             return;
         }
+        Overlay::PlaybookCreate {
+            mut field,
+            mut name,
+            mut description,
+            mut content,
+        } => {
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::PlaybooksPicker { selected: 0 };
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Down => field = (field + 1) % 3,
+                KeyCode::BackTab | KeyCode::Up => field = if field == 0 { 2 } else { field - 1 },
+                KeyCode::Backspace => match field {
+                    0 => { name.pop(); }
+                    1 => { description.pop(); }
+                    2 => { content.pop(); }
+                    _ => {}
+                },
+                KeyCode::Char(c) if !is_ctrl_only => match field {
+                    0 => name.push(c),
+                    1 => description.push(c),
+                    2 => content.push(c),
+                    _ => {}
+                },
+                KeyCode::Enter => {
+                    let n = name.trim().to_string();
+                    if n.is_empty() {
+                        app.set_notice("Playbook name is required");
+                    } else {
+                        let pb = Playbook {
+                            id: String::new(),
+                            name: n.clone(),
+                            description: description.trim().to_string(),
+                            content: content.trim().to_string(),
+                            tags: Vec::new(),
+                            schedule: None,
+                            created_at: String::new(),
+                            updated_at: String::new(),
+                            extra: Default::default(),
+                        };
+                        match rt.products.save_playbook(pb) {
+                            Ok(_) => {
+                                app.playbooks = rt.playbooks();
+                                app.set_notice(format!("Created playbook {n} (press c to schedule)"));
+                                app.overlay = Overlay::PlaybooksPicker {
+                                    selected: app.playbooks.len(),
+                                };
+                                return;
+                            }
+                            Err(e) => app.set_notice(format!("Error: {e}")),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::PlaybookCreate {
+                field,
+                name,
+                description,
+                content,
+            };
+            return;
+        }
+        Overlay::PlaybookSchedule {
+            playbook_id,
+            playbook_name,
+            mut preset_idx,
+            mut field,
+            mut cron,
+            mut mode_idx,
+            mut script,
+            mut enabled,
+        } => {
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::PlaybooksPicker { selected: 1.min(app.playbooks.len()) };
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Down => field = (field + 1) % 5,
+                KeyCode::BackTab | KeyCode::Up => field = if field == 0 { 4 } else { field - 1 },
+                KeyCode::Left if field == 0 => {
+                    preset_idx = if preset_idx == 0 {
+                        SCHEDULE_PRESETS.len() - 1
+                    } else {
+                        preset_idx - 1
+                    };
+                    let (_, expr) = SCHEDULE_PRESETS[preset_idx];
+                    if !expr.is_empty() {
+                        cron = expr.to_string();
+                    }
+                }
+                KeyCode::Right if field == 0 => {
+                    preset_idx = (preset_idx + 1) % SCHEDULE_PRESETS.len();
+                    let (_, expr) = SCHEDULE_PRESETS[preset_idx];
+                    if !expr.is_empty() {
+                        cron = expr.to_string();
+                    }
+                }
+                KeyCode::Left if field == 2 => {
+                    mode_idx = if mode_idx == 0 {
+                        SCHEDULE_MODES.len() - 1
+                    } else {
+                        mode_idx - 1
+                    };
+                }
+                KeyCode::Right if field == 2 => {
+                    mode_idx = (mode_idx + 1) % SCHEDULE_MODES.len();
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if field == 4 => {
+                    enabled = !enabled;
+                }
+                KeyCode::Backspace => match field {
+                    1 => { cron.pop(); }
+                    3 => { script.pop(); }
+                    _ => {}
+                },
+                KeyCode::Char(c) if !is_ctrl_only => match field {
+                    1 => {
+                        cron.push(c);
+                        preset_idx = SCHEDULE_PRESETS.len() - 1;
+                    }
+                    3 => script.push(c),
+                    _ => {}
+                },
+                KeyCode::Enter => {
+                    let expr = cron.trim().to_string();
+                    if std::str::FromStr::from_str(&expr)
+                        .map(|_: croner::Cron| ())
+                        .is_err()
+                    {
+                        app.set_notice("Invalid 5-field cron expression (e.g. 0 * * * *)");
+                    } else if let Some(mut pb) = app
+                        .playbooks
+                        .iter()
+                        .find(|p| p.id == playbook_id)
+                        .cloned()
+                    {
+                        let (mode, escalate_to_ai) = match mode_idx {
+                            1 => ("script".to_string(), true),
+                            2 => ("script".to_string(), false),
+                            _ => ("agent".to_string(), false),
+                        };
+                        let prev = pb.schedule.clone();
+                        pb.schedule = Some(PlaybookSchedule {
+                            enabled,
+                            cron: expr.clone(),
+                            mode,
+                            script_command: if script.trim().is_empty() {
+                                None
+                            } else {
+                                Some(script.trim().to_string())
+                            },
+                            escalate_to_ai,
+                            project_id: Some(app.project.id.clone()),
+                            agent_id: app.active_agent_id.clone(),
+                            model: app.active_model.clone(),
+                            notify_policy: prev
+                                .as_ref()
+                                .map(|s| s.notify_policy.clone())
+                                .unwrap_or_else(|| "on_significant".to_string()),
+                            run_on_missed: prev.as_ref().map(|s| s.run_on_missed).unwrap_or(true),
+                            last_run_at: prev.as_ref().and_then(|s| s.last_run_at.clone()),
+                            last_status: prev.as_ref().and_then(|s| s.last_status.clone()),
+                        });
+                        match rt.products.save_playbook(pb) {
+                            Ok(_) => {
+                                app.playbooks = rt.playbooks();
+                                let next_hint = next_cron_preview(&expr)
+                                    .map(|s| format!(" · next {s}"))
+                                    .unwrap_or_default();
+                                app.set_notice(format!(
+                                    "Scheduled {} ({expr}){next_hint} — run `ajelix daemon -y` for 24/7 background runs",
+                                    playbook_name
+                                ));
+                                app.overlay = Overlay::PlaybooksPicker {
+                                    selected: 1.min(app.playbooks.len()),
+                                };
+                                return;
+                            }
+                            Err(e) => app.set_notice(format!("Error: {e}")),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::PlaybookSchedule {
+                playbook_id,
+                playbook_name,
+                preset_idx,
+                field,
+                cron,
+                mode_idx,
+                script,
+                enabled,
+            };
+            return;
+        }
+        Overlay::PlaybookRuns {
+            playbook_id,
+            playbook_name,
+            selected,
+        } => {
+            let count = app.playbook_runs.len();
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::PlaybooksPicker {
+                        selected: 1.min(app.playbooks.len()),
+                    };
+                }
+                KeyCode::Up => {
+                    app.overlay = Overlay::PlaybookRuns {
+                        playbook_id,
+                        playbook_name,
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        app.overlay = Overlay::PlaybookRuns {
+                            playbook_id,
+                            playbook_name,
+                            selected: (selected + 1).min(count - 1),
+                        };
+                    }
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') => {
+                    if rt.products.clear_playbook_runs(&playbook_id).is_ok() {
+                        app.playbook_runs.clear();
+                        app.set_notice(format!("Cleared run history for {playbook_name}"));
+                        app.overlay = Overlay::PlaybookRuns {
+                            playbook_id,
+                            playbook_name,
+                            selected: 0,
+                        };
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(run) = app.playbook_runs.get(selected).cloned() {
+                        app.overlay = Overlay::None;
+                        let body = run
+                            .error
+                            .or(run.output)
+                            .unwrap_or_else(|| run.summary.clone());
+                        app.items.push(TranscriptItem::Tool {
+                            call_id: format!("pbrun-{}", run.id),
+                            name: format!("playbook · {}", run.playbook_name),
+                            summary: format!(
+                                "{} · {:.1}s · {}",
+                                run.status,
+                                (run.duration_ms as f32) / 1000.0,
+                                run.started_at.chars().take(16).collect::<String>()
+                            ),
+                            output: body,
+                            added: None,
+                            removed: None,
+                            started_at: Instant::now(),
+                            duration_ms: Some(run.duration_ms),
+                            running: false,
+                            is_error: run.status != "succeeded",
+                        });
+                        app.expand_tools = true;
+                        app.scroll_from_bottom = 0;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         Overlay::SkillsPicker { selected } => {
-            let count = app.skills.len();
+            let count = app.skills.len() + 1; // 0 = "+ New skill…"
             match key.code {
                 KeyCode::Esc => app.overlay = Overlay::None,
                 KeyCode::Up => {
@@ -1543,22 +1944,51 @@ async fn handle_key(
                         };
                     }
                 }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    app.overlay = Overlay::SkillCreate {
+                        field: 0,
+                        name: String::new(),
+                        description: String::new(),
+                        content: String::new(),
+                    };
+                }
                 KeyCode::Char(' ') => {
-                    if let Some(mut sk) = app.skills.get(selected).cloned() {
-                        sk.enabled = !sk.enabled;
-                        let next = sk.enabled;
-                        if rt.products.save_skill(sk.clone()).is_ok() {
-                            app.skills = rt.products.skills().unwrap_or_default();
-                            app.set_notice(format!(
-                                "Skill {} → {}",
-                                sk.name,
-                                if next { "on" } else { "off" }
-                            ));
+                    if selected > 0 {
+                        if let Some(mut sk) = app.skills.get(selected - 1).cloned() {
+                            sk.enabled = !sk.enabled;
+                            let next = sk.enabled;
+                            if rt.products.save_skill(sk.clone()).is_ok() {
+                                app.skills = rt.products.skills().unwrap_or_default();
+                                app.set_notice(format!(
+                                    "Skill {} → {}",
+                                    sk.name,
+                                    if next { "on" } else { "off" }
+                                ));
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    if selected > 0 {
+                        if let Some(sk) = app.skills.get(selected - 1).cloned() {
+                            if rt.products.delete_skill(&sk.id).is_ok() {
+                                app.skills = rt.products.skills().unwrap_or_default();
+                                let next_sel = selected.min(app.skills.len());
+                                app.overlay = Overlay::SkillsPicker { selected: next_sel };
+                                app.set_notice(format!("Deleted skill {}", sk.name));
+                            }
                         }
                     }
                 }
                 KeyCode::Enter => {
-                    if let Some(sk) = app.skills.get(selected).cloned() {
+                    if selected == 0 {
+                        app.overlay = Overlay::SkillCreate {
+                            field: 0,
+                            name: String::new(),
+                            description: String::new(),
+                            content: String::new(),
+                        };
+                    } else if let Some(sk) = app.skills.get(selected - 1).cloned() {
                         app.overlay = Overlay::None;
                         let prefix = format!("Use skill '{}': ", sk.name);
                         app.input.insert_str(0, &prefix);
@@ -1569,6 +1999,69 @@ async fn handle_key(
                 }
                 _ => {}
             }
+            return;
+        }
+        Overlay::SkillCreate {
+            mut field,
+            mut name,
+            mut description,
+            mut content,
+        } => {
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::SkillsPicker { selected: 0 };
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Down => field = (field + 1) % 3,
+                KeyCode::BackTab | KeyCode::Up => field = if field == 0 { 2 } else { field - 1 },
+                KeyCode::Backspace => match field {
+                    0 => { name.pop(); }
+                    1 => { description.pop(); }
+                    2 => { content.pop(); }
+                    _ => {}
+                },
+                KeyCode::Char(c) if !is_ctrl_only => match field {
+                    0 => name.push(c),
+                    1 => description.push(c),
+                    2 => content.push(c),
+                    _ => {}
+                },
+                KeyCode::Enter => {
+                    let n = name.trim().to_string();
+                    if n.is_empty() {
+                        app.set_notice("Skill name is required");
+                    } else {
+                        let sk = Skill {
+                            id: String::new(),
+                            name: n.clone(),
+                            description: description.trim().to_string(),
+                            content: content.trim().to_string(),
+                            enabled: true,
+                            created_at: String::new(),
+                            updated_at: String::new(),
+                            extra: Default::default(),
+                        };
+                        match rt.products.save_skill(sk) {
+                            Ok(_) => {
+                                app.skills = rt.products.skills().unwrap_or_default();
+                                app.set_notice(format!("Created skill {n}"));
+                                app.overlay = Overlay::SkillsPicker {
+                                    selected: app.skills.len(),
+                                };
+                                return;
+                            }
+                            Err(e) => app.set_notice(format!("Error: {e}")),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::SkillCreate {
+                field,
+                name,
+                description,
+                content,
+            };
             return;
         }
         Overlay::McpManager { selected } => {
@@ -2508,6 +3001,48 @@ async fn complete_tui_login(
             });
             app.set_notice("Sign-in failed");
         }
+    }
+}
+
+pub fn next_cron_preview(expr: &str) -> Option<String> {
+    let cron: croner::Cron = expr.trim().parse().ok()?;
+    let next = cron.find_next_occurrence(&chrono::Local::now(), false).ok()?;
+    Some(next.format("%Y-%m-%d %H:%M").to_string())
+}
+
+fn open_schedule_editor(pb: &Playbook) -> Overlay {
+    let (cron, mode_idx, script, enabled) = if let Some(s) = &pb.schedule {
+        let m_idx = if s.mode.eq_ignore_ascii_case("script") {
+            if s.escalate_to_ai { 1 } else { 2 }
+        } else {
+            0
+        };
+        (
+            if s.cron.trim().is_empty() {
+                "0 * * * *".to_string()
+            } else {
+                s.cron.clone()
+            },
+            m_idx,
+            s.script_command.clone().unwrap_or_default(),
+            s.enabled,
+        )
+    } else {
+        ("0 * * * *".to_string(), 0, String::new(), true)
+    };
+    let preset_idx = SCHEDULE_PRESETS
+        .iter()
+        .position(|(_, e)| !e.is_empty() && *e == cron.trim())
+        .unwrap_or(SCHEDULE_PRESETS.len() - 1);
+    Overlay::PlaybookSchedule {
+        playbook_id: pb.id.clone(),
+        playbook_name: pb.name.clone(),
+        preset_idx,
+        field: 0,
+        cron,
+        mode_idx,
+        script,
+        enabled,
     }
 }
 
