@@ -48,7 +48,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let has_active_todos = !app.todos.is_empty()
         && app.todos.iter().any(|t| t.status != "completed");
     let dock_height = if let Some(q) = &app.pending_question {
-        (q.options.len().clamp(1, 6) as u16) + 3
+        (q.options.len().clamp(1, 6) as u16) + 2
     } else if app.pending_approval.is_some() {
         3
     } else if has_active_todos {
@@ -476,12 +476,9 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                             && app.is_running
                             && orig_idx + 1 == raw_len
                         {
-                            format!("  {breathe}  thinking (Ctrl+T to collapse)")
+                            format!("  {breathe}  Thinking")
                         } else {
-                            format!(
-                                "  ◊ thought · {} chars (Ctrl+T to collapse)",
-                                reasoning.chars().count()
-                            )
+                            "  ◊ Thought".to_string()
                         };
                         let (clipped_hdr, _) = clip_str_to_width(&header, content_width);
                         lines.push(Line::from(Span::styled(
@@ -640,7 +637,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 tool_count,
                 added,
                 removed,
-                had_reasoning,
+                ..
             } => {
                 let mut spans = vec![
                     Span::styled("  ▪ ", Style::default().fg(BRAND_SOFT)),
@@ -664,12 +661,6 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                     if *removed > 0 {
                         spans.push(Span::styled(format!("-{removed}"), Style::default().fg(ERR)));
                     }
-                }
-                if *had_reasoning && !app.expand_reasoning {
-                    spans.push(Span::styled(
-                        " · Ctrl+T thought",
-                        Style::default().fg(DIM),
-                    ));
                 }
                 lines.push(Line::from(spans));
                 push_blank_once(&mut lines);
@@ -868,7 +859,7 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
             salutation.to_string()
         }
     } else {
-        format!("{salutation}, builder")
+        salutation.to_string()
     };
 
     let workspace_line = if let Some(b) = &app.git_branch {
@@ -876,7 +867,7 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
     } else {
         app.project.name.clone()
     };
-    let model_line = format!("{} · {}", app.active_model_label(), app.active_agent_name);
+    let model_line = app.active_model_label();
     let account_line = if app.signed_in {
         if !app.billing_badge.is_empty() {
             app.billing_badge.clone()
@@ -884,14 +875,14 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
             app.account_label.clone()
         }
     } else {
-        "Type /login to sign in · /providers for local models".to_string()
+        "/login".to_string()
     };
 
-    // Balanced 10-row AjelixCode Brand Lockup: 20-band TrueColor Ajelix Delta Mark + Editorial Grid
+    // Calm, centered 10-row Ajelix Brand Lockup — zero cheat-sheet clutter
     let hero_rows = LOGO_ROWS as u16;
-    if inner.width >= 68 && inner.height >= hero_rows + 2 {
+    if inner.width >= 60 && inner.height >= hero_rows + 2 {
         let vpad = inner.height.saturating_sub(hero_rows) / 2;
-        let lockup_w = inner.width.min(88);
+        let lockup_w = inner.width.min(68);
         let hpad = (inner.width.saturating_sub(lockup_w)) / 2;
         let stage = Rect {
             x: inner.x + hpad,
@@ -903,65 +894,45 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Length((LOGO_W + 5) as u16),
-                Constraint::Min(40),
+                Constraint::Min(30),
             ])
             .split(stage);
 
-        let dual_cmd =
-            |c1: &'static str, d1: &'static str, c2: &'static str, d2: &'static str| -> Line<'static> {
-                Line::from(vec![
-                    Span::styled(format!("{c1:<11}"), Style::default().fg(BRAND_SOFT)),
-                    Span::styled(format!("{d1:<19}"), Style::default().fg(DIM)),
-                    Span::styled(format!("{c2:<10}"), Style::default().fg(BRAND_SOFT)),
-                    Span::styled(d2, Style::default().fg(DIM)),
-                ])
-            };
-
-        let right_w = cols[1].width as usize;
-        let (clipped_path, _) = clip_str_to_width(&app.project.path, right_w.saturating_sub(1));
-        let rule_w = right_w.min(54);
-
         let mut ws_spans = vec![Span::styled(app.project.name.clone(), Style::default().fg(MUTED))];
         if let Some(b) = &app.git_branch {
-            ws_spans.push(Span::styled(" · ", Style::default().fg(DIM)));
+            ws_spans.push(Span::styled(" · ", Style::default().fg(HAIRLINE)));
             ws_spans.push(Span::styled(b.clone(), Style::default().fg(BRAND_SOFT)));
         }
-        ws_spans.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
-        ws_spans.push(Span::styled(model_line.clone(), Style::default().fg(MUTED)));
+
+        let mut meta_spans = vec![Span::styled(model_line.clone(), Style::default().fg(DIM))];
+        if !account_line.is_empty() {
+            meta_spans.push(Span::styled(" · ", Style::default().fg(HAIRLINE)));
+            meta_spans.push(Span::styled(account_line, Style::default().fg(DIM)));
+        }
 
         let right_lines = vec![
+            Line::from(""),
+            Line::from(""),
             Line::from(vec![
                 Span::styled(
                     "ajelix ",
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(UI_TEXT).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     " CODE ",
                     Style::default()
-                        .fg(BRAND_SOFT)
+                        .fg(INLINE_CODE_FG)
                         .bg(BRAND_TINT)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!("  v{}", env!("CARGO_PKG_VERSION")),
-                    Style::default().fg(DIM),
-                ),
             ]),
+            Line::from(""),
             Line::from(Span::styled(
                 greeting,
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                Style::default().fg(UI_TEXT).add_modifier(Modifier::BOLD),
             )),
             Line::from(ws_spans),
-            Line::from(Span::styled(account_line, Style::default().fg(DIM))),
-            Line::from(Span::styled(
-                "─".repeat(rule_w),
-                Style::default().fg(HAIRLINE),
-            )),
-            dual_cmd("@file", "attach files", "/model", "switch model"),
-            dual_cmd("/playbooks", "scheduled tasks", "Ctrl+F", "search chats"),
-            dual_cmd("/worktree", "parallel branches", "/skills", "reusable skills"),
-            dual_cmd("/hooks", "auto-run checks", "Alt+V", "paste image"),
-            Line::from(Span::styled(clipped_path, Style::default().fg(DIM))),
+            Line::from(meta_spans),
         ];
 
         f.render_widget(
@@ -973,20 +944,23 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
     }
 
     // Compact fallback for narrow split panes
-    let top_pad = inner.height.saturating_sub(12) / 3;
+    let top_pad = inner.height.saturating_sub(7) / 2;
     let mut lines = Vec::new();
     for _ in 0..top_pad {
         lines.push(Line::from(""));
     }
     let side_info: [Vec<Span<'static>>; 5] = [
+        vec![
+            Span::styled("ajelix ", Style::default().fg(UI_TEXT).add_modifier(Modifier::BOLD)),
+            Span::styled(" CODE ", Style::default().fg(INLINE_CODE_FG).bg(BRAND_TINT).add_modifier(Modifier::BOLD)),
+        ],
         vec![Span::styled(
             greeting,
-            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            Style::default().fg(UI_TEXT).add_modifier(Modifier::BOLD),
         )],
         vec![Span::styled(workspace_line, Style::default().fg(MUTED))],
-        vec![Span::styled(model_line, Style::default().fg(BRAND_SOFT))],
+        vec![Span::styled(model_line, Style::default().fg(DIM))],
         vec![Span::styled(account_line, Style::default().fg(DIM))],
-        vec![Span::styled(app.project.path.clone(), Style::default().fg(DIM))],
     ];
     for (idx, (art, color)) in AJELIX_LOGO.iter().enumerate() {
         let mut row = vec![
@@ -999,18 +973,6 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
         }
         lines.push(Line::from(row));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled(" @file ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
-        Span::styled(" attach  ", Style::default().fg(DIM)),
-        Span::styled(" /playbooks ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
-        Span::styled(" automate  ", Style::default().fg(DIM)),
-        Span::styled(" /skills ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
-        Span::styled(" extend  ", Style::default().fg(DIM)),
-        Span::styled(" /settings ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
-        Span::styled(" config", Style::default().fg(DIM)),
-    ]));
 
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
@@ -1524,10 +1486,8 @@ fn render_markdown_lines(
             let lang = trimmed.trim_start_matches('`').trim();
             if in_code {
                 let label = if lang.is_empty() { "code" } else { lang };
-                let (clipped_lang, lw) = clip_str_to_width(label, card_inner_w.saturating_sub(14).max(6));
-                let hint = "/copy code";
-                let hint_w = hint.len();
-                let mid_pad = card_w.saturating_sub(2 + lw + hint_w + 2);
+                let (clipped_lang, lw) = clip_str_to_width(label, card_inner_w.max(6));
+                let tail_pad = card_w.saturating_sub(2 + lw);
                 out.push(Line::from(vec![
                     Span::raw("  "),
                     Span::styled(
@@ -1537,8 +1497,7 @@ fn render_markdown_lines(
                             .bg(USER_BG)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(" ".repeat(mid_pad), Style::default().bg(USER_BG)),
-                    Span::styled(format!("{hint}  "), Style::default().fg(DIM).bg(USER_BG)),
+                    Span::styled(" ".repeat(tail_pad), Style::default().bg(USER_BG)),
                 ]));
             } else {
                 out.push(Line::from(vec![
@@ -1746,10 +1705,6 @@ fn draw_question(f: &mut Frame, app: &App, area: Rect) {
         }
         lines.push(Line::from(row));
     }
-    lines.push(Line::from(Span::styled(
-        "    ↑/↓ choose · Enter submit · Esc cancel",
-        Style::default().fg(DIM),
-    )));
     f.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -1842,7 +1797,6 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
         .border_type(BorderType::Rounded)
         .style(Style::default().bg(CODE_BG))
         .border_style(Style::default().fg(border_color));
-    let line_count = app.input.lines().count();
     if !app.pending_attachments.is_empty() {
         let names: Vec<&str> = app
             .pending_attachments
@@ -1857,21 +1811,8 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
         };
         block = block.title_top(
             Line::from(Span::styled(
-                format!(" + {}{extra} (Alt+X clear) ", names.join(", ")),
+                format!(" + {}{extra} ", names.join(", ")),
                 Style::default().fg(BRAND_SOFT),
-            ))
-            .alignment(Alignment::Left),
-        );
-    } else if app.mode == "plan" {
-        block = block.title_top(
-            Line::from(Span::styled(" plan · read-only ", Style::default().fg(WARN)))
-                .alignment(Alignment::Left),
-        );
-    } else if line_count > 1 {
-        block = block.title_top(
-            Line::from(Span::styled(
-                format!(" {line_count} lines "),
-                Style::default().fg(DIM),
             ))
             .alignment(Alignment::Left),
         );
@@ -1879,7 +1820,7 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
     if app.scroll_from_bottom > 0 {
         block = block.title_top(
             Line::from(Span::styled(
-                format!(" ↑ -{} lines · End for live ", app.scroll_from_bottom),
+                format!(" ↑ {} ", app.scroll_from_bottom),
                 Style::default().fg(BRAND_SOFT),
             ))
             .alignment(Alignment::Right),
@@ -1908,9 +1849,9 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
 
     if app.input.is_empty() {
         let placeholder = if app.is_running {
-            "Type to steer mid-run, or press Esc to stop"
+            "Add a follow-up…"
         } else {
-            "Ask anything, @file to reference, or / for commands"
+            "Ask anything…"
         };
         f.render_widget(
             Paragraph::new(Span::styled(
@@ -2000,7 +1941,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(HAIRLINE),
         ));
         left.push(Span::styled(
-            format!(" {pct}% ctx"),
+            format!(" {pct}%"),
             Style::default().fg(txt_color),
         ));
     }
@@ -2011,17 +1952,13 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     }
     f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
 
-    let hint = if app.scroll_from_bottom > 0 {
-        "↑/↓ scroll · End jump to live"
-    } else if app.is_running {
-        "Esc stop · Ctrl+T thought · Ctrl+O tools"
-    } else {
-        "Shift+Tab mode · / commands · Ctrl+F search"
-    };
-    f.render_widget(
-        Paragraph::new(Span::styled(hint, Style::default().fg(DIM))).alignment(Alignment::Right),
-        cols[1],
-    );
+    if app.is_running {
+        f.render_widget(
+            Paragraph::new(Span::styled("Esc stop", Style::default().fg(DIM)))
+                .alignment(Alignment::Right),
+            cols[1],
+        );
+    }
 }
 
 fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
@@ -2035,7 +1972,7 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             at_char_idx,
             selected,
         } => (
-            " Files (@) ",
+            " Files ",
             app.filtered_workspace_files(*at_char_idx)
                 .into_iter()
                 .map(|p| (p, String::new()))
@@ -2043,32 +1980,25 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             *selected,
         ),
         Overlay::ModelPicker { selected } => (
-            " Model ",
+            " Models ",
             app.models
                 .iter()
                 .map(|m| {
                     let label = m.name.clone().unwrap_or_else(|| m.id.clone());
-                    (label, m.id.clone())
+                    (label, String::new())
                 })
                 .collect(),
             *selected,
         ),
         Overlay::AgentPicker { selected } => {
             let mut list = vec![
-                (
-                    "+ New agent…".to_string(),
-                    "Create a custom agent with its own prompt & model".to_string(),
-                ),
-                ("General".to_string(), "Default built-in agent".to_string()),
+                ("+ New agent…".to_string(), String::new()),
+                ("General".to_string(), String::new()),
             ];
             for a in &app.agents {
                 list.push((a.name.clone(), a.description.clone()));
             }
-            (
-                " Agents  (Enter select · e edit · n new · d delete · Esc close) ",
-                list,
-                *selected,
-            )
+            (" Agents ", list, *selected)
         }
         Overlay::AgentEdit {
             editing_id,
@@ -2143,22 +2073,12 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             return;
         }
         Overlay::ProviderManager { selected } => {
-            let mut list = vec![(
-                "+ Add provider…".to_string(),
-                "Ollama, LM Studio, vLLM, Custom".to_string(),
-            )];
+            let mut list = vec![("+ Add provider…".to_string(), String::new())];
             for p in &app.providers {
                 let st = if p.enabled { "on" } else { "off" };
-                list.push((
-                    p.name.clone(),
-                    format!("{} · {} [{}]", p.preset, p.base_url, st),
-                ));
+                list.push((p.name.clone(), format!("{} · {st}", p.base_url)));
             }
-            (
-                " Providers  (Enter toggle · t test · d remove · Esc close) ",
-                list,
-                *selected,
-            )
+            (" Providers ", list, *selected)
         }
         Overlay::ProviderAdd {
             preset_idx,
@@ -2171,34 +2091,22 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             return;
         }
         Overlay::PlaybooksPicker { selected } => {
-            let mut list = vec![(
-                "+ New playbook…".to_string(),
-                "Create a reusable prompt or scheduled job".to_string(),
-            )];
+            let mut list = vec![("+ New playbook…".to_string(), String::new())];
             for p in &app.playbooks {
                 let sched = match p.schedule.as_ref() {
                     Some(s) if !s.cron.trim().is_empty() => {
-                        let st = if s.enabled { "on" } else { "off" };
-                        let last = s
-                            .last_status
-                            .as_deref()
-                            .map(|st| format!(" · {st}"))
-                            .unwrap_or_default();
                         let marker = if s.enabled { "●" } else { "◦" };
-                        format!("{marker} {} [{st}]{last}", s.cron)
+                        format!("{marker} {}", s.cron)
                     }
-                    _ => "manual".to_string(),
+                    _ => String::new(),
                 };
                 list.push((p.name.clone(), sched));
             }
-            let daemon_tag = if app.daemon_service_active {
-                "Background: ON"
+            let title_owned = if app.daemon_service_active {
+                " Playbooks · Background on ".to_string()
             } else {
-                "Background: OFF"
+                " Playbooks ".to_string()
             };
-            let title_owned = format!(
-                " Playbooks [{daemon_tag}]  (Enter run · c schedule · b background · r history · d delete) "
-            );
             draw_list_overlay(f, transcript_area, &title_owned, list, *selected);
             return;
         }
@@ -2214,9 +2122,8 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 " New Playbook ",
                 *field,
                 ("Name", name),
-                ("Desc", description),
+                ("Summary", description),
                 ("Prompt", content),
-                "Tab next field · Enter save · Esc back",
             );
             return;
         }
@@ -2255,48 +2162,32 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                     let glyph = if r.status == "succeeded" { "●" } else { "×" };
                     let ts: String = r.started_at.chars().take(16).collect();
                     let dur = format!("{:.1}s", (r.duration_ms as f32) / 1000.0);
-                    (
-                        format!("{glyph} {ts}"),
-                        format!("{dur} · {} · {}", r.mode, r.summary),
-                    )
+                    (format!("{glyph} {ts}"), format!("{dur} · {}", r.summary))
                 })
                 .collect();
-            let title_owned = format!(
-                " Runs: {playbook_name}  (Enter inspect · x clear · Esc back) "
-            );
+            let title_owned = format!(" {playbook_name} ");
             draw_list_overlay(f, transcript_area, &title_owned, list, *selected);
             return;
         }
         Overlay::SkillsPicker { selected } => {
             let mut list = vec![
-                (
-                    "+ New skill…".to_string(),
-                    "Add reusable instructions for the agent".to_string(),
-                ),
-                (
-                    "+ Import from GitHub URL…".to_string(),
-                    "Paste any github.com repo, folder, or SKILL.md URL".to_string(),
-                ),
+                ("+ New skill…".to_string(), String::new()),
+                ("+ Import from GitHub…".to_string(), String::new()),
             ];
             for s in &app.skills {
                 let st = if s.enabled { "on" } else { "off" };
-                list.push((s.name.clone(), format!("{} [{st}]", s.description)));
+                list.push((s.name.clone(), st.to_string()));
             }
-            (
-                " Skills  (Enter use · Space toggle · g GitHub · n new · d delete) ",
-                list,
-                *selected,
-            )
+            (" Skills ", list, *selected)
         }
         Overlay::SkillImportGitHub { field, url, name } => {
             draw_two_field_form(
                 f,
                 transcript_area,
-                " Import Skill from GitHub ",
+                " Import Skill ",
                 *field,
-                ("URL", url, "https://github.com/owner/repo/tree/main/skills/..."),
-                ("Name", name, "(optional — auto-detected from URL)"),
-                "Tab next field · Enter import · Esc back",
+                ("GitHub URL", url, "https://github.com/..."),
+                ("Name", name, ""),
             );
             return;
         }
@@ -2312,29 +2203,25 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 " New Skill ",
                 *field,
                 ("Name", name),
-                ("Desc", description),
-                ("Rules", content),
-                "Tab next field · Enter save · Esc back",
+                ("Summary", description),
+                ("Prompt", content),
             );
             return;
         }
         Overlay::McpManager { selected } => {
-            let mut list = vec![(
-                "+ Add MCP server…".to_string(),
-                "Streamable HTTP or Stdio command".to_string(),
-            )];
+            let mut list = vec![("+ Add server…".to_string(), String::new())];
             for m in &app.mcp_servers {
                 let detail = match m.transport {
                     ajelix_desktop_lib::models::McpTransport::StreamableHttp => {
-                        format!("http · {}", m.url.as_deref().unwrap_or(""))
+                        m.url.clone().unwrap_or_default()
                     }
                     ajelix_desktop_lib::models::McpTransport::Stdio => {
-                        format!("stdio · {}", m.command.as_deref().unwrap_or(""))
+                        m.command.clone().unwrap_or_default()
                     }
                 };
                 list.push((m.name.clone(), detail));
             }
-            (" MCP Servers  (Enter add · d remove · Esc close) ", list, *selected)
+            (" MCP ", list, *selected)
         }
         Overlay::McpAdd {
             is_http,
@@ -2347,22 +2234,12 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             return;
         }
         Overlay::PluginsManager { selected } => {
-            let mut list = vec![(
-                "+ Browse plugin catalog…".to_string(),
-                "Install official Ajelix plugins in 1 click".to_string(),
-            )];
+            let mut list = vec![("+ Browse catalog…".to_string(), String::new())];
             for p in &app.plugins {
                 let st = if p.enabled { "on" } else { "off" };
-                list.push((
-                    p.name.clone(),
-                    format!("v{} · {} skill(s) [{}]", p.version, p.skill_ids.len(), st),
-                ));
+                list.push((p.name.clone(), format!("v{} · {st}", p.version)));
             }
-            (
-                " Plugins  (Enter/Space toggle · c catalog · d uninstall · Esc close) ",
-                list,
-                *selected,
-            )
+            (" Plugins ", list, *selected)
         }
         Overlay::PluginCatalog { selected } => {
             let list: Vec<(String, String)> = app
@@ -2370,35 +2247,27 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 .iter()
                 .map(|c| {
                     let installed = app.plugins.iter().any(|p| p.name == c.name);
-                    let badge = if installed { " [installed]" } else { "" };
-                    (c.name.clone(), format!("{}{badge}", c.description))
+                    let badge = if installed { "installed" } else { "" };
+                    (c.name.clone(), badge.to_string())
                 })
                 .collect();
-            (
-                " Plugin Catalog  (Enter install · Esc back) ",
-                list,
-                *selected,
-            )
+            (" Catalog ", list, *selected)
         }
         Overlay::HooksManager { selected } => {
-            let mut list = vec![(
-                "+ Add hook rule…".to_string(),
-                "Auto-format on edit, guard bash, or require tests on stop".to_string(),
-            )];
+            let mut list = vec![("+ Add check…".to_string(), String::new())];
             for (phase, _, rule) in app.flattened_hooks() {
-                list.push((
-                    format!("[{phase}] {}", rule.matcher),
-                    rule.command,
-                ));
+                let label = match phase {
+                    "PreToolUse" => "Before",
+                    "PostToolUse" => "After",
+                    _ => "Finish",
+                };
+                list.push((format!("{label} · {}", rule.matcher), rule.command));
             }
-            let trust_tag = if app.hooks_trusted {
-                "Active: ON"
+            let title_owned = if app.hooks_trusted {
+                " Hooks · Active ".to_string()
             } else {
-                "Active: OFF"
+                " Hooks ".to_string()
             };
-            let title_owned = format!(
-                " Hooks [{trust_tag}]  (Enter add · t toggle · d delete · Esc close) "
-            );
             draw_list_overlay(f, transcript_area, &title_owned, list, *selected);
             return;
         }
@@ -2412,47 +2281,35 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             draw_three_field_form(
                 f,
                 transcript_area,
-                " Add Lifecycle Hook (.ajelix/hooks.json) ",
+                " Add Check ",
                 *field,
-                ("Event", &ev_label),
-                ("Matcher", matcher),
+                ("When", &ev_label),
+                ("Filter", matcher),
                 ("Command", command),
-                "←/→ event · Tab next · Enter save & trust · Esc back",
             );
             return;
         }
         Overlay::WorktreeManager { selected } => {
-            let mut list = vec![(
-                "+ New isolated worktree…".to_string(),
-                "Create branch ajelix/<name> for parallel collision-free runs".to_string(),
-            )];
+            let mut list = vec![("+ New branch…".to_string(), String::new())];
             for wt in &app.worktrees {
                 let marker = if wt.is_current { "● " } else { "  " };
-                list.push((
-                    format!("{marker}{}", wt.branch),
-                    format!("{} · {}", wt.head_short, wt.path.display()),
-                ));
+                list.push((format!("{marker}{}", wt.branch), wt.head_short.clone()));
             }
-            (
-                " Git Worktrees  (Enter switch · n new · d remove · Esc close) ",
-                list,
-                *selected,
-            )
+            (" Branches ", list, *selected)
         }
         Overlay::WorktreeCreate { name } => {
             let preview = if name.trim().is_empty() {
-                "(e.g. feat-auth → branch ajelix/feat-auth)".to_string()
+                String::new()
             } else {
-                format!("branch ajelix/{}", name.trim())
+                format!("ajelix/{}", name.trim())
             };
             draw_two_field_form(
                 f,
                 transcript_area,
-                " New Isolated Git Worktree ",
+                " New Branch ",
                 0,
-                ("Name", name, "feat-auth"),
+                ("Name", name, ""),
                 ("Branch", &preview, ""),
-                "Type slug · Enter create & switch · Esc back",
             );
             return;
         }
@@ -2479,9 +2336,9 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 })
                 .collect();
             let title_owned = if query.is_empty() {
-                " Conversations  (type to search · Enter open · Esc close) ".to_string()
+                " Conversations ".to_string()
             } else {
-                format!(" Search: \"{query}\"  (Enter open · Backspace edit · Esc) ")
+                format!(" {query} ")
             };
             draw_list_overlay(f, transcript_area, &title_owned, list, *selected);
             return;
@@ -2612,8 +2469,8 @@ fn draw_provider_add_overlay(
     url: &str,
     api_key: &str,
 ) {
-    let height = 9u16.min(transcript_area.height);
-    let width = transcript_area.width.min(68);
+    let height = 7u16.min(transcript_area.height);
+    let width = transcript_area.width.min(64);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -2625,11 +2482,10 @@ fn draw_provider_add_overlay(
     f.render_widget(Clear, rect);
 
     let (_, preset_label, _) = PROVIDER_PRESETS[preset_idx % PROVIDER_PRESETS.len()];
-    let masked_key = if api_key.is_empty() {
-        "(optional)".to_string()
-    } else {
-        "•".repeat(api_key.chars().count().min(24))
-    };
+    let masked_key = "••••••••"
+        .chars()
+        .take(api_key.chars().count().min(20))
+        .collect::<String>();
 
     let row = |idx: usize, label: &str, value: String| {
         let active = idx == field;
@@ -2637,7 +2493,7 @@ fn draw_provider_add_overlay(
         let val_style = if active {
             Style::default().fg(Color::White).bg(BRAND)
         } else {
-            Style::default()
+            Style::default().fg(TEXT)
         };
         Line::from(vec![
             Span::styled(marker, Style::default().fg(BRAND_SOFT)),
@@ -2650,13 +2506,8 @@ fn draw_provider_add_overlay(
         Line::from(""),
         row(0, "Preset", format!("‹ {preset_label} ›")),
         row(1, "Name", name.to_string()),
-        row(2, "Base URL", url.to_string()),
-        row(3, "API Key", masked_key),
-        Line::from(""),
-        Line::from(Span::styled(
-            "   ←/→ preset · Tab next field · Enter save · Esc back",
-            Style::default().fg(DIM),
-        )),
+        row(2, "URL", url.to_string()),
+        row(3, "Key", masked_key),
     ];
 
     let block = Block::default()
@@ -2665,7 +2516,7 @@ fn draw_provider_add_overlay(
         .style(Style::default().bg(CODE_BG))
         .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
-            " Add Provider ",
+            " New Provider ",
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(Paragraph::new(lines).block(block), rect);
@@ -2680,8 +2531,8 @@ fn draw_mcp_add_overlay(
     target: &str,
     auth_token: &str,
 ) {
-    let height = (if is_http { 9u16 } else { 8u16 }).min(transcript_area.height);
-    let width = transcript_area.width.min(72);
+    let height = (if is_http { 7u16 } else { 6u16 }).min(transcript_area.height);
+    let width = transcript_area.width.min(68);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -2692,7 +2543,7 @@ fn draw_mcp_add_overlay(
     };
     f.render_widget(Clear, rect);
 
-    let transport_label = if is_http { "Streamable HTTP" } else { "Stdio command" };
+    let transport_label = if is_http { "HTTP" } else { "Command" };
     let target_label = if is_http { "URL" } else { "Command" };
 
     let row = |idx: usize, label: &str, value: String| {
@@ -2717,18 +2568,9 @@ fn draw_mcp_add_overlay(
         row(2, target_label, target.to_string()),
     ];
     if is_http {
-        let masked = if auth_token.is_empty() {
-            "(optional Bearer token)".to_string()
-        } else {
-            "•".repeat(auth_token.chars().count().min(28))
-        };
-        lines.push(row(3, "Auth", masked));
+        let masked = "•".repeat(auth_token.chars().count().min(24));
+        lines.push(row(3, "Token", masked));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "   ←/→ type · Tab next field · Enter save · Esc back",
-        Style::default().fg(DIM),
-    )));
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -2736,7 +2578,7 @@ fn draw_mcp_add_overlay(
         .style(Style::default().bg(CODE_BG))
         .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
-            " Add MCP Server ",
+            " New Server ",
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(Paragraph::new(lines).block(block), rect);
@@ -2748,8 +2590,8 @@ fn draw_device_login_overlay(
     verification_uri: &str,
     user_code: &str,
 ) {
-    let height = 9u16.min(transcript_area.height);
-    let width = transcript_area.width.min(66);
+    let height = 7u16.min(transcript_area.height);
+    let width = transcript_area.width.min(62);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -2764,7 +2606,7 @@ fn draw_device_login_overlay(
     let lines = vec![
         Line::from(""),
         Line::from(vec![
-            Span::styled("  1. Open:  ", Style::default().fg(MUTED)),
+            Span::raw("  "),
             Span::styled(
                 full_link,
                 Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
@@ -2772,7 +2614,7 @@ fn draw_device_login_overlay(
         ]),
         Line::from(""),
         Line::from(vec![
-            Span::styled("  2. Code:  ", Style::default().fg(MUTED)),
+            Span::styled("  Code   ", Style::default().fg(MUTED)),
             Span::styled(
                 format!(" {user_code} "),
                 Style::default()
@@ -2781,11 +2623,6 @@ fn draw_device_login_overlay(
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Waiting for approval in your browser…   (Esc to cancel)",
-            Style::default().fg(DIM),
-        )),
     ];
 
     let block = Block::default()
@@ -2794,7 +2631,7 @@ fn draw_device_login_overlay(
         .style(Style::default().bg(CODE_BG))
         .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
-            " Sign in to Ajelix Cloud ",
+            " Sign in ",
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(Paragraph::new(lines).block(block), rect);
@@ -2814,8 +2651,8 @@ fn draw_agent_edit_overlay(
     top_p: &str,
     instructions: &str,
 ) {
-    let height = 13u16.min(transcript_area.height);
-    let width = transcript_area.width.min(78);
+    let height = 11u16.min(transcript_area.height);
+    let width = transcript_area.width.min(72);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -2856,25 +2693,20 @@ fn draw_agent_edit_overlay(
     };
 
     let prompt_mode_label = if custom_prompt {
-        "‹ Custom (replace system) ›"
+        "‹ Replace ›"
     } else {
-        "‹ Append to built-in ›"
+        "‹ Extend ›"
     };
 
     let lines = vec![
         Line::from(""),
-        row(0, "Name", name, "(required)"),
-        row(1, "Description", description, "(optional)"),
+        row(0, "Name", name, ""),
+        row(1, "Summary", description, ""),
         row(2, "Model", &format!("‹ {model_label} ›"), ""),
         row(3, "Prompt mode", prompt_mode_label, ""),
-        row(4, "Temperature", temperature, "(default · ←/→ 0.0–2.0)"),
-        row(5, "Top-P", top_p, "(default · ←/→ 0.05–1.0)"),
-        row(6, "Prompt", instructions, "(system instructions)"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "   ←/→ adjust · Tab next field · Enter save · Esc back",
-            Style::default().fg(DIM),
-        )),
+        row(4, "Temperature", temperature, "Auto"),
+        row(5, "Top-P", top_p, "Auto"),
+        row(6, "Prompt", instructions, ""),
     ];
     let block = Block::default()
         .borders(Borders::ALL)
@@ -2901,8 +2733,8 @@ fn draw_settings_overlay(
     expand_tools: bool,
     expand_reasoning: bool,
 ) {
-    let height = 13u16.min(transcript_area.height);
-    let width = transcript_area.width.min(74);
+    let height = 11u16.min(transcript_area.height);
+    let width = transcript_area.width.min(68);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -2923,25 +2755,20 @@ fn draw_settings_overlay(
         };
         Line::from(vec![
             Span::styled(marker, Style::default().fg(BRAND_SOFT)),
-            Span::styled(format!("{label:<18}"), Style::default().fg(MUTED)),
+            Span::styled(format!("{label:<16}"), Style::default().fg(MUTED)),
             Span::styled(format!(" ‹ {val} › "), val_style),
         ])
     };
 
     let lines = vec![
         Line::from(""),
-        row(0, "Default model", model_label.to_string()),
-        row(1, "Reasoning effort", effort_label.to_string()),
-        row(2, "Execution mode", if is_plan { "Plan (read-only)".into() } else { "Code".into() }),
-        row(3, "Auto-compaction", format!("{auto_compact_pct}% context")),
-        row(4, "Git Co-Author", if git_co_author { "Enabled".into() } else { "Disabled".into() }),
-        row(5, "Tool outputs", if expand_tools { "Expanded".into() } else { "Collapsed".into() }),
-        row(6, "Reasoning trace", if expand_reasoning { "Expanded".into() } else { "Collapsed".into() }),
-        Line::from(""),
-        Line::from(Span::styled(
-            "   ←/→ change · Tab next · Enter save & sync · Esc cancel",
-            Style::default().fg(DIM),
-        )),
+        row(0, "Model", model_label.to_string()),
+        row(1, "Reasoning", effort_label.to_string()),
+        row(2, "Mode", if is_plan { "Plan".into() } else { "Code".into() }),
+        row(3, "Auto-summarize", format!("{auto_compact_pct}%")),
+        row(4, "Git co-author", if git_co_author { "On".into() } else { "Off".into() }),
+        row(5, "Tool output", if expand_tools { "Shown".into() } else { "Hidden".into() }),
+        row(6, "Thinking", if expand_reasoning { "Shown".into() } else { "Hidden".into() }),
     ];
 
     let block = Block::default()
@@ -2963,10 +2790,9 @@ fn draw_two_field_form(
     field: usize,
     f0: (&str, &str, &str),
     f1: (&str, &str, &str),
-    footer: &str,
 ) {
-    let height = 8u16.min(transcript_area.height);
-    let width = transcript_area.width.min(76);
+    let height = 6u16.min(transcript_area.height);
+    let width = transcript_area.width.min(68);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -3001,7 +2827,7 @@ fn draw_two_field_form(
         };
         Line::from(vec![
             Span::styled(marker, Style::default().fg(BRAND_SOFT)),
-            Span::styled(format!("{label:<8}"), Style::default().fg(MUTED)),
+            Span::styled(format!("{label:<11}"), Style::default().fg(MUTED)),
             Span::styled(format!(" {display} "), val_style),
         ])
     };
@@ -3010,8 +2836,6 @@ fn draw_two_field_form(
         Line::from(""),
         row(0, f0.0, f0.1, f0.2),
         row(1, f1.0, f1.1, f1.2),
-        Line::from(""),
-        Line::from(Span::styled(format!("   {footer}"), Style::default().fg(DIM))),
     ];
     let block = Block::default()
         .borders(Borders::ALL)
@@ -3033,10 +2857,9 @@ fn draw_three_field_form(
     f0: (&str, &str),
     f1: (&str, &str),
     f2: (&str, &str),
-    footer: &str,
 ) {
-    let height = 9u16.min(transcript_area.height);
-    let width = transcript_area.width.min(72);
+    let height = 7u16.min(transcript_area.height);
+    let width = transcript_area.width.min(68);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -3055,11 +2878,10 @@ fn draw_three_field_form(
         } else {
             Style::default().fg(TEXT)
         };
-        let display = if val.is_empty() && !active { "(empty)" } else { val };
         Line::from(vec![
             Span::styled(marker, Style::default().fg(BRAND_SOFT)),
             Span::styled(format!("{label:<9}"), Style::default().fg(MUTED)),
-            Span::styled(format!(" {display} "), val_style),
+            Span::styled(format!(" {val} "), val_style),
         ])
     };
 
@@ -3068,8 +2890,6 @@ fn draw_three_field_form(
         row(0, f0.0, f0.1),
         row(1, f1.0, f1.1),
         row(2, f2.0, f2.1),
-        Line::from(""),
-        Line::from(Span::styled(format!("   {footer}"), Style::default().fg(DIM))),
     ];
     let block = Block::default()
         .borders(Borders::ALL)
@@ -3095,8 +2915,8 @@ fn draw_playbook_schedule_overlay(
     script: &str,
     enabled: bool,
 ) {
-    let height = 11u16.min(transcript_area.height);
-    let width = transcript_area.width.min(76);
+    let height = 9u16.min(transcript_area.height);
+    let width = transcript_area.width.min(68);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -3110,8 +2930,8 @@ fn draw_playbook_schedule_overlay(
     let (preset_label, _) = SCHEDULE_PRESETS[preset_idx % SCHEDULE_PRESETS.len()];
     let mode_label = SCHEDULE_MODES[mode_idx % SCHEDULE_MODES.len()];
     let next_preview = match next_cron_preview(cron) {
-        Some(t) => Span::styled(format!("  next: {t}"), Style::default().fg(OK)),
-        None => Span::styled("  invalid cron", Style::default().fg(ERR)),
+        Some(t) => Span::styled(format!("  {t}"), Style::default().fg(OK)),
+        None => Span::styled("  invalid", Style::default().fg(ERR)),
     };
 
     let row = |idx: usize, label: &str, value: String, extra: Option<Span<'static>>| {
@@ -3135,33 +2955,19 @@ fn draw_playbook_schedule_overlay(
 
     let lines = vec![
         Line::from(""),
-        row(0, "Preset", format!("‹ {preset_label} ›"), None),
-        row(1, "Cron", cron.to_string(), Some(next_preview)),
+        row(0, "Repeat", format!("‹ {preset_label} ›"), None),
+        row(1, "Schedule", cron.to_string(), Some(next_preview)),
         row(2, "Mode", format!("‹ {mode_label} ›"), None),
-        row(
-            3,
-            "Script",
-            if script.is_empty() {
-                "(optional shell check)".to_string()
-            } else {
-                script.to_string()
-            },
-            None,
-        ),
+        row(3, "Script", script.to_string(), None),
         row(
             4,
-            "Status",
-            if enabled { "‹ Enabled ›".to_string() } else { "‹ Paused ›".to_string() },
+            "Active",
+            if enabled { "‹ On ›".to_string() } else { "‹ Off ›".to_string() },
             None,
         ),
-        Line::from(""),
-        Line::from(Span::styled(
-            "   ←/→ change option · Tab next · Enter save · Esc back",
-            Style::default().fg(DIM),
-        )),
     ];
 
-    let title = format!(" Schedule: {playbook_name} ");
+    let title = format!(" {playbook_name} ");
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)

@@ -75,7 +75,6 @@ pub enum TranscriptItem {
         tool_count: usize,
         added: u64,
         removed: u64,
-        had_reasoning: bool,
     },
     System {
         text: String,
@@ -201,9 +200,9 @@ pub enum Overlay {
 }
 
 pub const HOOK_EVENTS: &[&str] = &[
-    "PostToolUse (after edits/tools)",
-    "PreToolUse (guardrail before tool)",
-    "Stop (must-pass gate before finishing)",
+    "After edits",
+    "Before action",
+    "Before finish",
 ];
 
 pub const SCHEDULE_PRESETS: &[(&str, &str)] = &[
@@ -214,13 +213,13 @@ pub const SCHEDULE_PRESETS: &[(&str, &str)] = &[
     ("Daily 09:00", "0 9 * * *"),
     ("Weekdays 09:00", "0 9 * * 1-5"),
     ("Weekly Mon 09:00", "0 9 * * 1"),
-    ("Custom cron", ""),
+    ("Custom", ""),
 ];
 
 pub const SCHEDULE_MODES: &[&str] = &[
-    "AI Agent",
-    "Hybrid (Script → AI, 0 tokens when idle)",
-    "Script only",
+    "AI",
+    "Script then AI",
+    "Script",
 ];
 
 pub const PROVIDER_PRESETS: &[(&str, &str, &str)] = &[
@@ -232,46 +231,46 @@ pub const PROVIDER_PRESETS: &[(&str, &str, &str)] = &[
 ];
 
 pub const REASONING_EFFORTS: &[(&str, Option<&str>)] = &[
-    ("Default (model decides)", None),
+    ("Auto", None),
     ("Off", Some("off")),
-    ("Low (fastest)", Some("low")),
-    ("Medium (balanced)", Some("medium")),
-    ("High (careful)", Some("high")),
-    ("Max (deepest)", Some("max")),
+    ("Low", Some("low")),
+    ("Medium", Some("medium")),
+    ("High", Some("high")),
+    ("Max", Some("max")),
 ];
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
-    ("/model", "Switch active model (Ctrl+G)"),
-    ("/agent", "Switch, create, or edit agents"),
-    ("/settings", "Default model, reasoning effort & preferences"),
-    ("/providers", "Manage local & custom providers"),
-    ("/playbooks", "Run or schedule automated tasks"),
-    ("/skills", "Browse, create, or import skills from GitHub"),
-    ("/mcp", "Manage MCP servers"),
-    ("/plugins", "Manage & install catalog plugins"),
-    ("/hooks", "Run shell checks before or after AI actions"),
-    ("/worktree", "Create or switch isolated parallel git branches"),
-    ("/attach", "Attach a file, screenshot, or PDF (/attach <path> or Alt+V)"),
-    ("/commit", "Stage & commit changes with a clear message"),
-    ("/review", "Review current branch diff for bugs & security"),
-    ("/fork", "Branch current conversation to try another direction"),
-    ("/search", "Search past conversations (Ctrl+F)"),
-    ("/diff", "Show current git diff in workspace"),
-    ("/undo", "Undo last AI file edits"),
-    ("/copy", "Copy last reply (/copy code for last code block)"),
-    ("/init", "Generate AGENTS.md project instructions"),
-    ("/update", "Check for CLI updates"),
-    ("/mode", "Toggle Code / Plan mode (Shift+Tab)"),
-    ("/compact", "Summarize conversation to free up context"),
-    ("/new", "Start a fresh conversation"),
-    ("/resume", "Open a recent conversation (Ctrl+R)"),
-    ("/tools", "Show or hide full tool outputs (Ctrl+O)"),
-    ("/thinking", "Show or hide AI reasoning (Ctrl+T)"),
-    ("/login", "Sign in to Ajelix Cloud"),
-    ("/logout", "Sign out of Ajelix Cloud"),
+    ("/model", "Switch model"),
+    ("/agent", "Manage agents"),
+    ("/settings", "Preferences"),
+    ("/providers", "Local & custom models"),
+    ("/playbooks", "Scheduled tasks"),
+    ("/skills", "Reusable skills"),
+    ("/mcp", "Connected tools"),
+    ("/plugins", "Plugins"),
+    ("/hooks", "Automated checks"),
+    ("/worktree", "Parallel branches"),
+    ("/attach", "Attach file or image"),
+    ("/commit", "Commit changes"),
+    ("/review", "Review changes"),
+    ("/fork", "Branch conversation"),
+    ("/search", "Search conversations"),
+    ("/diff", "View changes"),
+    ("/undo", "Undo last edit"),
+    ("/copy", "Copy reply"),
+    ("/init", "Project instructions"),
+    ("/update", "Update CLI"),
+    ("/mode", "Code / Plan"),
+    ("/compact", "Summarize context"),
+    ("/new", "New conversation"),
+    ("/resume", "Recent conversations"),
+    ("/tools", "Toggle tool output"),
+    ("/thinking", "Toggle thinking"),
+    ("/login", "Sign in"),
+    ("/logout", "Sign out"),
     ("/clear", "Clear screen"),
-    ("/help", "Show keyboard shortcuts"),
-    ("/quit", "Exit Ajelix Code"),
+    ("/help", "Shortcuts"),
+    ("/quit", "Quit"),
 ];
 
 pub struct App {
@@ -321,7 +320,6 @@ pub struct App {
     pub turn_tool_count: usize,
     pub turn_added: u64,
     pub turn_removed: u64,
-    pub turn_had_reasoning: bool,
     pub spinner_tick: usize,
     pub shader_phase: f32,
     pub expand_tools: bool,
@@ -593,9 +591,6 @@ impl App {
                     }
                     "reasoning" => {
                         if let Some(delta) = data.get("reasoning").and_then(Value::as_str) {
-                            if !delta.is_empty() {
-                                self.turn_had_reasoning = true;
-                            }
                             if let Some(TranscriptItem::Assistant { reasoning, .. }) =
                                 self.items.last_mut()
                             {
@@ -812,7 +807,7 @@ impl App {
                         self.drain_smooth_stream(true);
                         self.context_tokens = 0;
                         self.items.push(TranscriptItem::System {
-                            text: "Context auto-compacted.".to_string(),
+                            text: "Context summarized.".to_string(),
                             is_error: false,
                         });
                     }
@@ -839,7 +834,6 @@ impl App {
                         tool_count: self.turn_tool_count,
                         added: self.turn_added,
                         removed: self.turn_removed,
-                        had_reasoning: self.turn_had_reasoning,
                     });
                 }
             }
@@ -940,7 +934,6 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         turn_tool_count: 0,
         turn_added: 0,
         turn_removed: 0,
-        turn_had_reasoning: false,
         spinner_tick: 0,
         shader_phase: 0.0,
         expand_tools: false,
@@ -1450,7 +1443,7 @@ async fn handle_key(
                     Ok(att) => {
                         let label = att.label.clone();
                         app.pending_attachments.push(att);
-                        app.set_notice(format!("Attached {label} (Alt+X to clear)"));
+                        app.set_notice(format!("Attached {label}"));
                     }
                     Err(e) => app.set_notice(e),
                 }
@@ -1962,7 +1955,7 @@ async fn handle_key(
                     app.expand_tools = expand_tools;
                     app.expand_reasoning = expand_reasoning;
                     app.overlay = Overlay::None;
-                    app.set_notice("Settings saved (synced with AjelixCode Desktop)");
+                    app.set_notice("Settings saved");
                     return;
                 }
                 _ => {}
@@ -2335,7 +2328,7 @@ async fn handle_key(
                         match rt.products.save_playbook(pb) {
                             Ok(_) => {
                                 app.playbooks = rt.playbooks();
-                                app.set_notice(format!("Created playbook {n} (press c to schedule)"));
+                                app.set_notice(format!("Created {n}"));
                                 app.overlay = Overlay::PlaybooksPicker {
                                     selected: app.playbooks.len(),
                                 };
@@ -3250,7 +3243,7 @@ async fn handle_key(
                         };
                     } else if let Some(wt) = app.worktrees.get(selected - 1).cloned() {
                         if app.is_running {
-                            app.set_notice("Stop active run before switching worktrees");
+                            app.set_notice("Stop active run first");
                         } else {
                             match app.switch_workspace(rt, &wt.path) {
                                 Ok(()) => {
@@ -3266,7 +3259,7 @@ async fn handle_key(
                     if selected > 0 {
                         if let Some(wt) = app.worktrees.get(selected - 1).cloned() {
                             if wt.is_current {
-                                app.set_notice("Switch out of this worktree before removing it");
+                                app.set_notice("Switch to another branch first");
                             } else {
                                 let cwd = std::path::Path::new(&app.project.path);
                                 match remove_git_worktree(cwd, &wt.path) {
@@ -3275,7 +3268,7 @@ async fn handle_key(
                                         app.overlay = Overlay::WorktreeManager {
                                             selected: selected.min(app.worktrees.len()),
                                         };
-                                        app.set_notice(format!("Removed worktree {}", wt.branch));
+                                        app.set_notice(format!("Removed {}", wt.branch));
                                     }
                                     Err(e) => app.set_notice(format!("Remove failed: {e}")),
                                 }
@@ -3305,7 +3298,7 @@ async fn handle_key(
                         Ok((wt_path, branch)) => match app.switch_workspace(rt, &wt_path) {
                             Ok(()) => {
                                 app.overlay = Overlay::None;
-                                app.set_notice(format!("Switched to isolated worktree {branch}"));
+                                app.set_notice(format!("Switched to {branch}"));
                                 return;
                             }
                             Err(e) => app.set_notice(format!("Switch failed: {e}")),
@@ -3594,13 +3587,13 @@ async fn submit_input(
         match rt.engine.steer_run(&app.chat.id, &text).await {
             Ok(()) => {
                 app.items.push(TranscriptItem::System {
-                    text: format!("» steering: {text}"),
+                    text: format!("» {text}"),
                     is_error: false,
                 });
-                app.set_notice("Steering sent");
+                app.set_notice("Follow-up sent");
             }
             Err(e) => {
-                app.set_notice(format!("Could not steer: {e}"));
+                app.set_notice(format!("Failed: {e}"));
             }
         }
         return;
@@ -3648,7 +3641,6 @@ async fn dispatch_user_prompt(
     app.turn_tool_count = 0;
     app.turn_added = 0;
     app.turn_removed = 0;
-    app.turn_had_reasoning = false;
     app.status_notice = None;
     app.status_notice_at = None;
 
@@ -3737,12 +3729,12 @@ async fn execute_slash_command(
             let cwd = std::path::PathBuf::from(&app.project.path);
             if !arg.is_empty() {
                 if app.is_running {
-                    app.set_notice("Stop active run before switching worktrees");
+                    app.set_notice("Stop active run first");
                     return;
                 }
                 match ensure_git_worktree(&cwd, rt.storage.root(), arg) {
                     Ok((wt_path, branch)) => match app.switch_workspace(rt, &wt_path) {
-                        Ok(()) => app.set_notice(format!("Switched to isolated worktree {branch}")),
+                        Ok(()) => app.set_notice(format!("Switched to {branch}")),
                         Err(e) => app.set_notice(format!("Switch failed: {e}")),
                     },
                     Err(e) => app.set_notice(format!("Worktree error: {e}")),
@@ -3754,14 +3746,14 @@ async fn execute_slash_command(
         }
         "/attach" => {
             if arg.is_empty() {
-                app.set_notice("Usage: /attach <path/to/file-or-image> (or press Alt+V for clipboard screenshot)");
+                app.set_notice("/attach <path>");
             } else {
                 let cwd = std::path::Path::new(&app.project.path);
                 match build_attachment_for_path(arg, cwd) {
                     Ok(att) => {
                         let label = att.label.clone();
                         app.pending_attachments.push(att);
-                        app.set_notice(format!("Attached {label} (Alt+X to clear)"));
+                        app.set_notice(format!("Attached {label}"));
                     }
                     Err(e) => app.set_notice(format!("Attach failed: {e}")),
                 }
@@ -3793,7 +3785,7 @@ async fn execute_slash_command(
         }
         "/fork" => {
             if app.is_running {
-                app.set_notice("Stop the active run before forking (Esc)");
+                app.set_notice("Stop active run first");
                 return;
             }
             match fork_current_chat(rt, app) {
@@ -3867,7 +3859,7 @@ async fn execute_slash_command(
         }
         "/undo" => {
             if app.is_running {
-                app.set_notice("Stop the active run first (Esc)");
+                app.set_notice("Stop active run first");
                 return;
             }
             let repo = std::path::Path::new(&app.project.path);
@@ -3976,10 +3968,10 @@ async fn execute_slash_command(
         }
         "/compact" => {
             if app.is_running {
-                app.set_notice("Cannot compact while running");
+                app.set_notice("Stop active run first");
                 return;
             }
-            app.set_notice("Compacting context…");
+            app.set_notice("Summarizing…");
             match rt
                 .engine
                 .compact_chat(&app.chat.id, app.active_model.clone())
@@ -3988,14 +3980,14 @@ async fn execute_slash_command(
                 Ok(out) => {
                     app.context_tokens = 0;
                     app.items.push(TranscriptItem::System {
-                        text: format!("Compacted {} message(s).", out.messages_compacted),
+                        text: format!("Summarized {} message(s).", out.messages_compacted),
                         is_error: false,
                     });
-                    app.set_notice("Context compacted");
+                    app.set_notice("Summarized");
                 }
                 Err(e) => {
                     app.items.push(TranscriptItem::System {
-                        text: format!("Compaction failed: {e}"),
+                        text: format!("Summarize failed: {e}"),
                         is_error: true,
                     });
                 }
@@ -4110,7 +4102,7 @@ async fn execute_slash_command(
         }
         "/help" => {
             app.items.push(TranscriptItem::System {
-                text: "Enter send/steer · Shift+Enter newline · @ file/image · Alt+V paste screenshot · / or Ctrl+K commands · Ctrl+F search · Ctrl+G model · Ctrl+R resume · Shift+Tab Code/Plan · Ctrl+T thought · Ctrl+O tools · Esc stop · Ctrl+C quit".to_string(),
+                text: "/ commands · @ attach · Alt+V paste image · Shift+Tab mode · Ctrl+F search · Ctrl+G model · Ctrl+T thinking · Ctrl+O output · Esc stop".to_string(),
                 is_error: false,
             });
         }
