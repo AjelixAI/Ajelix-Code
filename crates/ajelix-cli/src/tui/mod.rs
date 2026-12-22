@@ -9,10 +9,11 @@ use ajelix_desktop_lib::engine_host::{EngineStreamEvent, SendMessageRequest, Too
 use ajelix_desktop_lib::error::Result;
 use ajelix_desktop_lib::models::{
     AgentDefinition, ChatSummary, McpManifest, McpTransport, Playbook, PlaybookRunRecord,
-    PlaybookSchedule, Project, RunState, Skill,
+    PlaybookSchedule, Project, RunState, SecretRef, Skill,
 };
 use ajelix_desktop_lib::plugins::{CatalogPlugin, InstalledPlugin};
 use ajelix_desktop_lib::provider_config::{ProviderView, UpsertProviderRequest};
+use ajelix_desktop_lib::secrets::{KeyringSecrets, SecretStore};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseEventKind,
@@ -146,9 +147,10 @@ pub enum Overlay {
     McpManager { selected: usize },
     McpAdd {
         is_http: bool,
-        field: usize, // 0=transport, 1=name, 2=url/command
+        field: usize, // 0=transport, 1=name, 2=url/command, 3=auth_token (optional)
         name: String,
         target: String,
+        auth_token: String,
     },
     PluginsManager { selected: usize },
     PluginCatalog { selected: usize },
@@ -1092,10 +1094,12 @@ async fn handle_term_event(
                     field,
                     name,
                     target,
+                    auth_token,
                     ..
                 } => match *field {
                     1 => name.push_str(&cleaned),
                     2 => target.push_str(&cleaned),
+                    3 => auth_token.push_str(&cleaned),
                     _ => {}
                 },
                 _ => {
@@ -2160,6 +2164,7 @@ async fn handle_key(
                             field: 0,
                             name: String::new(),
                             target: "https://".to_string(),
+                            auth_token: String::new(),
                         };
                     }
                 }
@@ -2184,14 +2189,18 @@ async fn handle_key(
             mut field,
             mut name,
             mut target,
+            mut auth_token,
         } => {
+            let max_fields = if is_http { 4 } else { 3 };
             match key.code {
                 KeyCode::Esc => {
                     app.overlay = Overlay::McpManager { selected: 0 };
                     return;
                 }
-                KeyCode::Tab | KeyCode::Down => field = (field + 1) % 3,
-                KeyCode::BackTab | KeyCode::Up => field = if field == 0 { 2 } else { field - 1 },
+                KeyCode::Tab | KeyCode::Down => field = (field + 1) % max_fields,
+                KeyCode::BackTab | KeyCode::Up => {
+                    field = if field == 0 { max_fields - 1 } else { field - 1 };
+                }
                 KeyCode::Left | KeyCode::Right if field == 0 => {
                     is_http = !is_http;
                     if is_http && (target.is_empty() || !target.starts_with("http")) {
@@ -2199,15 +2208,20 @@ async fn handle_key(
                     } else if !is_http && target == "https://" {
                         target.clear();
                     }
+                    if !is_http && field >= 3 {
+                        field = 2;
+                    }
                 }
                 KeyCode::Backspace => match field {
                     1 => { name.pop(); }
                     2 => { target.pop(); }
+                    3 => { auth_token.pop(); }
                     _ => {}
                 },
                 KeyCode::Char(c) if !is_ctrl_only => match field {
                     1 => name.push(c),
                     2 => target.push(c),
+                    3 => auth_token.push(c),
                     _ => {}
                 },
                 KeyCode::Enter => {
@@ -2224,6 +2238,30 @@ async fn handle_key(
                             let rest: Vec<String> = parts.map(str::to_string).collect();
                             (McpTransport::Stdio, Some(cmd), rest, None)
                         };
+                        let mut headers = std::collections::BTreeMap::new();
+                        let tok = auth_token.trim();
+                        if is_http && !tok.is_empty() {
+                            let header_val = if tok.starts_with("Bearer ")
+                                || tok.starts_with("Basic ")
+                            {
+                                tok.to_string()
+                            } else {
+                                format!("Bearer {tok}")
+                            };
+                            let secret_ref = format!("mcp-header-{}", Uuid::new_v4());
+                            if let Err(e) = KeyringSecrets.set(&secret_ref, &header_val) {
+                                app.set_notice(format!("Could not store token: {e}"));
+                                app.overlay = Overlay::McpAdd {
+                                    is_http,
+                                    field,
+                                    name,
+                                    target,
+                                    auth_token,
+                                };
+                                return;
+                            }
+                            headers.insert("Authorization".to_string(), SecretRef { secret_ref });
+                        }
                         let manifest = McpManifest {
                             id: String::new(),
                             name: trimmed_name.clone(),
@@ -2233,7 +2271,7 @@ async fn handle_key(
                             env: Default::default(),
                             cwd: None,
                             url,
-                            headers: Default::default(),
+                            headers,
                             created_at: String::new(),
                             updated_at: String::new(),
                             extra: Default::default(),
@@ -2258,6 +2296,7 @@ async fn handle_key(
                 field,
                 name,
                 target,
+                auth_token,
             };
             return;
         }

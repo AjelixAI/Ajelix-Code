@@ -1100,8 +1100,9 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             field,
             name,
             target,
+            auth_token,
         } => {
-            draw_mcp_add_overlay(f, transcript_area, *is_http, *field, name, target);
+            draw_mcp_add_overlay(f, transcript_area, *is_http, *field, name, target, auth_token);
             return;
         }
         Overlay::PluginsManager { selected } => {
@@ -1309,9 +1310,10 @@ fn draw_mcp_add_overlay(
     field: usize,
     name: &str,
     target: &str,
+    auth_token: &str,
 ) {
-    let height = 8u16.min(transcript_area.height);
-    let width = transcript_area.width.min(68);
+    let height = (if is_http { 9u16 } else { 8u16 }).min(transcript_area.height);
+    let width = transcript_area.width.min(72);
     let rect = Rect {
         x: transcript_area.x.saturating_add(1),
         y: transcript_area
@@ -1331,7 +1333,7 @@ fn draw_mcp_add_overlay(
         let val_style = if active {
             Style::default().fg(Color::White).bg(BRAND)
         } else {
-            Style::default()
+            Style::default().fg(TEXT)
         };
         Line::from(vec![
             Span::styled(marker, Style::default().fg(BRAND_SOFT)),
@@ -1340,21 +1342,30 @@ fn draw_mcp_add_overlay(
         ])
     };
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(""),
         row(0, "Type", format!("◀ {transport_label} ▶")),
         row(1, "Name", name.to_string()),
         row(2, target_label, target.to_string()),
-        Line::from(""),
-        Line::from(Span::styled(
-            "   ←/→ type · Tab next field · Enter save · Esc back",
-            Style::default().fg(DIM),
-        )),
     ];
+    if is_http {
+        let masked = if auth_token.is_empty() {
+            "(optional Bearer token)".to_string()
+        } else {
+            "•".repeat(auth_token.chars().count().min(28))
+        };
+        lines.push(row(3, "Auth", masked));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "   ←/→ type · Tab next field · Enter save · Esc back",
+        Style::default().fg(DIM),
+    )));
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(BRAND))
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
             " Add MCP Server ",
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),

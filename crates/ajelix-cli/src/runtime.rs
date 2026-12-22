@@ -90,6 +90,12 @@ impl CliRuntime {
         provider_config::resolve_models_list(&self.storage, &self.auth)
             .await
             .unwrap_or_default()
+            .into_iter()
+            .filter(|m| match m.category.as_deref() {
+                Some(cat) => cat.eq_ignore_ascii_case("agentic"),
+                None => true, // keep local/custom provider models (no platform category)
+            })
+            .collect()
     }
 
     pub fn agents(&self) -> Vec<AgentDefinition> {
