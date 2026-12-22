@@ -96,11 +96,21 @@ pub struct QuestionOption {
 }
 
 #[derive(Debug, Clone)]
-pub struct PendingQuestion {
-    pub request_id: String,
+pub struct QuestionItem {
+    pub header: String,
     pub prompt: String,
     pub options: Vec<QuestionOption>,
-    pub selected: usize,
+    pub multiple: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingQuestion {
+    pub request_id: String,
+    pub items: Vec<QuestionItem>,
+    pub current_idx: usize,
+    pub cursor_opt: usize, // 0..options.len() = predefined options, options.len() = custom "Other…"
+    pub selections: Vec<Vec<String>>,
+    pub custom_text: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -567,7 +577,22 @@ impl App {
             self.chat = hist.summary;
             for msg in hist.messages {
                 if msg.role == "user" {
-                    self.items.push(TranscriptItem::User { text: msg.content });
+                    if msg.content.starts_with("[Subagent ")
+                        || msg.content.starts_with("[Job ")
+                        || msg.content.starts_with("[Background ")
+                    {
+                        if let Some(headline) = msg.content.lines().next() {
+                            self.items.push(TranscriptItem::System {
+                                text: headline
+                                    .trim_start_matches('[')
+                                    .trim_end_matches(']')
+                                    .to_string(),
+                                is_error: headline.contains("failed") || headline.contains("timed out"),
+                            });
+                        }
+                    } else {
+                        self.items.push(TranscriptItem::User { text: msg.content });
+                    }
                 } else if msg.role == "assistant" {
                     self.items.push(TranscriptItem::Assistant {
                         reasoning: msg.reasoning.unwrap_or_default(),
@@ -579,9 +604,17 @@ impl App {
         self.scroll_from_bottom = 0;
     }
 
-    fn apply_stream_event(&mut self, ev: EngineStreamEvent) {
+    fn apply_stream_event(&mut self, rt: &CliRuntime, ev: EngineStreamEvent) {
         match ev {
             EngineStreamEvent::Event(run_ev) => {
+                if !self.is_running {
+                    // Woken asynchronously by a completed background subagent or job
+                    self.is_running = true;
+                    self.run_started_at = Some(Instant::now());
+                    self.turn_tool_count = 0;
+                    self.turn_added = 0;
+                    self.turn_removed = 0;
+                }
                 let data: Value = serde_json::from_str(&run_ev.data).unwrap_or(Value::Null);
                 match run_ev.event.as_str() {
                     "content" => {
@@ -738,31 +771,43 @@ impl App {
                         if let Some(req_id) = data.get("requestId").and_then(Value::as_str) {
                             let tool = data
                                 .get("tool")
+                                .or_else(|| data.get("Tool"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("tool")
                                 .to_string();
                             if tool == "question" {
                                 if let Some(q) = parse_question_request(req_id, &data) {
                                     self.pending_question = Some(q);
-                                    return;
+                                } else {
+                                    let _ = rt.engine.submit_tool_result(ToolResultRequest {
+                                        request_id: req_id.to_string(),
+                                        result: None,
+                                        error: Some("Empty question payload".to_string()),
+                                    });
                                 }
+                                return;
                             }
-                            let prompt = if tool == "shell_approval" {
-                                data.pointer("/arguments/command")
+                            if tool == "shell_approval" {
+                                let prompt = data
+                                    .pointer("/args/command")
+                                    .or_else(|| data.pointer("/arguments/command"))
+                                    .or_else(|| data.pointer("/Args/command"))
                                     .and_then(Value::as_str)
                                     .unwrap_or("Run shell command")
-                                    .to_string()
-                            } else {
-                                data.pointer("/arguments/question")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| data.get("arguments").and_then(Value::as_str))
-                                    .unwrap_or("Confirm tool action")
-                                    .to_string()
-                            };
-                            self.pending_approval = Some(PendingApproval {
+                                    .to_string();
+                                self.pending_approval = Some(PendingApproval {
+                                    request_id: req_id.to_string(),
+                                    tool,
+                                    prompt,
+                                });
+                                return;
+                            }
+                            // Any unknown proxy tool must be rejected cleanly rather than
+                            // falling into `pending_approval` and returning `approve_once`.
+                            let _ = rt.engine.submit_tool_result(ToolResultRequest {
                                 request_id: req_id.to_string(),
-                                tool,
-                                prompt,
+                                result: None,
+                                error: Some(format!("Tool '{tool}' is not supported by this client")),
                             });
                         }
                     }
@@ -842,6 +887,7 @@ impl App {
 }
 
 pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
+    rt.engine.start_headless_job_supervisor();
     let project = rt.ensure_project(&opts.cwd)?;
     let git_branch = detect_git_branch(&opts.cwd);
     let auth_status = rt.auth_status().await.unwrap_or_else(|_| {
@@ -997,6 +1043,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         mpsc::unbounded_channel::<std::result::Result<Account, String>>();
     let (update_tx, mut update_rx) = mpsc::unbounded_channel::<String>();
     let (billing_tx, mut billing_rx) = mpsc::unbounded_channel::<String>();
+    let (topic_tx, mut topic_rx) = mpsc::unbounded_channel::<ChatSummary>();
     tokio::spawn(async move {
         if let Some(ver) = check_latest_cli_version().await {
             let _ = update_tx.send(ver);
@@ -1065,14 +1112,24 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
             }
             Some(stream_ev) = engine_rx.recv() => {
                 let was_running = app.is_running;
-                app.apply_stream_event(stream_ev);
+                app.apply_stream_event(&rt, stream_ev);
                 while let Ok(more) = engine_rx.try_recv() {
-                    app.apply_stream_event(more);
+                    app.apply_stream_event(&rt, more);
                 }
                 if was_running && !app.is_running {
                     if let Ok(updated) = rt.storage.find_chat(&app.chat.id) {
                         app.chat = updated;
                     }
+                    // Also re-check after detached `generate_topic` finishes (~2.5s)
+                    let storage = rt.storage.clone();
+                    let cid = app.chat.id.clone();
+                    let t_tx = topic_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(2600)).await;
+                        if let Ok(updated) = storage.find_chat(&cid) {
+                            let _ = t_tx.send(updated);
+                        }
+                    });
                     if app.signed_in {
                         let auth = rt.auth.clone();
                         let b_tx = billing_tx.clone();
@@ -1084,6 +1141,12 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
                     }
                 }
                 needs_draw = true;
+            }
+            Some(updated_chat) = topic_rx.recv() => {
+                if updated_chat.id == app.chat.id && updated_chat.topic != app.chat.topic {
+                    app.chat = updated_chat;
+                    needs_draw = true;
+                }
             }
             Some(fresh_badge) = billing_rx.recv() => {
                 if !fresh_badge.is_empty() && app.billing_badge != fresh_badge {
@@ -1196,6 +1259,20 @@ async fn handle_term_event(
         Event::Resize(_, _) => true,
         Event::Paste(text) => {
             let cleaned = text.replace(['\r', '\n'], "");
+            if let Some(pq) = &mut app.pending_question {
+                if let Some(q) = pq.items.get(pq.current_idx) {
+                    pq.cursor_opt = q.options.len();
+                    if let Some(slot) = pq.custom_text.get_mut(pq.current_idx) {
+                        slot.push_str(&cleaned);
+                    }
+                    if !q.multiple {
+                        if let Some(sel) = pq.selections.get_mut(pq.current_idx) {
+                            sel.clear();
+                        }
+                    }
+                }
+                return true;
+            }
             match &mut app.overlay {
                 Overlay::DeviceLogin { .. } => {}
                 Overlay::AgentEdit {
@@ -1460,45 +1537,137 @@ async fn handle_key(
         }
     }
 
-    // Pending structured question picker takes priority
-    if let Some(mut q) = app.pending_question.take() {
+    // Pending structured question picker takes priority (100% parity with Desktop QuestionCard)
+    if let Some(mut pq) = app.pending_question.take() {
+        let Some(q) = pq.items.get(pq.current_idx).cloned() else {
+            return;
+        };
+        let other_idx = q.options.len();
         match key.code {
             KeyCode::Up => {
-                q.selected = q.selected.saturating_sub(1);
-                app.pending_question = Some(q);
+                pq.cursor_opt = pq.cursor_opt.saturating_sub(1);
+                app.pending_question = Some(pq);
             }
             KeyCode::Down => {
-                if !q.options.is_empty() {
-                    q.selected = (q.selected + 1).min(q.options.len() - 1);
+                pq.cursor_opt = (pq.cursor_opt + 1).min(other_idx);
+                app.pending_question = Some(pq);
+            }
+            KeyCode::Left | KeyCode::BackTab => {
+                if pq.items.len() > 1 && pq.current_idx > 0 {
+                    pq.current_idx -= 1;
+                    pq.cursor_opt = 0;
                 }
-                app.pending_question = Some(q);
+                app.pending_question = Some(pq);
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                if pq.items.len() > 1 && pq.current_idx + 1 < pq.items.len() {
+                    pq.current_idx += 1;
+                    pq.cursor_opt = 0;
+                }
+                app.pending_question = Some(pq);
+            }
+            KeyCode::Char(' ') if pq.cursor_opt < other_idx => {
+                if let Some(opt) = q.options.get(pq.cursor_opt) {
+                    let picks = &mut pq.selections[pq.current_idx];
+                    if q.multiple {
+                        if let Some(pos) = picks.iter().position(|x| x == &opt.label) {
+                            picks.remove(pos);
+                        } else {
+                            picks.push(opt.label.clone());
+                        }
+                    } else {
+                        *picks = vec![opt.label.clone()];
+                        pq.custom_text[pq.current_idx].clear();
+                    }
+                }
+                app.pending_question = Some(pq);
+            }
+            KeyCode::Backspace if pq.cursor_opt == other_idx => {
+                pq.custom_text[pq.current_idx].pop();
+                app.pending_question = Some(pq);
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if pq.cursor_opt == other_idx {
+                    pq.custom_text[pq.current_idx].push(c);
+                    if !q.multiple {
+                        pq.selections[pq.current_idx].clear();
+                    }
+                } else if let Some(digit) = c.to_digit(10) {
+                    let idx = (digit as usize).wrapping_sub(1);
+                    if idx < other_idx {
+                        pq.cursor_opt = idx;
+                        if q.multiple {
+                            let label = q.options[idx].label.clone();
+                            let picks = &mut pq.selections[pq.current_idx];
+                            if let Some(pos) = picks.iter().position(|x| x == &label) {
+                                picks.remove(pos);
+                            } else {
+                                picks.push(label);
+                            }
+                        }
+                    }
+                } else {
+                    // Typing free text anywhere jumps directly into the "Other…" custom input!
+                    pq.cursor_opt = other_idx;
+                    pq.custom_text[pq.current_idx].push(c);
+                    if !q.multiple {
+                        pq.selections[pq.current_idx].clear();
+                    }
+                }
+                app.pending_question = Some(pq);
             }
             KeyCode::Enter => {
-                let chosen = q
-                    .options
-                    .get(q.selected)
-                    .map(|o| o.label.clone())
-                    .unwrap_or_default();
-                let payload = json!({ "answers": [[chosen]] }).to_string();
+                if pq.cursor_opt < other_idx {
+                    let label = q.options[pq.cursor_opt].label.clone();
+                    if !q.multiple {
+                        pq.selections[pq.current_idx] = vec![label];
+                        pq.custom_text[pq.current_idx].clear();
+                    } else if pq.selections[pq.current_idx].is_empty()
+                        && pq.custom_text[pq.current_idx].trim().is_empty()
+                    {
+                        pq.selections[pq.current_idx].push(label);
+                    }
+                } else if pq.custom_text[pq.current_idx].trim().is_empty()
+                    && pq.selections[pq.current_idx].is_empty()
+                {
+                    // On empty "Other…" with nothing picked yet, keep card open so user can type
+                    app.pending_question = Some(pq);
+                    return;
+                }
+
+                if pq.current_idx + 1 < pq.items.len() {
+                    pq.current_idx += 1;
+                    pq.cursor_opt = 0;
+                    app.pending_question = Some(pq);
+                    return;
+                }
+
+                let formatted = format_question_answers(&pq);
+                let summary = summarize_question_answers(&pq);
                 let _ = rt.engine.submit_tool_result(ToolResultRequest {
-                    request_id: q.request_id,
-                    result: Some(payload),
+                    request_id: pq.request_id,
+                    result: Some(formatted),
                     error: None,
                 });
-                app.items.push(TranscriptItem::System {
-                    text: format!("Answered: {chosen}"),
-                    is_error: false,
-                });
+                if !summary.is_empty() {
+                    app.items.push(TranscriptItem::System {
+                        text: summary,
+                        is_error: false,
+                    });
+                }
             }
             KeyCode::Esc => {
                 let _ = rt.engine.submit_tool_result(ToolResultRequest {
-                    request_id: q.request_id,
+                    request_id: pq.request_id,
                     result: None,
-                    error: Some("User dismissed question".to_string()),
+                    error: Some("User dismissed the question".to_string()),
                 });
             }
             _ => {
-                app.pending_question = Some(q);
+                app.pending_question = Some(pq);
             }
         }
         return;
@@ -4386,31 +4555,146 @@ fn open_schedule_editor(pb: &Playbook) -> Overlay {
 }
 
 fn parse_question_request(request_id: &str, data: &Value) -> Option<PendingQuestion> {
-    let q0 = data.pointer("/arguments/questions/0")?;
-    let prompt = q0.get("question").and_then(Value::as_str)?.to_string();
-    let options = q0
-        .get("options")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(|o| {
-            let label = o.get("label").and_then(Value::as_str)?.to_string();
-            let description = o
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            Some(QuestionOption { label, description })
-        })
-        .collect::<Vec<_>>();
-    if options.is_empty() {
+    let args = data
+        .get("args")
+        .or_else(|| data.get("Args"))
+        .or_else(|| data.get("arguments"))
+        .or_else(|| data.get("Arguments"))?;
+    let raw_questions = args
+        .get("questions")
+        .or_else(|| args.get("Questions"))
+        .and_then(Value::as_array)?;
+    let mut items = Vec::with_capacity(raw_questions.len());
+    for q in raw_questions {
+        let prompt = q
+            .get("question")
+            .or_else(|| q.get("Question"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let header = q
+            .get("header")
+            .or_else(|| q.get("Header"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let multiple = q
+            .get("multiple")
+            .or_else(|| q.get("Multiple"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let options = q
+            .get("options")
+            .or_else(|| q.get("Options"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|o| {
+                        if let Some(s) = o.as_str() {
+                            let clean = s.trim();
+                            return (!clean.is_empty()).then(|| QuestionOption {
+                                label: clean.to_string(),
+                                description: String::new(),
+                            });
+                        }
+                        let label = o
+                            .get("label")
+                            .or_else(|| o.get("Label"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        let description = o
+                            .get("description")
+                            .or_else(|| o.get("Description"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        Some(QuestionOption { label, description })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        items.push(QuestionItem {
+            header,
+            prompt,
+            options,
+            multiple,
+        });
+    }
+    if items.is_empty() {
         return None;
     }
+    let count = items.len();
     Some(PendingQuestion {
         request_id: request_id.to_string(),
-        prompt,
-        options,
-        selected: 0,
+        items,
+        current_idx: 0,
+        cursor_opt: 0,
+        selections: vec![Vec::new(); count],
+        custom_text: vec![String::new(); count],
     })
+}
+
+/// Formats answers identically to AjelixCode Desktop (`src/composables/useQuestions.js`):
+/// one `"question"="answer"` line per question.
+fn format_question_answers(pq: &PendingQuestion) -> String {
+    pq.items
+        .iter()
+        .enumerate()
+        .map(|(idx, q)| {
+            let picks = pq.selections.get(idx).cloned().unwrap_or_default();
+            let custom = pq
+                .custom_text
+                .get(idx)
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let answer = if !q.multiple && !custom.is_empty() {
+                custom.to_string()
+            } else {
+                let joined_picks = picks.join(", ");
+                match (joined_picks.is_empty(), custom.is_empty()) {
+                    (false, false) => format!("{joined_picks} / {custom}"),
+                    (false, true) => joined_picks,
+                    (true, false) => custom.to_string(),
+                    (true, true) => "Unanswered".to_string(),
+                }
+            };
+            format!("\"{}\"=\"{}\"", q.prompt, answer)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn summarize_question_answers(pq: &PendingQuestion) -> String {
+    pq.items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, q)| {
+            let picks = pq.selections.get(idx).cloned().unwrap_or_default();
+            let custom = pq
+                .custom_text
+                .get(idx)
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let ans = if !q.multiple && !custom.is_empty() {
+                custom.to_string()
+            } else {
+                let joined = picks.join(", ");
+                match (joined.is_empty(), custom.is_empty()) {
+                    (false, false) => format!("{joined} / {custom}"),
+                    (false, true) => joined,
+                    (true, false) => custom.to_string(),
+                    (true, true) => String::new(),
+                }
+            };
+            (!ans.is_empty()).then_some(ans)
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn find_active_at_token(input: &str, cursor_char: usize) -> Option<usize> {
@@ -4664,4 +4948,77 @@ fn is_newer_semver(candidate: &str, current: &str) -> bool {
         (a, b, c)
     };
     parse(candidate) > parse(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_proxy_args_questions_and_formats_desktop_parity_answers() {
+        let payload = json!({
+            "requestId": "req-42",
+            "tool": "question",
+            "args": {
+                "questions": [
+                    {
+                        "header": "Color",
+                        "question": "Which color?",
+                        "options": [
+                            {"label": "Red", "description": "Warm"},
+                            {"label": "Green", "description": "Natural"},
+                            {"label": "Blue", "description": "Cool"}
+                        ]
+                    },
+                    {
+                        "question": "Which modules?",
+                        "multiple": true,
+                        "options": [
+                            {"label": "Auth"},
+                            {"label": "Billing"}
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let mut pq = parse_question_request("req-42", &payload).expect("parsed question request");
+        assert_eq!(pq.items.len(), 2);
+        assert_eq!(pq.items[0].header, "Color");
+        assert_eq!(pq.items[0].options.len(), 3);
+        assert!(!pq.items[0].multiple);
+        assert!(pq.items[1].multiple);
+
+        pq.selections[0] = vec!["Green".to_string()];
+        pq.selections[1] = vec!["Auth".to_string(), "Billing".to_string()];
+        pq.custom_text[1] = "CLI".to_string();
+
+        assert_eq!(
+            format_question_answers(&pq),
+            "\"Which color?\"=\"Green\"\n\"Which modules?\"=\"Auth, Billing / CLI\""
+        );
+    }
+
+    #[test]
+    fn supports_open_ended_questions_with_empty_options_list() {
+        let payload = json!({
+            "requestId": "req-open",
+            "tool": "question",
+            "args": {
+                "questions": [
+                    {
+                        "question": "What project name should we use?",
+                        "options": []
+                    }
+                ]
+            }
+        });
+        let mut pq = parse_question_request("req-open", &payload).expect("open-ended question");
+        assert_eq!(pq.items[0].options.len(), 0);
+        pq.custom_text[0] = "ajelix-core".to_string();
+        assert_eq!(
+            format_question_answers(&pq),
+            "\"What project name should we use?\"=\"ajelix-core\""
+        );
+    }
 }

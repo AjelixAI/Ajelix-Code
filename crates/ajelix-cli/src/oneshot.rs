@@ -103,12 +103,13 @@ pub async fn run_oneshot(rt: &CliRuntime, cwd: &Path, opts: OneShotOptions) -> R
                     "tool_request" => {
                         if let Some(req_id) = data.get("requestId").and_then(Value::as_str) {
                             let tool = data.get("tool").and_then(Value::as_str).unwrap_or("");
-                            let answer = if tool == "shell_approval" {
-                                if opts.auto_approve {
+                            let req = if tool == "shell_approval" {
+                                let answer = if opts.auto_approve {
                                     "approve_once".to_string()
                                 } else {
                                     let cmd = data
-                                        .pointer("/arguments/command")
+                                        .pointer("/args/command")
+                                        .or_else(|| data.pointer("/arguments/command"))
                                         .and_then(Value::as_str)
                                         .unwrap_or("");
                                     let _ = writeln!(
@@ -116,15 +117,23 @@ pub async fn run_oneshot(rt: &CliRuntime, cwd: &Path, opts: OneShotOptions) -> R
                                         "\x1b[33m[approval denied in non-interactive mode — pass --yes to allow]\x1b[0m {cmd}"
                                     );
                                     "deny".to_string()
+                                };
+                                ToolResultRequest {
+                                    request_id: req_id.to_string(),
+                                    result: Some(answer),
+                                    error: None,
                                 }
                             } else {
-                                "declined in non-interactive mode".to_string()
+                                ToolResultRequest {
+                                    request_id: req_id.to_string(),
+                                    result: None,
+                                    error: Some(
+                                        "Interactive questions cannot be answered in headless non-interactive mode"
+                                            .to_string(),
+                                    ),
+                                }
                             };
-                            let _ = rt.engine.submit_tool_result(ToolResultRequest {
-                                request_id: req_id.to_string(),
-                                result: Some(answer),
-                                error: None,
-                            });
+                            let _ = rt.engine.submit_tool_result(req);
                         }
                     }
                     "error" => {

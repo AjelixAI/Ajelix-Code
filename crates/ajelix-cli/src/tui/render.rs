@@ -47,8 +47,15 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     let has_active_todos = !app.todos.is_empty()
         && app.todos.iter().any(|t| t.status != "completed");
-    let dock_height = if let Some(q) = &app.pending_question {
-        (q.options.len().clamp(1, 6) as u16) + 2
+    let dock_height = if let Some(pq) = &app.pending_question {
+        if let Some(q) = pq.items.get(pq.current_idx) {
+            let prompt_w = col.width.saturating_sub(6).max(16) as usize;
+            let prompt_rows = wrap_plain_str(&q.prompt, prompt_w).len().clamp(1, 3) as u16;
+            let opt_rows = (q.options.len().min(7) as u16) + 1; // +1 for custom "Other…" row
+            prompt_rows + opt_rows + 2 // +2 for rounded top/bottom border
+        } else {
+            4
+        }
     } else if app.pending_approval.is_some() {
         3
     } else if has_active_todos {
@@ -103,11 +110,11 @@ fn centered_column(area: Rect, max_w: u16) -> Rect {
 }
 
 /// Renders the vector-crisp per-cell 24-bit TrueColor living iris-gradient
-/// Ajelix Jewel Capsule (` ▲ ajelix ` + velvet ` CODE ` badge).
-/// Uses native geometric `▲` (`U+25B2`) so every terminal & font renders
-/// razor-sharp vector diagonals with zero half-block pixelation.
+/// Ajelix Jewel Capsule (` Λ ajelix ` + velvet ` CODE ` badge).
+/// Uses the open-bottom `Λ` (`U+039B`, matching the Ajelix icon silhouette)
+/// rather than a solid triangle so the mark is unmistakably Ajelix.
 fn render_brand_jewel_spans(phase: f32) -> Vec<Span<'static>> {
-    let label = " ▲ ajelix ";
+    let label = " Λ ajelix ";
     let chars: Vec<char> = label.chars().collect();
     let last = chars.len().saturating_sub(1).max(1) as f32;
     let mut spans = Vec::with_capacity(chars.len() + 1);
@@ -1669,42 +1676,167 @@ fn render_markdown_lines(
 }
 
 fn draw_question(f: &mut Frame, app: &App, area: Rect) {
-    let Some(q) = &app.pending_question else {
+    let Some(pq) = &app.pending_question else {
         return;
     };
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(BRAND_SOFT));
+    let Some(q) = pq.items.get(pq.current_idx) else {
+        return;
+    };
+
+    let title_text = if q.header.trim().is_empty() {
+        " ? Question ".to_string()
+    } else {
+        format!(" ? {} ", q.header.trim())
+    };
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(Style::default().bg(CODE_BG))
+        .border_style(Style::default().fg(BRAND_SOFT))
+        .title(Span::styled(
+            title_text,
+            Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+        ));
+    if pq.items.len() > 1 {
+        block = block.title_top(
+            Line::from(Span::styled(
+                format!(" {}/{} ", pq.current_idx + 1, pq.items.len()),
+                Style::default().fg(DIM),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let mut lines = vec![Line::from(vec![
-        Span::styled("  ? ", Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD)),
-        Span::styled(q.prompt.clone(), Style::default().add_modifier(Modifier::BOLD)),
-    ])];
-    for (i, opt) in q.options.iter().take(6).enumerate() {
-        let is_sel = i == q.selected;
-        let marker = if is_sel { "  ▸ " } else { "    " };
-        let label_style = if is_sel {
+    let avail = inner.width.saturating_sub(4).max(16) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for pl in wrap_plain_str(&q.prompt, avail).into_iter().take(3) {
+        lines.push(Line::from(vec![
+            Span::styled("  ", Style::default().bg(CODE_BG)),
+            Span::styled(
+                pl,
+                Style::default()
+                    .fg(UI_TEXT)
+                    .bg(CODE_BG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    let picks = pq
+        .selections
+        .get(pq.current_idx)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let custom = pq
+        .custom_text
+        .get(pq.current_idx)
+        .map(String::as_str)
+        .unwrap_or("");
+
+    let max_vis = 7usize;
+    let total_opts = q.options.len();
+    let start_idx = if total_opts > max_vis && pq.cursor_opt < total_opts {
+        pq.cursor_opt
+            .saturating_sub(max_vis / 2)
+            .min(total_opts - max_vis)
+    } else if total_opts > max_vis {
+        total_opts - max_vis
+    } else {
+        0
+    };
+    let end_idx = (start_idx + max_vis).min(total_opts);
+
+    for (i, opt) in q.options[start_idx..end_idx]
+        .iter()
+        .enumerate()
+        .map(|(off, o)| (start_idx + off, o))
+    {
+        let is_cur = i == pq.cursor_opt;
+        let is_checked = picks.iter().any(|s| s == &opt.label);
+        let marker = if is_cur { " ▸ " } else { "   " };
+        let mut row = vec![Span::styled(
+            marker,
+            Style::default()
+                .fg(BRAND_SOFT)
+                .bg(CODE_BG)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if q.multiple {
+            let (box_glyph, box_color) = if is_checked { ("■ ", OK) } else { ("□ ", DIM) };
+            row.push(Span::styled(
+                box_glyph,
+                Style::default().fg(box_color).bg(CODE_BG),
+            ));
+        }
+        let label_style = if is_cur {
             Style::default()
                 .fg(Color::White)
                 .bg(BRAND)
                 .add_modifier(Modifier::BOLD)
-        } else {
+        } else if is_checked {
             Style::default()
+                .fg(INLINE_CODE_FG)
+                .bg(BRAND_TINT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT).bg(CODE_BG)
         };
-        let mut row = vec![
-            Span::styled(marker, Style::default().fg(BRAND_SOFT)),
-            Span::styled(format!(" {} ", opt.label), label_style),
-        ];
+        row.push(Span::styled(format!(" {} ", opt.label), label_style));
         if !opt.description.is_empty() {
-            row.push(Span::styled(
-                format!("  {}", opt.description),
-                Style::default().fg(DIM),
-            ));
+            let used: usize = row.iter().map(Span::width).sum();
+            let desc_avail = (inner.width as usize).saturating_sub(used + 3);
+            if desc_avail >= 8 {
+                let (clipped_desc, _) = clip_str_to_width(&opt.description, desc_avail);
+                row.push(Span::styled(
+                    format!("  {clipped_desc}"),
+                    Style::default().fg(DIM).bg(CODE_BG),
+                ));
+            }
         }
         lines.push(Line::from(row));
     }
+
+    // Inline custom free-text option ("Other…")
+    let is_other_cur = pq.cursor_opt == total_opts;
+    let marker = if is_other_cur { " ▸ " } else { "   " };
+    let mut other_row = vec![Span::styled(
+        marker,
+        Style::default()
+            .fg(BRAND_SOFT)
+            .bg(CODE_BG)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if q.multiple {
+        let (box_glyph, box_color) = if !custom.trim().is_empty() {
+            ("■ ", OK)
+        } else {
+            ("□ ", DIM)
+        };
+        other_row.push(Span::styled(
+            box_glyph,
+            Style::default().fg(box_color).bg(CODE_BG),
+        ));
+    }
+    let other_display = if custom.is_empty() {
+        "Other…".to_string()
+    } else {
+        custom.to_string()
+    };
+    let other_style = if is_other_cur {
+        Style::default()
+            .fg(Color::White)
+            .bg(BRAND)
+            .add_modifier(Modifier::BOLD)
+    } else if !custom.is_empty() {
+        Style::default().fg(UI_TEXT).bg(BRAND_TINT)
+    } else {
+        Style::default().fg(DIM).bg(CODE_BG)
+    };
+    other_row.push(Span::styled(format!(" {other_display} "), other_style));
+    lines.push(Line::from(other_row));
+
     f.render_widget(Paragraph::new(lines), inner);
 }
 

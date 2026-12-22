@@ -172,6 +172,42 @@ impl AgentRegistry {
         Ok(())
     }
 
+    /// Atomically allocate an unused live name derived from `base_name` (e.g.
+    /// `worker`, `worker-2`, `worker-3`) and register a new [`AgentControl`],
+    /// so parallel subagents sharing a generic name never collide or fail.
+    pub fn register_unique(
+        &self,
+        base_name: &str,
+        chat_id: impl Into<String>,
+        parent_chat_id: impl Into<String>,
+    ) -> Result<Arc<AgentControl>, String> {
+        let mut agents = self.agents.lock().map_err(|_| "registry poisoned")?;
+        let is_live = |candidate: &str, map: &HashMap<String, Arc<AgentControl>>| -> bool {
+            map.get(candidate).is_some_and(|existing| !existing.is_done())
+        };
+        let chosen = if !is_live(base_name, &agents) {
+            base_name.to_owned()
+        } else {
+            let mut n = 2usize;
+            loop {
+                let suffix = format!("-{n}");
+                let max_stem = 32usize.saturating_sub(suffix.len()).max(1);
+                let mut stem: String = base_name.chars().take(max_stem).collect();
+                while stem.ends_with('-') && stem.len() > 1 {
+                    stem.pop();
+                }
+                let candidate = format!("{stem}{suffix}");
+                if !is_live(&candidate, &agents) || n >= 999 {
+                    break candidate;
+                }
+                n += 1;
+            }
+        };
+        let control = AgentControl::with_parent(chosen.clone(), chat_id, parent_chat_id);
+        agents.insert(chosen, control.clone());
+        Ok(control)
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<AgentControl>> {
         self.agents
             .lock()
@@ -349,5 +385,20 @@ mod tests {
         registry.mark_all_done();
         assert!(active.is_done());
         assert!(registry.list().is_empty());
+    }
+
+    #[test]
+    fn register_unique_disambiguates_parallel_agents_and_reclaims_finished_names() {
+        let registry = AgentRegistry::new();
+        let a1 = registry.register_unique("subagent-test", "c1", "p1").unwrap();
+        let a2 = registry.register_unique("subagent-test", "c2", "p1").unwrap();
+        let a3 = registry.register_unique("subagent-test", "c3", "p1").unwrap();
+        assert_eq!(a1.name, "subagent-test");
+        assert_eq!(a2.name, "subagent-test-2");
+        assert_eq!(a3.name, "subagent-test-3");
+
+        a1.mark_done();
+        let a4 = registry.register_unique("subagent-test", "c4", "p1").unwrap();
+        assert_eq!(a4.name, "subagent-test");
     }
 }

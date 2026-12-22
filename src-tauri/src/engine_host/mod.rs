@@ -185,6 +185,12 @@ pub struct EngineHost {
     /// their child chat views just like top-level chats.
     #[cfg(feature = "desktop")]
     app: Arc<std::sync::OnceLock<AppHandle>>,
+    /// Per-chat live stream channels registered by headless/TUI sessions so
+    /// background subagents (`run_in_background: true`) and background shell
+    /// jobs (`job_start`) can wake the chat and stream their results in CLI TUI.
+    channels: Arc<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<EngineStreamEvent>>>>,
+    /// Ensures the headless background job reaper is started at most once.
+    job_supervisor_started: Arc<std::sync::atomic::AtomicBool>,
     /// Hook invoked when the agent creates/updates/deletes a playbook via `PlaybookTool`
     /// so the UI refreshes immediately and the cron scheduler re-reads schedules.
     on_playbooks_changed: Arc<std::sync::OnceLock<Arc<dyn Fn(Option<&str>) + Send + Sync>>>,
@@ -216,6 +222,8 @@ impl EngineHost {
             lsp: crate::lsp::LspManager::new(),
             #[cfg(feature = "desktop")]
             app: Arc::new(std::sync::OnceLock::new()),
+            channels: Arc::new(Mutex::new(HashMap::new())),
+            job_supervisor_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             on_playbooks_changed: Arc::new(std::sync::OnceLock::new()),
         };
         engine
@@ -245,15 +253,24 @@ impl EngineHost {
     /// delivery only worked while the model happened to still be working.
     #[cfg(feature = "desktop")]
     pub fn start_job_supervisor(&self, app: AppHandle) {
-        let _ = self.app.set(app.clone());
+        let _ = self.app.set(app);
+        self.start_headless_job_supervisor();
+    }
+
+    /// Start the background job reaper & completion supervisor (works in both
+    /// Tauri Desktop and native CLI/TUI sessions).
+    pub fn start_headless_job_supervisor(&self) {
+        if self
+            .job_supervisor_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         let Some(jobs) = self.jobs.clone() else { return };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
         jobs.on_completion(tx);
-        // Reaper: `list()` announces on the pull path, and nothing pulls once a
-        // turn has ended. Without this tick a job finishing in that window is
-        // never noticed, so the supervisor below is never even asked.
         let reaper = jobs.clone();
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -262,7 +279,7 @@ impl EngineHost {
             }
         });
         let host = self.clone();
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             while let Some((chat_id, summary)) = rx.recv().await {
                 host.deliver_async_completion(
                     &chat_id,
@@ -276,8 +293,8 @@ impl EngineHost {
 
     /// Deliver an asynchronous completion (background job or background subagent)
     /// to `chat_id`: push directly into the live run's inbox if one is active,
-    /// otherwise wake a fresh turn in the desktop app with bounded retries so
-    /// concurrent completions never get dropped.
+    /// otherwise wake a fresh turn in Desktop or CLI TUI with bounded retries
+    /// so concurrent completions never get dropped.
     pub(super) async fn deliver_async_completion(
         &self,
         chat_id: &str,
@@ -288,14 +305,38 @@ impl EngineHost {
             return;
         }
         #[cfg(feature = "desktop")]
-        {
-            let Some(app) = self.app.get().cloned() else {
-                return;
-            };
+        if let Some(app) = self.app.get().cloned() {
             let mut attempt = 0;
             loop {
                 match self
                     .wake_turn_with_footer(&app, chat_id, summary, wake_footer)
+                    .await
+                {
+                    Ok(()) => return,
+                    Err(_) if attempt < 10 => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                        if self.push_to_live_run(chat_id, summary).await {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
+
+        let maybe_tx = self
+            .channels
+            .lock()
+            .await
+            .get(chat_id)
+            .cloned()
+            .filter(|tx| !tx.is_closed());
+        if let Some(tx) = maybe_tx {
+            let mut attempt = 0;
+            loop {
+                match self
+                    .wake_turn_with_channel(tx.clone(), chat_id, summary, wake_footer)
                     .await
                 {
                     Ok(()) => break,
@@ -310,8 +351,6 @@ impl EngineHost {
                 }
             }
         }
-        #[cfg(not(feature = "desktop"))]
-        let _ = wake_footer;
     }
 
     /// Push a completion into the live run, if there is one.
@@ -367,6 +406,34 @@ impl EngineHost {
         .map(|_| ())
     }
 
+    async fn wake_turn_with_channel(
+        &self,
+        tx: tokio::sync::mpsc::UnboundedSender<EngineStreamEvent>,
+        chat_id: &str,
+        summary: &str,
+        footer: &str,
+    ) -> Result<()> {
+        self.send_message_with_channel(
+            SendMessageRequest {
+                chat_id: chat_id.to_owned(),
+                content: format!("{summary}\n\n{footer}"),
+                agent_id: None,
+                model: None,
+                parent_message_id: None,
+                client_request_id: None,
+                reasoning_effort: None,
+                version: None,
+                steer_after: false,
+                notice: true,
+                files: Vec::new(),
+                mode: None,
+            },
+            tx,
+        )
+        .await
+        .map(|_| ())
+    }
+
     #[cfg(feature = "desktop")]
     pub async fn send_message(
         &self,
@@ -385,6 +452,10 @@ impl EngineHost {
         request: SendMessageRequest,
         tx: tokio::sync::mpsc::UnboundedSender<EngineStreamEvent>,
     ) -> Result<SendMessageAccepted> {
+        self.channels
+            .lock()
+            .await
+            .insert(request.chat_id.clone(), tx.clone());
         self.send_message_inner(request, None, Some(tx)).await
     }
 
@@ -1724,52 +1795,27 @@ modify files or run mutating commands.\n",
                 );
             }
         }
-        // Name the chat AFTER the run is fully over, detached: the title is
-        // cosmetic, so it must not delay the transcript, hold the run open, or
-        // be able to touch the user's messages. It writes the chat SUMMARY and
-        // nothing else.
-        #[cfg(feature = "desktop")]
+        // Name the chat AFTER the run is fully over, detached: works identically
+        // in Desktop and CLI/TUI so sessions never stay stuck on "New chat".
         if completed {
-            if let Some(app) = sink.app.clone() {
-                let host = self.clone();
-                let (chat_id, model) = (chat.id.clone(), topic_model.clone());
-                tauri::async_runtime::spawn(async move {
-                    host.generate_topic(app, chat_id, model, topic_account).await;
-                });
-            }
+            let host = self.clone();
+            let (chat_id, model) = (chat.id.clone(), topic_model.clone());
+            #[cfg(feature = "desktop")]
+            let app_opt = sink.app.clone();
+            #[cfg(not(feature = "desktop"))]
+            let app_opt: Option<()> = None;
+            tokio::spawn(async move {
+                host.generate_topic(app_opt, chat_id, model, topic_account)
+                    .await;
+            });
         }
-        #[cfg(not(feature = "desktop"))]
-        let _ = (completed, topic_model, topic_account);
     }
 
-    /// Give a chat a title derived from the user's first message.
-    ///
-    /// The prompt, the SSE `topic` event and the sidebar's handling of it all
-    /// existed; nothing ever CALLED the prompt, so every chat stayed on the
-    /// "New chat" stub. That is why the sidebar never matched the conversation.
-    ///
-    /// Deliberately best-effort: a title is cosmetic, so a failure is logged
-    /// away rather than surfaced, and a chat the user already renamed is never
-    /// overwritten.
-    #[cfg(feature = "desktop")]
     /// Name the chat, once, with ONE HTTP call.
-    ///
-    /// This used to run a child agent: a full tool registry (bash, edit_file,
-    /// subagents…), the agent loop, and `run_child_agent` — which PERSISTS every
-    /// message through `save_messages(chat_id)`. Given the user's real chat id,
-    /// that appended the title prompt to their transcript and streamed it into
-    /// the UI. It was also awaited before the turn finished, so a title could
-    /// hold up the user's reply.
-    ///
-    /// Cloud Chat's version (ChatTopicGenerator) is the correct shape and this
-    /// now matches it: a single POST to /chat/completions, temperature 0, a
-    /// short timeout, no message store, and the chat SUMMARY is the only thing
-    /// written. The conditional update is the whole concurrency design — a
-    /// placeholder topic is replaced, a real one never is.
-    #[cfg(feature = "desktop")]
     async fn generate_topic(
         &self,
-        app: tauri::AppHandle,
+        #[cfg(feature = "desktop")] app: Option<tauri::AppHandle>,
+        #[cfg(not(feature = "desktop"))] _app: Option<()>,
         chat_id: String,
         model: String,
         account: Account,
@@ -1855,14 +1901,14 @@ modify files or run mutating commands.\n",
         }
         latest.topic = topic.clone();
         if self.storage.save_chat_summary(&latest).is_ok() {
-            // NOT the run's SSE stream: this runs after the run ended, and
-            // `event_data` drops anything posted to a terminal run. A dedicated
-            // app event reaches the window regardless of which chat is open.
-            use tauri::Emitter;
-            let _ = app.emit(
-                "chat-topic",
-                json!({ "chatId": chat_id, "topic": topic }),
-            );
+            #[cfg(feature = "desktop")]
+            if let Some(app) = app {
+                use tauri::Emitter;
+                let _ = app.emit(
+                    "chat-topic",
+                    json!({ "chatId": chat_id, "topic": topic }),
+                );
+            }
         }
         let _ = account;
     }

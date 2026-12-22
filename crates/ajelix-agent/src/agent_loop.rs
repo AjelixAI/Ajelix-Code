@@ -512,41 +512,27 @@ impl AgentLoop {
                                 state.executed_tools.push(execution.record);
                             }
 
-                            // Repetitive-failure recovery nudge: if 3+ consecutive
-                            // turns had EVERY tool call fail (even with slightly
-                            // varied arguments that bypass `compute_batch_hash`),
-                            // append a concise nudge onto the last tool result so
-                            // the model pauses and re-reads instead of burning turns.
-                            if all_errored {
-                                state.consecutive_error_turns += 1;
-                                if state.consecutive_error_turns % 3 == 0 {
-                                    if let Some(last_msg) = message_list.last_mut() {
-                                        let nudge = format!(
-                                            "\n\n[Harness notice: {} consecutive turns had all tool calls fail. Step back, re-read the exact error and relevant file lines, and verify your assumptions before retrying.]",
-                                            state.consecutive_error_turns
-                                        );
-                                        match &mut last_msg.content {
-                                            Some(crate::message::AgentContent::Text(t)) => {
-                                                t.push_str(&nudge);
-                                            }
-                                            Some(crate::message::AgentContent::Parts(parts)) => {
-                                                parts.push(crate::message::AgentContentPart::text(nudge));
-                                            }
-                                            None => {
-                                                last_msg.content =
-                                                    Some(crate::message::AgentContent::Text(nudge));
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                state.consecutive_error_turns = 0;
-                            }
-
                             // Decide whether this batch made progress. Identical
                             // results for identical requests mean the agent is
                             // stuck; changing results mean it is still moving,
                             // even when the request was byte-identical.
+                            let append_nudge_to_last = |msgs: &mut Vec<AgentMessage>, nudge: String| {
+                                if let Some(last_msg) = msgs.last_mut() {
+                                    match &mut last_msg.content {
+                                        Some(crate::message::AgentContent::Text(t)) => {
+                                            t.push_str(&nudge);
+                                        }
+                                        Some(crate::message::AgentContent::Parts(parts)) => {
+                                            parts.push(crate::message::AgentContentPart::text(nudge));
+                                        }
+                                        None => {
+                                            last_msg.content =
+                                                Some(crate::message::AgentContent::Text(nudge));
+                                        }
+                                    }
+                                }
+                            };
+
                             if state.last_tool_call_hash.as_deref() == Some(progress_hash.as_str()) {
                                 state.consecutive_tool_count += 1;
                                 if state.consecutive_tool_count >= this.options.max_consecutive_tool_calls {
@@ -558,9 +544,40 @@ impl AgentLoop {
                                     state.status = LoopStatus::MaxToolCallsExceeded;
                                     break 'loop_iterations;
                                 }
+                                // Warn ONE strike before `max_consecutive_tool_calls`
+                                // (e.g. on strike 2 of 3) so the model actually sees
+                                // the warning and alters its arguments instead of
+                                // hitting the hard loop breaker unwarned.
+                                if state.consecutive_tool_count + 1
+                                    == this.options.max_consecutive_tool_calls
+                                {
+                                    append_nudge_to_last(
+                                        &mut message_list,
+                                        "\n\n[Harness warning: You just repeated the exact same tool call and received the identical result. Repeating the same arguments once more will stop this run. Change your arguments to fix the error, or use a different approach.]".to_owned(),
+                                    );
+                                }
+                                if all_errored {
+                                    state.consecutive_error_turns += 1;
+                                } else {
+                                    state.consecutive_error_turns = 0;
+                                }
                             } else {
                                 state.consecutive_tool_count = 1;
                                 state.last_tool_call_hash = Some(progress_hash);
+                                if all_errored {
+                                    state.consecutive_error_turns += 1;
+                                    if state.consecutive_error_turns % 2 == 0 {
+                                        append_nudge_to_last(
+                                            &mut message_list,
+                                            format!(
+                                                "\n\n[Harness notice: {} consecutive turns had all tool calls fail. Step back, re-read the exact error and relevant file lines, and verify your assumptions before retrying.]",
+                                                state.consecutive_error_turns
+                                            ),
+                                        );
+                                    }
+                                } else {
+                                    state.consecutive_error_turns = 0;
+                                }
                             }
                             yield AgentResponseUpdate::tool_calls_end(&agent_id, None);
                             yield AgentResponseUpdate::turn_complete_with_usage(
@@ -1490,5 +1507,68 @@ mod resilience_recovery_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn second_identical_tool_call_injects_pre_break_warning_so_third_turn_recovers() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let call_bad_1 = AgentToolCall::new("c1", 0, "missing_tool", "{\"x\":1}");
+        let call_bad_2 = AgentToolCall::new("c2", 0, "missing_tool", "{\"x\":1}");
+        let provider = Arc::new(ScriptedProvider {
+            turns: Mutex::new(vec![
+                Ok(vec![ProviderResponseChunk {
+                    tool_calls: Some(vec![call_bad_1]),
+                    finish_reason: Some("tool_calls".into()),
+                    ..ProviderResponseChunk::default()
+                }]),
+                Ok(vec![ProviderResponseChunk {
+                    tool_calls: Some(vec![call_bad_2]),
+                    finish_reason: Some("tool_calls".into()),
+                    ..ProviderResponseChunk::default()
+                }]),
+                Ok(vec![ProviderResponseChunk {
+                    content: Some("Adjusted approach after warning.".into()),
+                    finish_reason: Some("stop".into()),
+                    ..ProviderResponseChunk::default()
+                }]),
+            ]),
+            seen_messages: seen.clone(),
+        });
+
+        let registry = ToolRegistry::new();
+        let executor = Arc::new(ToolExecutor::new(registry.clone()));
+        let agent_loop = AgentLoop::new(provider, registry, executor);
+        let ctx = AgentRunContext {
+            model: "test-model".into(),
+            ..AgentRunContext::default()
+        };
+
+        let mut stream = agent_loop.execute_streaming(
+            vec![AgentMessage::user("do it")],
+            ctx,
+            CancellationToken::new(),
+        );
+        let mut final_text = String::new();
+        while let Some(u) = stream.next().await {
+            if u.kind == UpdateType::Content {
+                if let Some(t) = u.content {
+                    final_text.push_str(&t);
+                }
+            }
+        }
+        assert!(final_text.contains("Adjusted approach after warning"));
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        let second_tool_msg = recorded[2]
+            .iter()
+            .rev()
+            .find(|m| m.role == "tool")
+            .and_then(|m| m.content.as_ref().and_then(|c| c.as_str()))
+            .expect("second tool result message");
+        assert!(
+            second_tool_msg.contains("Harness warning: You just repeated the exact same tool call"),
+            "expected pre-break warning on strike 2, got: {second_tool_msg}"
+        );
     }
 }

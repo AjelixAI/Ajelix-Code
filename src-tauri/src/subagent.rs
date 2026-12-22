@@ -91,6 +91,64 @@ pub fn validate_name(name: &str) -> std::result::Result<(), crate::error::AppErr
     Ok(())
 }
 
+/// Normalize any model-supplied subagent `name` (snake_case, Title Case, spaces,
+/// leading digits, >32 chars, `"lead"`, or empty) into a canonical key that
+/// always satisfies [`validate_name`], so models never waste turns retrying on
+/// naming syntax.
+pub fn normalize_name(raw: Option<&str>, fallback_id: &str) -> String {
+    let fallback = || {
+        let mut suffix: String = fallback_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .take(8)
+            .collect();
+        if suffix.is_empty() {
+            suffix.push_str("worker");
+        }
+        format!("agent-{suffix}")
+    };
+
+    let Some(input) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback();
+    };
+
+    let mut slug = String::with_capacity(input.len().min(40));
+    let mut prev_hyphen = true; // suppresses leading hyphens
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_hyphen = false;
+        } else if !prev_hyphen {
+            slug.push('-');
+            prev_hyphen = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        return fallback();
+    }
+    if slug.as_bytes()[0].is_ascii_digit() {
+        slug.insert_str(0, "a-");
+    }
+    if slug == "lead" {
+        slug.push_str("-sub");
+    }
+    if slug.len() > 32 {
+        slug.truncate(32);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() || slug == "lead" {
+        fallback()
+    } else {
+        slug
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +185,34 @@ mod tests {
     fn depth_defaults_to_zero_for_a_fresh_run() {
         let bag = ajelix_agent::context::StateBag::default();
         assert_eq!(current_depth(&bag), 0);
+    }
+
+    #[test]
+    fn normalize_name_always_produces_a_valid_canonical_key() {
+        assert_eq!(normalize_name(Some("subagent_test"), "abc12345"), "subagent-test");
+        assert_eq!(normalize_name(Some("Code Reviewer 2"), "abc12345"), "code-reviewer-2");
+        assert_eq!(normalize_name(Some("9lives"), "abc12345"), "a-9lives");
+        assert_eq!(normalize_name(Some("lead"), "abc12345"), "lead-sub");
+        assert_eq!(normalize_name(Some("Lead"), "abc12345"), "lead-sub");
+        assert_eq!(normalize_name(None, "abc12345-def"), "agent-abc12345");
+
+        for sample in [
+            None,
+            Some(""),
+            Some("___"),
+            Some("subagent_test"),
+            Some("Code_Reviewer.v2/main"),
+            Some("99_problems"),
+            Some("lead"),
+            Some("Lead"),
+            Some("тест_субагент"),
+            Some("this_is_a_very_long_subagent_identifier_that_exceeds_thirty_two_chars"),
+        ] {
+            let norm = normalize_name(sample, "f00baa12");
+            assert!(
+                validate_name(&norm).is_ok(),
+                "normalized {sample:?} -> {norm:?} failed validate_name"
+            );
+        }
     }
 }

@@ -2211,7 +2211,7 @@ impl AgentTool for SubagentTool {
         "Delegate ONE self-contained task to a subagent that works in its own fresh context. Use it to keep expensive exploration or parallel audits out of this conversation. The subagent does NOT see this conversation, so the prompt must contain everything it needs: the goal, the relevant paths, the constraints, and exactly what answer you want back. By default (`run_in_background: false`) this waits for the subagent's answer; pass `run_in_background: true` when you have independent work to do yourself while the subagent runs (its full result is delivered automatically when it finishes). Do not delegate work you can do in a call or two, and never delegate a task that needs this conversation's history."
     }
     fn parameters_schema(&self) -> Value {
-        json!({"type":"object","properties":{"description":{"type":"string","description":"Short active-voice description of the delegated task, 3-5 words."},"prompt":{"type":"string","description":"The complete, self-contained task. It does not share this conversation's context, so state the goal, the files or area to look at, the constraints, and the exact form of answer you need."},"name":{"type":"string","description":"Optional short name, lowercase letters, digits and hyphens, at most 32 characters. Used as the child chat's topic so you can find it later."},"run_in_background":{"type":"boolean","description":"Optional (default false). Set true to launch the subagent asynchronously and return immediately so you can keep working in parallel while it runs; its full result will be delivered automatically when it finishes. Leave false when you need the answer before your next step."},"isolation":{"type":"string","enum":["shared","worktree"],"description":"Optional workspace mode. Omit or 'shared' for read-only exploration; pass 'worktree' to run the subagent in an isolated git worktree so parallel edits cannot collide with the main working tree."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional. Seconds to wait before this call is abandoned. Use it when the work is legitimately slow (a build, a test suite, a child finishing)."},"max_turns":{"type":"integer","minimum":1,"description":"Optional hard cap on the child's turns. Omit for no cap: a child is bounded by its timeout and by stuck-loop detection, not by length. Do not set this unless an external budget requires it."}},"required":["description","prompt"]})
+        json!({"type":"object","properties":{"description":{"type":"string","description":"Short active-voice description of the delegated task, 3-5 words."},"prompt":{"type":"string","description":"The complete, self-contained task. It does not share this conversation's context, so state the goal, the files or area to look at, the constraints, and the exact form of answer you need."},"name":{"type":"string","description":"Optional short name for this subagent (e.g. 'schema-audit'). Used as the child chat's label."},"run_in_background":{"type":"boolean","description":"Optional (default false). Set true to launch the subagent asynchronously and return immediately so you can keep working in parallel while it runs; its full result will be delivered automatically when it finishes. Leave false when you need the answer before your next step."},"isolation":{"type":"string","enum":["shared","worktree"],"description":"Optional workspace mode. Omit or 'shared' for read-only exploration; pass 'worktree' to run the subagent in an isolated git worktree so parallel edits cannot collide with the main working tree."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional. Seconds to wait before this call is abandoned. Use it when the work is legitimately slow (a build, a test suite, a child finishing)."},"max_turns":{"type":"integer","minimum":1,"description":"Optional hard cap on the child's turns. Omit for no cap: a child is bounded by its timeout and by stuck-loop detection, not by length. Do not set this unless an external budget requires it."}},"required":["description","prompt"]})
     }
     /// A child may edit files, so this must never be batched as a read.
     fn is_destructive(&self) -> bool {
@@ -2232,34 +2232,28 @@ impl AgentTool for SubagentTool {
         let description = arguments
             .get("description")
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or("delegated task");
-        if let Some(name) = arguments.get("name").and_then(Value::as_str) {
-            crate::subagent::validate_name(name).map_err(engine_error)?;
-        }
+        let raw_name = arguments.get("name").and_then(Value::as_str);
 
-        // Depth 1: a child must not spawn children, or the tree becomes
-        // unreviewable and each level multiplies cost.
+        // Depth cap: bound delegation fan-out so trees stay reviewable.
         let depth = crate::subagent::current_depth(&context.run_context.state);
         crate::subagent::depth_allows_spawn(depth).map_err(engine_error)?;
 
-        // A child gets its OWN chat, so its transcript is separate and auditable
-        // rather than interleaved into this one. The user can open it.
-        // A CHILD chat, linked to its parent: the sidebar nests these under the
-        // session that spawned them instead of listing them as siblings.
+        let parent_chat_id_str = context.chat_id.to_string();
+        let topic_label = raw_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(description);
+        // A child gets its OWN chat, linked to its parent.
         let chat = self
             .host
             .storage
             .create_child_chat(
                 &self.project_id,
                 Some(self.definition.id.clone()),
-                &context.chat_id.to_string(),
-                &format!(
-                    "{}",
-                    arguments
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(description)
-                ),
+                &parent_chat_id_str,
+                topic_label,
             )
             .map_err(engine_error)?;
 
@@ -2270,29 +2264,23 @@ impl AgentTool for SubagentTool {
         let mut child_context = context.run_context.clone();
         child_context.chat_id = Uuid::parse_str(&chat.id).unwrap_or(child_context.chat_id);
         child_context.state.set(crate::subagent::DEPTH_KEY, depth + 1);
-        // A child must not inherit the parent's proxy-pending state.
+        // A child must not inherit the parent's proxy-pending state or read-set.
         child_context.state.clear("EmitSSEEvent");
-
-        // Register BEFORE running: a handle the parent can reach is useless if it
-        // only appears once the child has finished.
-        let agent_name = arguments
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("agent-{}", &chat.id[..8]));
-        // The PARENT chat, so the sidebar can nest this agent under the session
-        // that spawned it. Without it the row has no home: the flat list filters
-        // child chats out, and an agent with no parent is skipped by the
-        // grouping, so the subagent would be invisible entirely.
-        let control = crate::agent_control::AgentControl::with_parent(
-            &agent_name,
-            &chat.id,
-            &context.chat_id.to_string(),
+        child_context.state.set(
+            ajelix_agent::fs_read_set::READ_SET_KEY,
+            ajelix_agent::fs_read_set::ReadSet::new(),
         );
-        self.host
+
+        // Normalize any supplied name (`subagent_test` -> `subagent-test`) and
+        // atomically disambiguate active duplicates (`worker`, `worker-2`) so
+        // naming quirks or parallel fan-outs never fail the tool call.
+        let base_name = crate::subagent::normalize_name(raw_name, &chat.id);
+        let control = self
+            .host
             .agents
-            .register(control.clone())
+            .register_unique(&base_name, &chat.id, &parent_chat_id_str)
             .map_err(|e| ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, e))?;
+        let agent_name = control.name.clone();
 
         // RAII guard: guarantees the subagent is marked done, its child token is
         // cancelled, and any ephemeral worktree root is unregistered even if
@@ -2488,8 +2476,7 @@ impl AgentTool for SubagentTool {
         let answer = answer.map_err(engine_error)?;
 
         Ok(ToolResult::success(format!(
-            "subagent `{}` finished (chat {}):\n\n{}{}",
-            arguments.get("name").and_then(Value::as_str).unwrap_or("agent"),
+            "subagent `{agent_name}` finished (chat {}):\n\n{}{}",
             chat.id,
             answer,
             worktree_note
