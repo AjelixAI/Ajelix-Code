@@ -1027,19 +1027,37 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             return;
         }
         Overlay::SkillsPicker { selected } => {
-            let mut list = vec![(
-                "+ New skill…".to_string(),
-                "Add reusable instructions for the agent".to_string(),
-            )];
+            let mut list = vec![
+                (
+                    "+ New skill…".to_string(),
+                    "Add reusable instructions for the agent".to_string(),
+                ),
+                (
+                    "+ Import from GitHub URL…".to_string(),
+                    "Paste any github.com repo, folder, or SKILL.md URL".to_string(),
+                ),
+            ];
             for s in &app.skills {
                 let st = if s.enabled { "on" } else { "off" };
                 list.push((s.name.clone(), format!("{} [{st}]", s.description)));
             }
             (
-                " Skills  (Enter use · Space toggle · n new · d del · Esc close) ",
+                " Skills  (Enter use · Space toggle · g GitHub · n new · d del) ",
                 list,
                 *selected,
             )
+        }
+        Overlay::SkillImportGitHub { field, url, name } => {
+            draw_two_field_form(
+                f,
+                transcript_area,
+                " Import Skill from GitHub ",
+                *field,
+                ("URL", url, "https://github.com/owner/repo/tree/main/skills/..."),
+                ("Name", name, "(optional — auto-detected from URL)"),
+                "Tab next field · Enter import · Esc back",
+            );
+            return;
         }
         Overlay::SkillCreate {
             field,
@@ -1086,20 +1104,40 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             draw_mcp_add_overlay(f, transcript_area, *is_http, *field, name, target);
             return;
         }
-        Overlay::PluginsManager { selected } => (
-            " Plugins  (Enter/Space toggle · d uninstall · Esc close) ",
-            app.plugins
+        Overlay::PluginsManager { selected } => {
+            let mut list = vec![(
+                "+ Browse plugin catalog…".to_string(),
+                "Install official Ajelix plugins in 1 click".to_string(),
+            )];
+            for p in &app.plugins {
+                let st = if p.enabled { "on" } else { "off" };
+                list.push((
+                    p.name.clone(),
+                    format!("v{} · {} skill(s) [{}]", p.version, p.skill_ids.len(), st),
+                ));
+            }
+            (
+                " Plugins  (Enter/Space toggle · c catalog · d uninstall · Esc close) ",
+                list,
+                *selected,
+            )
+        }
+        Overlay::PluginCatalog { selected } => {
+            let list: Vec<(String, String)> = app
+                .plugin_catalog
                 .iter()
-                .map(|p| {
-                    let st = if p.enabled { "on" } else { "off" };
-                    (
-                        p.name.clone(),
-                        format!("v{} · {} skill(s) [{}]", p.version, p.skill_ids.len(), st),
-                    )
+                .map(|c| {
+                    let installed = app.plugins.iter().any(|p| p.name == c.name);
+                    let badge = if installed { " [installed]" } else { "" };
+                    (c.name.clone(), format!("{}{badge}", c.description))
                 })
-                .collect(),
-            *selected,
-        ),
+                .collect();
+            (
+                " Plugin Catalog  (Enter install · Esc back) ",
+                list,
+                *selected,
+            )
+        }
         Overlay::DeviceLogin {
             verification_uri,
             user_code,
@@ -1461,6 +1499,74 @@ fn draw_device_login_overlay(
         .border_style(Style::default().fg(BRAND))
         .title(Span::styled(
             " Sign in to Ajelix Cloud ",
+            Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn draw_two_field_form(
+    f: &mut Frame,
+    transcript_area: Rect,
+    title: &str,
+    field: usize,
+    f0: (&str, &str, &str),
+    f1: (&str, &str, &str),
+    footer: &str,
+) {
+    let height = 8u16.min(transcript_area.height);
+    let width = transcript_area.width.min(76);
+    let rect = Rect {
+        x: transcript_area.x.saturating_add(1),
+        y: transcript_area
+            .y
+            .saturating_add(transcript_area.height.saturating_sub(height)),
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+
+    let row = |idx: usize, label: &str, val: &str, placeholder: &str| {
+        let active = idx == field;
+        let marker = if active { " ▸ " } else { "   " };
+        let val_style = if active {
+            Style::default().fg(Color::White).bg(BRAND)
+        } else if val.is_empty() {
+            Style::default().fg(DIM)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        let display = if val.is_empty() && !active {
+            placeholder.to_string()
+        } else {
+            let max_vis = width.saturating_sub(18) as usize;
+            let count = val.chars().count();
+            if count > max_vis && max_vis > 4 {
+                let tail: String = val.chars().skip(count - (max_vis - 1)).collect();
+                format!("…{tail}")
+            } else {
+                val.to_string()
+            }
+        };
+        Line::from(vec![
+            Span::styled(marker, Style::default().fg(BRAND_SOFT)),
+            Span::styled(format!("{label:<8}"), Style::default().fg(MUTED)),
+            Span::styled(format!(" {display} "), val_style),
+        ])
+    };
+
+    let lines = vec![
+        Line::from(""),
+        row(0, f0.0, f0.1, f0.2),
+        row(1, f1.0, f1.1, f1.2),
+        Line::from(""),
+        Line::from(Span::styled(format!("   {footer}"), Style::default().fg(DIM))),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BRAND_SOFT))
+        .title(Span::styled(
+            title,
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(Paragraph::new(lines).block(block), rect);

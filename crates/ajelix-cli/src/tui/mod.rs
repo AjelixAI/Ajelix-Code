@@ -11,7 +11,7 @@ use ajelix_desktop_lib::models::{
     AgentDefinition, ChatSummary, McpManifest, McpTransport, Playbook, PlaybookRunRecord,
     PlaybookSchedule, Project, RunState, Skill,
 };
-use ajelix_desktop_lib::plugins::InstalledPlugin;
+use ajelix_desktop_lib::plugins::{CatalogPlugin, InstalledPlugin};
 use ajelix_desktop_lib::provider_config::{ProviderView, UpsertProviderRequest};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -138,6 +138,11 @@ pub enum Overlay {
         description: String,
         content: String,
     },
+    SkillImportGitHub {
+        field: usize, // 0=url, 1=name (optional)
+        url: String,
+        name: String,
+    },
     McpManager { selected: usize },
     McpAdd {
         is_http: bool,
@@ -146,6 +151,7 @@ pub enum Overlay {
         target: String,
     },
     PluginsManager { selected: usize },
+    PluginCatalog { selected: usize },
     Login {
         url: String,
         pasted: String,
@@ -220,6 +226,7 @@ pub struct App {
     pub skills: Vec<Skill>,
     pub mcp_servers: Vec<McpManifest>,
     pub plugins: Vec<InstalledPlugin>,
+    pub plugin_catalog: Vec<CatalogPlugin>,
     pub recent_chats: Vec<ChatSummary>,
     pub workspace_files: Vec<String>,
     pub active_model: Option<String>,
@@ -746,6 +753,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         skills,
         mcp_servers,
         plugins,
+        plugin_catalog: Vec::new(),
         recent_chats,
         workspace_files,
         active_model,
@@ -1061,6 +1069,11 @@ async fn handle_term_event(
                     0 => name.push_str(&cleaned),
                     1 => description.push_str(&cleaned),
                     2 => content.push_str(&cleaned),
+                    _ => {}
+                },
+                Overlay::SkillImportGitHub { field, url, name } => match *field {
+                    0 => url.push_str(&cleaned),
+                    1 => name.push_str(&cleaned),
                     _ => {}
                 },
                 Overlay::ProviderAdd {
@@ -1929,7 +1942,7 @@ async fn handle_key(
             return;
         }
         Overlay::SkillsPicker { selected } => {
-            let count = app.skills.len() + 1; // 0 = "+ New skill…"
+            let count = app.skills.len() + 2; // 0 = "+ New skill…", 1 = "+ Import from GitHub URL…"
             match key.code {
                 KeyCode::Esc => app.overlay = Overlay::None,
                 KeyCode::Up => {
@@ -1952,9 +1965,16 @@ async fn handle_key(
                         content: String::new(),
                     };
                 }
+                KeyCode::Char('g') | KeyCode::Char('G') => {
+                    app.overlay = Overlay::SkillImportGitHub {
+                        field: 0,
+                        url: String::new(),
+                        name: String::new(),
+                    };
+                }
                 KeyCode::Char(' ') => {
-                    if selected > 0 {
-                        if let Some(mut sk) = app.skills.get(selected - 1).cloned() {
+                    if selected >= 2 {
+                        if let Some(mut sk) = app.skills.get(selected - 2).cloned() {
                             sk.enabled = !sk.enabled;
                             let next = sk.enabled;
                             if rt.products.save_skill(sk.clone()).is_ok() {
@@ -1969,11 +1989,11 @@ async fn handle_key(
                     }
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
-                    if selected > 0 {
-                        if let Some(sk) = app.skills.get(selected - 1).cloned() {
+                    if selected >= 2 {
+                        if let Some(sk) = app.skills.get(selected - 2).cloned() {
                             if rt.products.delete_skill(&sk.id).is_ok() {
                                 app.skills = rt.products.skills().unwrap_or_default();
-                                let next_sel = selected.min(app.skills.len());
+                                let next_sel = selected.min(app.skills.len() + 1);
                                 app.overlay = Overlay::SkillsPicker { selected: next_sel };
                                 app.set_notice(format!("Deleted skill {}", sk.name));
                             }
@@ -1988,7 +2008,13 @@ async fn handle_key(
                             description: String::new(),
                             content: String::new(),
                         };
-                    } else if let Some(sk) = app.skills.get(selected - 1).cloned() {
+                    } else if selected == 1 {
+                        app.overlay = Overlay::SkillImportGitHub {
+                            field: 0,
+                            url: String::new(),
+                            name: String::new(),
+                        };
+                    } else if let Some(sk) = app.skills.get(selected - 2).cloned() {
                         app.overlay = Overlay::None;
                         let prefix = format!("Use skill '{}': ", sk.name);
                         app.input.insert_str(0, &prefix);
@@ -1999,6 +2025,53 @@ async fn handle_key(
                 }
                 _ => {}
             }
+            return;
+        }
+        Overlay::SkillImportGitHub {
+            mut field,
+            mut url,
+            mut name,
+        } => {
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::SkillsPicker { selected: 1 };
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Down | KeyCode::BackTab | KeyCode::Up => {
+                    field = (field + 1) % 2;
+                }
+                KeyCode::Backspace => match field {
+                    0 => { url.pop(); }
+                    1 => { name.pop(); }
+                    _ => {}
+                },
+                KeyCode::Char(c) if !is_ctrl_only => match field {
+                    0 => url.push(c),
+                    1 => name.push(c),
+                    _ => {}
+                },
+                KeyCode::Enter => {
+                    let trimmed_url = url.trim().to_string();
+                    if trimmed_url.is_empty() {
+                        app.set_notice("Paste a GitHub URL (e.g. https://github.com/owner/repo)");
+                    } else {
+                        app.set_notice("Importing skill from GitHub…");
+                        match import_skill_from_github(rt, &trimmed_url, name.trim()).await {
+                            Ok(saved) => {
+                                app.skills = rt.products.skills().unwrap_or_default();
+                                app.set_notice(format!("Imported skill '{}'", saved.name));
+                                app.overlay = Overlay::SkillsPicker {
+                                    selected: app.skills.len() + 1,
+                                };
+                                return;
+                            }
+                            Err(e) => app.set_notice(format!("Import failed: {e}")),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::SkillImportGitHub { field, url, name };
             return;
         }
         Overlay::SkillCreate {
@@ -2189,7 +2262,7 @@ async fn handle_key(
             return;
         }
         Overlay::PluginsManager { selected } => {
-            let count = app.plugins.len();
+            let count = app.plugins.len() + 1; // 0 = "+ Browse plugin catalog…"
             match key.code {
                 KeyCode::Esc => app.overlay = Overlay::None,
                 KeyCode::Up => {
@@ -2204,11 +2277,47 @@ async fn handle_key(
                         };
                     }
                 }
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    app.set_notice("Fetching plugin catalog…");
+                    match ajelix_desktop_lib::plugins::fetch_catalog(
+                        ajelix_desktop_lib::plugins::PLUGIN_CATALOG_URL,
+                    )
+                    .await
+                    {
+                        Ok(cat) => {
+                            app.plugin_catalog = cat.plugins;
+                            app.overlay = Overlay::PluginCatalog { selected: 0 };
+                            app.set_notice(format!(
+                                "Loaded {} catalog plugin(s)",
+                                app.plugin_catalog.len()
+                            ));
+                        }
+                        Err(e) => app.set_notice(format!("Catalog error: {e}")),
+                    }
+                }
                 KeyCode::Enter | KeyCode::Char(' ') => {
-                    if let Some(pl) = app.plugins.get(selected).cloned() {
+                    if selected == 0 {
+                        app.set_notice("Fetching plugin catalog…");
+                        match ajelix_desktop_lib::plugins::fetch_catalog(
+                            ajelix_desktop_lib::plugins::PLUGIN_CATALOG_URL,
+                        )
+                        .await
+                        {
+                            Ok(cat) => {
+                                app.plugin_catalog = cat.plugins;
+                                app.overlay = Overlay::PluginCatalog { selected: 0 };
+                                app.set_notice(format!(
+                                    "Loaded {} catalog plugin(s)",
+                                    app.plugin_catalog.len()
+                                ));
+                            }
+                            Err(e) => app.set_notice(format!("Catalog error: {e}")),
+                        }
+                    } else if let Some(pl) = app.plugins.get(selected - 1).cloned() {
                         let next = !pl.enabled;
                         if rt.products.set_plugin_enabled(&pl.id, next).is_ok() {
                             app.plugins = rt.products.plugins().unwrap_or_default();
+                            app.skills = rt.products.skills().unwrap_or_default();
                             app.set_notice(format!(
                                 "Plugin {} → {}",
                                 pl.name,
@@ -2218,12 +2327,57 @@ async fn handle_key(
                     }
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
-                    if let Some(pl) = app.plugins.get(selected).cloned() {
-                        if rt.products.uninstall_plugin(&pl.id).is_ok() {
-                            app.plugins = rt.products.plugins().unwrap_or_default();
-                            let next_sel = selected.min(app.plugins.len().saturating_sub(1));
-                            app.overlay = Overlay::PluginsManager { selected: next_sel };
-                            app.set_notice(format!("Uninstalled {}", pl.name));
+                    if selected > 0 {
+                        if let Some(pl) = app.plugins.get(selected - 1).cloned() {
+                            if rt.products.uninstall_plugin(&pl.id).is_ok() {
+                                app.plugins = rt.products.plugins().unwrap_or_default();
+                                app.skills = rt.products.skills().unwrap_or_default();
+                                let next_sel = selected.min(app.plugins.len());
+                                app.overlay = Overlay::PluginsManager { selected: next_sel };
+                                app.set_notice(format!("Uninstalled {}", pl.name));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::PluginCatalog { selected } => {
+            let count = app.plugin_catalog.len();
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::PluginsManager { selected: 0 };
+                }
+                KeyCode::Up => {
+                    app.overlay = Overlay::PluginCatalog {
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        app.overlay = Overlay::PluginCatalog {
+                            selected: (selected + 1).min(count - 1),
+                        };
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(entry) = app.plugin_catalog.get(selected).cloned() {
+                        app.set_notice(format!("Installing {}…", entry.name));
+                        match install_catalog_plugin(rt, &entry).await {
+                            Ok(inst) => {
+                                app.plugins = rt.products.plugins().unwrap_or_default();
+                                app.skills = rt.products.skills().unwrap_or_default();
+                                app.set_notice(format!(
+                                    "Installed {} ({} skill(s))",
+                                    inst.name,
+                                    inst.skill_ids.len()
+                                ));
+                                app.overlay = Overlay::PluginsManager {
+                                    selected: app.plugins.len(),
+                                };
+                            }
+                            Err(e) => app.set_notice(format!("Install failed: {e}")),
                         }
                     }
                 }
@@ -3002,6 +3156,177 @@ async fn complete_tui_login(
             app.set_notice("Sign-in failed");
         }
     }
+}
+
+async fn install_catalog_plugin(
+    rt: &CliRuntime,
+    entry: &CatalogPlugin,
+) -> std::result::Result<InstalledPlugin, String> {
+    let bytes = ajelix_desktop_lib::plugins::download_archive(&entry.source)
+        .await
+        .map_err(|e| e.to_string())?;
+    let files = ajelix_desktop_lib::plugins::read_archive(&bytes).map_err(|e| e.to_string())?;
+    let files = ajelix_desktop_lib::plugins::strip_archive_root(files);
+    let label = if entry.source.is_empty() {
+        format!("catalog:{}", entry.name)
+    } else {
+        entry.source.clone()
+    };
+    rt.products
+        .install_plugin_from_archive(files, entry.subdirectory.as_deref(), &label)
+        .map_err(|e| e.to_string())
+}
+
+async fn import_skill_from_github(
+    rt: &CliRuntime,
+    raw_url: &str,
+    explicit_name: &str,
+) -> std::result::Result<Skill, String> {
+    let cleaned = raw_url.trim().trim_end_matches('/');
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(ajelix_desktop_lib::auth::USER_AGENT)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let (inferred_name, content) = if cleaned.starts_with("https://raw.githubusercontent.com/")
+        || cleaned.starts_with("http://raw.githubusercontent.com/")
+    {
+        let text = http
+            .get(cleaned)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| format!("GitHub returned HTTP {}", e.status().map(|s| s.as_u16()).unwrap_or(0)))?
+            .text()
+            .await
+            .map_err(|e| e.to_string())?;
+        let fname = cleaned
+            .rsplit('/')
+            .next()
+            .unwrap_or("imported-skill")
+            .trim_end_matches(".md")
+            .to_string();
+        (fname, text)
+    } else {
+        let stripped = cleaned
+            .strip_prefix("https://github.com/")
+            .or_else(|| cleaned.strip_prefix("http://github.com/"))
+            .or_else(|| cleaned.strip_prefix("https://www.github.com/"))
+            .unwrap_or(cleaned);
+        let parts: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() < 2 {
+            return Err("Expected https://github.com/owner/repo (or owner/repo)".to_string());
+        }
+        let owner = parts[0];
+        let repo = parts[1].trim_end_matches(".git");
+
+        if parts.len() >= 5 && parts[2] == "blob" {
+            let git_ref = parts[3];
+            let file_path = parts[4..].join("/");
+            let raw = format!("https://raw.githubusercontent.com/{owner}/{repo}/{git_ref}/{file_path}");
+            let text = http
+                .get(&raw)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+                .error_for_status()
+                .map_err(|e| format!("GitHub returned HTTP {}", e.status().map(|s| s.as_u16()).unwrap_or(0)))?
+                .text()
+                .await
+                .map_err(|e| e.to_string())?;
+            let fname = parts
+                .last()
+                .copied()
+                .unwrap_or(repo)
+                .trim_end_matches(".md")
+                .to_string();
+            (fname, text)
+        } else {
+            let (archive_url, fallback_url, subdir, inferred) =
+                if parts.len() >= 4 && parts[2] == "tree" {
+                    let git_ref = parts[3];
+                    let sub = parts[4..].join("/");
+                    let name_guess = parts.last().copied().unwrap_or(repo).to_string();
+                    (
+                        format!("https://codeload.github.com/{owner}/{repo}/tar.gz/refs/heads/{git_ref}"),
+                        Some(format!("https://codeload.github.com/{owner}/{repo}/tar.gz/{git_ref}")),
+                        sub,
+                        name_guess,
+                    )
+                } else {
+                    (
+                        format!("https://codeload.github.com/{owner}/{repo}/tar.gz/refs/heads/main"),
+                        Some(format!("https://codeload.github.com/{owner}/{repo}/tar.gz/refs/heads/master")),
+                        String::new(),
+                        repo.to_string(),
+                    )
+                };
+
+            let mut resp = http.get(&archive_url).send().await.map_err(|e| e.to_string())?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                if let Some(fb) = fallback_url {
+                    resp = http.get(&fb).send().await.map_err(|e| e.to_string())?;
+                }
+            }
+            if !resp.status().is_success() {
+                return Err(format!("GitHub returned HTTP {}", resp.status().as_u16()));
+            }
+            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+            let files = ajelix_desktop_lib::plugins::read_archive(&bytes).map_err(|e| e.to_string())?;
+            let files = ajelix_desktop_lib::plugins::strip_archive_root(files);
+
+            let prefix = if subdir.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", subdir.trim_matches('/'))
+            };
+            let mut skill_md: Option<String> = None;
+            let mut any_md: Option<String> = None;
+            for (path, data) in files {
+                let norm = path.replace('\\', "/");
+                if !prefix.is_empty() && !norm.starts_with(&prefix) {
+                    continue;
+                }
+                let lower = norm.to_ascii_lowercase();
+                if lower.ends_with("skill.md") {
+                    if let Ok(s) = String::from_utf8(data) {
+                        skill_md = Some(s);
+                        break;
+                    }
+                } else if any_md.is_none() && lower.ends_with(".md") {
+                    if let Ok(s) = String::from_utf8(data) {
+                        any_md = Some(s);
+                    }
+                }
+            }
+            let text = skill_md
+                .or(any_md)
+                .ok_or_else(|| "No SKILL.md or .md file found in that GitHub path".to_string())?;
+            (inferred, text)
+        }
+    };
+
+    if content.trim().is_empty() {
+        return Err("Skill file is empty".to_string());
+    }
+    let final_name = if explicit_name.is_empty() {
+        inferred_name
+    } else {
+        explicit_name.to_string()
+    };
+    let sk = Skill {
+        id: String::new(),
+        name: final_name,
+        description: format!("Imported from {cleaned}"),
+        content,
+        enabled: true,
+        created_at: String::new(),
+        updated_at: String::new(),
+        extra: Default::default(),
+    };
+    rt.products.save_skill(sk).map_err(|e| e.to_string())
 }
 
 pub fn next_cron_preview(expr: &str) -> Option<String> {
