@@ -54,8 +54,16 @@ pub enum TranscriptItem {
         output: String,
         added: Option<u64>,
         removed: Option<u64>,
+        started_at: Instant,
+        duration_ms: Option<u64>,
         running: bool,
         is_error: bool,
+    },
+    Receipt {
+        elapsed_secs: f32,
+        tool_count: usize,
+        added: u64,
+        removed: u64,
     },
     System {
         text: String,
@@ -189,6 +197,9 @@ pub struct App {
 
     pub is_running: bool,
     pub run_started_at: Option<Instant>,
+    pub turn_tool_count: usize,
+    pub turn_added: u64,
+    pub turn_removed: u64,
     pub spinner_tick: usize,
     pub expand_tools: bool,
     pub expand_reasoning: bool,
@@ -433,6 +444,7 @@ impl App {
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_string();
+                        self.turn_tool_count += 1;
                         self.items.push(TranscriptItem::Tool {
                             call_id,
                             name,
@@ -440,6 +452,8 @@ impl App {
                             output: String::new(),
                             added: None,
                             removed: None,
+                            started_at: Instant::now(),
+                            duration_ms: None,
                             running: true,
                             is_error: false,
                         });
@@ -462,6 +476,7 @@ impl App {
                             *s = summary;
                             *running = true;
                         } else {
+                            self.turn_tool_count += 1;
                             self.items.push(TranscriptItem::Tool {
                                 call_id: call_id.to_string(),
                                 name: name.to_string(),
@@ -469,6 +484,8 @@ impl App {
                                 output: String::new(),
                                 added: None,
                                 removed: None,
+                                started_at: Instant::now(),
+                                duration_ms: None,
                                 running: true,
                                 is_error: false,
                             });
@@ -503,10 +520,18 @@ impl App {
                                     .or_else(|| m.get("linesRemoved"))
                                     .and_then(Value::as_u64)
                             });
+                        if let Some(a) = added {
+                            self.turn_added += a;
+                        }
+                        if let Some(r) = removed {
+                            self.turn_removed += r;
+                        }
                         if let Some(TranscriptItem::Tool {
                             output,
                             added: a,
                             removed: r,
+                            started_at,
+                            duration_ms,
                             running,
                             is_error,
                             ..
@@ -516,6 +541,7 @@ impl App {
                             *output = result;
                             *a = added;
                             *r = removed;
+                            *duration_ms = Some(started_at.elapsed().as_millis() as u64);
                             *running = false;
                             *is_error = is_err;
                         }
@@ -589,6 +615,10 @@ impl App {
             }
             EngineStreamEvent::Done(done) => {
                 self.drain_smooth_stream(true);
+                let elapsed = self
+                    .run_started_at
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
                 self.is_running = false;
                 self.run_started_at = None;
                 self.pending_approval = None;
@@ -597,6 +627,13 @@ impl App {
                     self.set_notice("Run ended with error");
                 } else if done.state == RunState::Cancelled {
                     self.set_notice("Stopped");
+                } else if elapsed >= 0.2 {
+                    self.items.push(TranscriptItem::Receipt {
+                        elapsed_secs: elapsed,
+                        tool_count: self.turn_tool_count,
+                        added: self.turn_added,
+                        removed: self.turn_removed,
+                    });
                 }
             }
         }
@@ -678,6 +715,9 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         history_idx: None,
         is_running: false,
         run_started_at: None,
+        turn_tool_count: 0,
+        turn_added: 0,
+        turn_removed: 0,
         spinner_tick: 0,
         expand_tools: false,
         expand_reasoning: false,
@@ -1865,7 +1905,13 @@ async fn handle_key(
             }
         }
         KeyCode::Home => app.cursor = 0,
-        KeyCode::End => app.cursor = app.input.chars().count(),
+        KeyCode::End => {
+            if app.input.is_empty() && app.scroll_from_bottom > 0 {
+                app.scroll_from_bottom = 0;
+            } else {
+                app.cursor = app.input.chars().count();
+            }
+        }
         KeyCode::Backspace => app.backspace(),
         KeyCode::Delete => app.delete_char(),
         KeyCode::Enter => {
@@ -1925,6 +1971,8 @@ async fn submit_input(
                     output,
                     added: None,
                     removed: None,
+                    started_at: Instant::now(),
+                    duration_ms: Some(0),
                     running: false,
                     is_error: !ok,
                 });
@@ -1972,6 +2020,9 @@ async fn dispatch_user_prompt(
     app.scroll_from_bottom = 0;
     app.is_running = true;
     app.run_started_at = Some(Instant::now());
+    app.turn_tool_count = 0;
+    app.turn_added = 0;
+    app.turn_removed = 0;
     app.status_notice = None;
     app.status_notice_at = None;
 
@@ -2069,6 +2120,8 @@ async fn execute_slash_command(
                             output: if full.is_empty() { stat } else { full },
                             added: None,
                             removed: None,
+                            started_at: Instant::now(),
+                            duration_ms: Some(0),
                             running: false,
                             is_error: false,
                         });

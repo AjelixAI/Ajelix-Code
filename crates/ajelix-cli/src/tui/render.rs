@@ -6,17 +6,27 @@ use ratatui::Frame;
 
 use super::{App, Overlay, TranscriptItem, PROVIDER_PRESETS};
 
-// Calm, low-fatigue Ajelix terminal palette.
-const BRAND: Color = Color::Rgb(110, 24, 245);
-const BRAND_SOFT: Color = Color::Rgb(167, 139, 250);
-const MUTED: Color = Color::Rgb(128, 136, 150);
-const DIM: Color = Color::Rgb(86, 92, 106);
-const HAIRLINE: Color = Color::Rgb(54, 60, 72);
-const OK: Color = Color::Rgb(52, 211, 153);
-const WARN: Color = Color::Rgb(245, 158, 11);
-const ERR: Color = Color::Rgb(248, 113, 113);
-const CODE_BG: Color = Color::Rgb(28, 32, 40);
-const USER_BG: Color = Color::Rgb(32, 30, 44);
+// WCAG AA/AAA compliant calm Ajelix terminal palette (all readable text >= 5.9:1 on #121216).
+const BRAND: Color = Color::Rgb(110, 24, 245); // #6E18F5 — fills with white text (7.1:1 AAA) & borders
+const BRAND_SOFT: Color = Color::Rgb(183, 148, 255); // #B794FF — 7.8:1 AAA foreground accent
+const TEXT: Color = Color::Rgb(243, 244, 246); // #F3F4F6 — 16.5:1 AAA primary prose
+const MUTED: Color = Color::Rgb(180, 188, 203); // #B4BCCB — 9.6:1 AAA secondary text
+const DIM: Color = Color::Rgb(140, 149, 166); // #8C95A6 — 5.9:1 AA+ metadata & hints
+const HAIRLINE: Color = Color::Rgb(64, 70, 84); // subtle non-text structural divider
+const OK: Color = Color::Rgb(74, 222, 128); // #4ADE80 — 10.8:1 AAA
+const WARN: Color = Color::Rgb(251, 191, 36); // #FBBF24 — 11.2:1 AAA
+const ERR: Color = Color::Rgb(252, 165, 165); // #FCA5A5 — 9.4:1 AAA
+const CODE_BG: Color = Color::Rgb(30, 34, 44);
+const USER_BG: Color = Color::Rgb(34, 31, 48);
+
+// Real Ajelix open-bottom apex logo mark with vertical violet gradient.
+const AJELIX_LOGO: &[(&str, Color)] = &[
+    ("    ▄█▄    ", Color::Rgb(196, 181, 253)),
+    ("   ▄█▀█▄   ", Color::Rgb(177, 148, 255)),
+    ("  ▄█▀ ▀█▄  ", Color::Rgb(152, 110, 255)),
+    (" ▄█▀ ▄▄▄█▄ ", Color::Rgb(130, 74, 250)),
+    (" ▀▀  ▀▀▀▀▀ ", Color::Rgb(110, 24, 245)),
+];
 
 const PULSE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_CONTENT_WIDTH: u16 = 98;
@@ -83,8 +93,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .split(area);
 
     let mut left = vec![
-        Span::styled("◆ ", Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
-        Span::styled("ajelix", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled("▲ ", Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD)),
+        Span::styled("ajelix", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
         Span::styled("  ", Style::default()),
         Span::styled(app.project.name.clone(), Style::default().fg(MUTED)),
     ];
@@ -123,13 +133,15 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let pulse = PULSE[app.spinner_tick % PULSE.len()];
+    let content_width = inner.width.max(24) as usize;
+    let last_idx = app.items.len().saturating_sub(1);
 
-    for item in &app.items {
+    for (item_idx, item) in app.items.iter().enumerate() {
         match item {
             TranscriptItem::User { text } => {
                 lines.push(Line::from(""));
                 for (idx, line) in text.lines().enumerate() {
-                    let prefix = if idx == 0 { " › " } else { "   " };
+                    let prefix = if idx == 0 { " ▎ " } else { " │ " };
                     lines.push(Line::from(vec![
                         Span::styled(
                             prefix,
@@ -140,7 +152,10 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                         ),
                         Span::styled(
                             format!("{line} "),
-                            Style::default().bg(USER_BG).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(TEXT)
+                                .bg(USER_BG)
+                                .add_modifier(Modifier::BOLD),
                         ),
                     ]));
                 }
@@ -193,7 +208,8 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                     }
                 }
                 if !content.is_empty() {
-                    render_markdown_lines(content, &mut lines);
+                    let show_caret = app.is_running && item_idx == last_idx;
+                    render_markdown_lines(content, content_width, show_caret, &mut lines);
                     lines.push(Line::from(""));
                 }
             }
@@ -203,6 +219,8 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 output,
                 added,
                 removed,
+                started_at,
+                duration_ms,
                 running,
                 is_error,
                 ..
@@ -215,10 +233,10 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                     ("✓", OK)
                 };
                 let mut spans = vec![
-                    Span::raw("  "),
+                    Span::styled("  │ ", Style::default().fg(HAIRLINE)),
                     Span::styled(glyph, Style::default().fg(color)),
                     Span::raw(" "),
-                    Span::styled(name.clone(), Style::default().fg(MUTED)),
+                    Span::styled(name.clone(), Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
                 ];
                 if !summary.is_empty() {
                     spans.push(Span::styled(
@@ -236,6 +254,22 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                         spans.push(Span::styled(format!(" -{r}"), Style::default().fg(ERR)));
                     }
                 }
+                if *running {
+                    let secs = started_at.elapsed().as_secs_f32();
+                    if secs >= 0.2 {
+                        spans.push(Span::styled(
+                            format!("  {secs:.1}s"),
+                            Style::default().fg(BRAND_SOFT),
+                        ));
+                    }
+                } else if let Some(ms) = duration_ms {
+                    if *ms >= 150 {
+                        spans.push(Span::styled(
+                            format!("  {:.1}s", (*ms as f32) / 1000.0),
+                            Style::default().fg(DIM),
+                        ));
+                    }
+                }
                 lines.push(Line::from(spans));
 
                 if app.expand_tools && !output.is_empty() {
@@ -250,18 +284,47 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                             Style::default().fg(DIM)
                         };
                         lines.push(Line::from(vec![
-                            Span::styled("    │ ", Style::default().fg(DIM)),
+                            Span::styled("  │   ", Style::default().fg(HAIRLINE)),
                             Span::styled(out_line.to_string(), style),
                         ]));
                     }
                     let total = output.lines().count();
                     if total > 18 {
                         lines.push(Line::from(Span::styled(
-                            format!("    │ … {} more lines", total - 18),
+                            format!("  │   … {} more lines", total - 18),
                             Style::default().fg(DIM),
                         )));
                     }
                 }
+            }
+            TranscriptItem::Receipt {
+                elapsed_secs,
+                tool_count,
+                added,
+                removed,
+            } => {
+                let mut spans = vec![
+                    Span::styled("  ✓ ", Style::default().fg(OK)),
+                    Span::styled(format!("{elapsed_secs:.1}s"), Style::default().fg(DIM)),
+                ];
+                if *tool_count > 0 {
+                    let noun = if *tool_count == 1 { "tool" } else { "tools" };
+                    spans.push(Span::styled(
+                        format!(" · {tool_count} {noun}"),
+                        Style::default().fg(DIM),
+                    ));
+                }
+                if *added > 0 || *removed > 0 {
+                    spans.push(Span::styled(" · ", Style::default().fg(DIM)));
+                    if *added > 0 {
+                        spans.push(Span::styled(format!("+{added} "), Style::default().fg(OK)));
+                    }
+                    if *removed > 0 {
+                        spans.push(Span::styled(format!("-{removed}"), Style::default().fg(ERR)));
+                    }
+                }
+                lines.push(Line::from(spans));
+                lines.push(Line::from(""));
             }
             TranscriptItem::System { text, is_error } => {
                 let color = if *is_error { ERR } else { MUTED };
@@ -280,9 +343,21 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
             .run_started_at
             .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f32()))
             .unwrap_or_default();
+        let active_tool = app.items.iter().rev().find_map(|it| match it {
+            TranscriptItem::Tool { name, running: true, .. } => Some(name.as_str()),
+            _ => None,
+        });
+        let phase = if let Some(tool) = active_tool {
+            format!("Running {tool}…")
+        } else if !app.pending_content.is_empty() {
+            "Streaming…".to_string()
+        } else {
+            "Thinking…".to_string()
+        };
         lines.push(Line::from(vec![
             Span::styled(format!("  {pulse} "), Style::default().fg(BRAND_SOFT)),
-            Span::styled(format!("working{elapsed}"), Style::default().fg(DIM)),
+            Span::styled(phase, Style::default().fg(MUTED)),
+            Span::styled(elapsed, Style::default().fg(DIM)),
         ]));
     }
 
@@ -305,39 +380,80 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
-    let top_pad = inner.height.saturating_sub(7) / 3;
+    let top_pad = inner.height.saturating_sub(11) / 3;
     let mut lines = Vec::new();
     for _ in 0..top_pad {
         lines.push(Line::from(""));
     }
-    lines.push(Line::from(vec![
-        Span::styled("  ◆ ", Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
-        Span::styled("AjelixCode", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(
-            format!("  v{}", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(DIM),
-        ),
-    ]));
-    lines.push(Line::from(Span::styled(
-        format!("    {}", app.project.path),
-        Style::default().fg(DIM),
-    )));
+
+    let model_label = app.active_model_label();
+    let workspace_line = if let Some(b) = &app.git_branch {
+        format!("{} · {b}", app.project.name)
+    } else {
+        app.project.name.clone()
+    };
+    let account_line = if app.signed_in {
+        if !app.billing_badge.is_empty() {
+            format!("{} · {}", app.account_label, app.billing_badge)
+        } else {
+            app.account_label.clone()
+        }
+    } else {
+        "Type /login to sign in · /providers for local models".to_string()
+    };
+
+    let side_info: [Vec<Span<'static>>; 5] = [
+        vec![
+            Span::styled("AjelixCode", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("  v{}", env!("CARGO_PKG_VERSION")),
+                Style::default().fg(DIM),
+            ),
+        ],
+        vec![Span::styled(workspace_line, Style::default().fg(MUTED))],
+        vec![
+            Span::styled(model_label, Style::default().fg(BRAND_SOFT)),
+            Span::styled("  ·  ", Style::default().fg(DIM)),
+            Span::styled(app.active_agent_name.clone(), Style::default().fg(MUTED)),
+        ],
+        vec![Span::styled(account_line, Style::default().fg(DIM))],
+        vec![Span::styled(app.project.path.clone(), Style::default().fg(DIM))],
+    ];
+
+    for (idx, (art, color)) in AJELIX_LOGO.iter().enumerate() {
+        let mut row = vec![
+            Span::raw("  "),
+            Span::styled(*art, Style::default().fg(*color)),
+            Span::raw("   "),
+        ];
+        if let Some(info) = side_info.get(idx) {
+            row.extend(info.clone());
+        }
+        lines.push(Line::from(row));
+    }
+
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled("    @file", Style::default().fg(BRAND_SOFT)),
-        Span::styled(" reference file   ", Style::default().fg(DIM)),
-        Span::styled("/model", Style::default().fg(BRAND_SOFT)),
-        Span::styled(" switch model   ", Style::default().fg(DIM)),
-        Span::styled("/resume", Style::default().fg(BRAND_SOFT)),
-        Span::styled(" continue   ", Style::default().fg(DIM)),
-        Span::styled("Shift+Tab", Style::default().fg(BRAND_SOFT)),
+        Span::raw("  "),
+        Span::styled(" @file ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
+        Span::styled(" attach   ", Style::default().fg(DIM)),
+        Span::styled(" /model ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
+        Span::styled(" switch   ", Style::default().fg(DIM)),
+        Span::styled(" /init ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
+        Span::styled(" AGENTS.md   ", Style::default().fg(DIM)),
+        Span::styled(" Shift+Tab ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)),
         Span::styled(" code / plan", Style::default().fg(DIM)),
     ]));
 
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_markdown_lines(text: &str, out: &mut Vec<Line<'static>>) {
+fn render_markdown_lines(
+    text: &str,
+    max_width: usize,
+    show_caret: bool,
+    out: &mut Vec<Line<'static>>,
+) {
     let mut in_code = false;
     for raw in text.lines() {
         let trimmed = raw.trim_start();
@@ -345,33 +461,34 @@ fn render_markdown_lines(text: &str, out: &mut Vec<Line<'static>>) {
             in_code = !in_code;
             let lang = trimmed.trim_start_matches('`').trim();
             if in_code {
-                out.push(Line::from(Span::styled(
-                    if lang.is_empty() {
-                        "  ┌──".to_string()
-                    } else {
-                        format!("  ┌── {lang}")
-                    },
-                    Style::default().fg(DIM),
-                )));
+                out.push(Line::from(vec![
+                    Span::styled("  ┌─ ", Style::default().fg(HAIRLINE)),
+                    Span::styled(
+                        if lang.is_empty() {
+                            "code".to_string()
+                        } else {
+                            lang.to_string()
+                        },
+                        Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
             } else {
                 out.push(Line::from(Span::styled(
                     "  └──",
-                    Style::default().fg(DIM),
+                    Style::default().fg(HAIRLINE),
                 )));
             }
             continue;
         }
         if in_code {
             out.push(Line::from(vec![
-                Span::styled("  │ ", Style::default().fg(DIM)),
-                Span::styled(raw.to_string(), Style::default().bg(CODE_BG)),
+                Span::styled("  │ ", Style::default().fg(HAIRLINE)),
+                Span::styled(format!(" {raw} "), Style::default().fg(TEXT).bg(CODE_BG)),
             ]));
-        } else if let Some(h) = trimmed.strip_prefix("### ") {
-            out.push(Line::from(Span::styled(
-                format!("  {h}"),
-                Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
-            )));
-        } else if let Some(h) = trimmed.strip_prefix("## ") {
+        } else if let Some(h) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+        {
             out.push(Line::from(Span::styled(
                 format!("  {h}"),
                 Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
@@ -379,20 +496,81 @@ fn render_markdown_lines(text: &str, out: &mut Vec<Line<'static>>) {
         } else if let Some(h) = trimmed.strip_prefix("# ") {
             out.push(Line::from(Span::styled(
                 format!("  {h}"),
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             )));
         } else if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
         {
-            let mut spans = vec![Span::styled("  • ", Style::default().fg(BRAND_SOFT))];
-            spans.extend(parse_inline_spans_no_indent(item));
-            out.push(Line::from(spans));
+            push_wrapped_markdown(
+                item,
+                Span::styled("  • ", Style::default().fg(BRAND_SOFT)),
+                Span::raw("    "),
+                max_width,
+                out,
+            );
         } else {
-            let mut spans = vec![Span::raw("  ")];
-            spans.extend(parse_inline_spans_no_indent(raw));
-            out.push(Line::from(spans));
+            push_wrapped_markdown(
+                raw,
+                Span::raw("  "),
+                Span::raw("  "),
+                max_width,
+                out,
+            );
         }
+    }
+
+    if show_caret {
+        if let Some(last) = out.last_mut() {
+            last.spans.push(Span::styled(
+                "▍",
+                Style::default().fg(BRAND_SOFT),
+            ));
+        }
+    }
+}
+
+fn push_wrapped_markdown(
+    text: &str,
+    first_prefix: Span<'static>,
+    cont_prefix: Span<'static>,
+    max_width: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    let prefix_w = first_prefix.width();
+    let avail = max_width.saturating_sub(prefix_w).max(16);
+    if text.trim().is_empty() {
+        out.push(Line::from(""));
+        return;
+    }
+
+    // Word-wrap while preserving inline markdown tokens cleanly.
+    let mut wrapped: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        let clen = current.chars().count();
+        if !current.is_empty() && clen + 1 + wlen > avail {
+            wrapped.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        wrapped.push(current);
+    }
+
+    for (i, chunk) in wrapped.into_iter().enumerate() {
+        let mut spans = vec![if i == 0 {
+            first_prefix.clone()
+        } else {
+            cont_prefix.clone()
+        }];
+        spans.extend(parse_inline_spans_no_indent(&chunk));
+        out.push(Line::from(spans));
     }
 }
 
@@ -625,7 +803,9 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     }
     f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
 
-    let hint = if app.is_running {
+    let hint = if app.scroll_from_bottom > 0 {
+        "↓ End / PgDn jump to latest"
+    } else if app.is_running {
         "Esc stop · Ctrl+T reasoning · Ctrl+O tools"
     } else {
         "Shift+Tab mode · / commands · Ctrl+C quit"
