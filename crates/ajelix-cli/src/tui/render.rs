@@ -6,7 +6,6 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use super::statue::{STATUE_H, STATUE_PIXELS, STATUE_W};
 use super::{
     next_cron_preview, App, Overlay, TranscriptItem, PROVIDER_PRESETS, REASONING_EFFORTS,
     SCHEDULE_MODES, SCHEDULE_PRESETS,
@@ -532,50 +531,63 @@ fn breathing_border_color(phase: f32) -> Color {
     Color::Rgb(r, g, b)
 }
 
-fn render_statue_lines(phase: f32) -> Vec<Line<'static>> {
-    let term_rows = STATUE_H / 2;
-    let mut out = Vec::with_capacity(term_rows);
+const LOGO_W: usize = 21;
+const LOGO_ROWS: usize = 10; // 20 vertical TrueColor half-block sub-rows
+
+fn is_ajelix_delta_px(x: usize, y: usize) -> bool {
+    if y == 0 || x >= LOGO_W {
+        return false;
+    }
+    let hw = (y - 1) / 2;
+    if x < 10usize.saturating_sub(hw) || x > 10 + hw {
+        return false;
+    }
+    if y >= 9 {
+        let ihw = (y - 9) / 2;
+        if x >= 10usize.saturating_sub(ihw) && x <= 10 + ihw {
+            if y >= 17 {
+                let bar_left = 10usize.saturating_sub((y - 16) / 2);
+                return x >= bar_left;
+            }
+            return false;
+        }
+    }
+    true
+}
+
+fn render_ajelix_logo_lines(phase: f32) -> Vec<Line<'static>> {
+    let mut out = Vec::with_capacity(LOGO_ROWS);
 
     let shade_px = |x: usize, y: usize| -> Option<(u8, u8, u8)> {
-        let (r, g, b, rb) = STATUE_PIXELS[y][x];
-        if rb == 0 {
+        if !is_ajelix_delta_px(x, y) {
             return None;
         }
-        let rim = ((rb - 1) as f32) / 255.0;
-        // Diagonal iris rim-light sweeping smoothly across the marble contours
-        let wave = ((x as f32) * 0.14 - (y as f32) * 0.12 - phase).cos();
-        let glow = wave.max(0.0).powf(2.3) * (0.18 + 0.82 * rim);
-        // Secondary subtle ambient breath on the deepest violet shadows
-        let ambient = ((phase * 0.5).sin() * 0.5 + 0.5) * 0.14 * rim;
-        let k = glow + ambient;
-        let nr = (r as f32 + 125.0 * k).min(255.0) as u8;
-        let ng = (g as f32 + 88.0 * k).min(255.0) as u8;
-        let nb = (b as f32 + 230.0 * k).min(255.0) as u8;
-        Some((nr, ng, nb))
+        let v = ((y as f32 - 1.0) / 18.0).clamp(0.0, 1.0);
+        // Signature Ajelix vertical gradient: luminous lavender apex -> electric iris -> deep violet base
+        let base_r = 204.0 + (102.0 - 204.0) * v;
+        let base_g = 188.0 + (44.0 - 188.0) * v;
+        let base_b = 255.0 + (222.0 - 255.0) * v;
+
+        // Subtle left-facet key light + 1.2s startup specular gleam settling on the upper apex bevel
+        let facet = ((10.0 - x as f32) * 0.014).clamp(-0.12, 0.14);
+        let wave = ((x as f32) * 0.24 - (y as f32) * 0.18 - phase).cos();
+        let gleam = wave.max(0.0).powf(3.0) * 0.34;
+        let lift = (facet + gleam).max(-0.10);
+
+        let r = (base_r + 120.0 * lift).clamp(0.0, 255.0) as u8;
+        let g = (base_g + 128.0 * lift).clamp(0.0, 255.0) as u8;
+        let b = (base_b + 80.0 * lift).clamp(0.0, 255.0) as u8;
+        Some((r, g, b))
     };
 
-    for row in 0..term_rows {
+    for row in 0..LOGO_ROWS {
         let y_top = row * 2;
         let y_bot = y_top + 1;
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(STATUE_W);
-        for x in 0..STATUE_W {
-            let top = shade_px(x, y_top);
-            let bot = shade_px(x, y_bot);
-            match (top, bot) {
-                (None, None) => {
-                    // Subtle breathing starlight motes floating in the negative space beside the laurel crown
-                    let mote = if (row == 2 && x == 8) || (row == 6 && x == 4) || (row == 11 && x == 7) {
-                        let s = ((phase * 0.9 + (row as f32)).sin() * 0.5 + 0.5).powf(2.0);
-                        let mr = (56.0 + 111.0 * s) as u8;
-                        let mg = (58.0 + 81.0 * s) as u8;
-                        let mb = (66.0 + 184.0 * s) as u8;
-                        let ch = if row == 2 { "✦" } else { "·" };
-                        Some(Span::styled(ch, Style::default().fg(Color::Rgb(mr, mg, mb))))
-                    } else {
-                        None
-                    };
-                    spans.push(mote.unwrap_or_else(|| Span::raw(" ")));
-                }
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(LOGO_W + 2);
+        spans.push(Span::raw("  "));
+        for x in 0..LOGO_W {
+            match (shade_px(x, y_top), shade_px(x, y_bot)) {
+                (None, None) => spans.push(Span::raw(" ")),
                 (Some((tr, tg, tb)), None) => {
                     spans.push(Span::styled(
                         "▀",
@@ -651,41 +663,56 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
         "Type /login to sign in · /providers for local models".to_string()
     };
 
-    // Full 2-column ajelix.com Hero Stage: Editorial Left + Living Marble Statue Right
-    let statue_rows = (STATUE_H / 2) as u16; // 19 rows
-    if inner.width >= 88 && inner.height >= statue_rows + 2 {
-        let vpad = inner.height.saturating_sub(statue_rows) / 2;
+    // Balanced 10-row AjelixCode Brand Lockup: 20-band TrueColor Ajelix Delta Mark + Editorial Grid
+    let hero_rows = LOGO_ROWS as u16;
+    if inner.width >= 68 && inner.height >= hero_rows + 2 {
+        let vpad = inner.height.saturating_sub(hero_rows) / 2;
+        let lockup_w = inner.width.min(88);
+        let hpad = (inner.width.saturating_sub(lockup_w)) / 2;
         let stage = Rect {
-            x: inner.x,
+            x: inner.x + hpad,
             y: inner.y + vpad,
-            width: inner.width,
-            height: statue_rows,
+            width: lockup_w,
+            height: hero_rows,
         };
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
+                Constraint::Length((LOGO_W + 5) as u16),
                 Constraint::Min(40),
-                Constraint::Length(STATUE_W as u16 + 1),
             ])
             .split(stage);
 
-        let cmd_row = |cmd: &'static str, desc: &'static str| -> Line<'static> {
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    format!(" {cmd:<11}"),
-                    Style::default().fg(BRAND_SOFT),
-                ),
-                Span::styled(format!("  {desc}"), Style::default().fg(DIM)),
-            ])
-        };
+        let dual_cmd =
+            |c1: &'static str, d1: &'static str, c2: &'static str, d2: &'static str| -> Line<'static> {
+                Line::from(vec![
+                    Span::styled(format!("{c1:<11}"), Style::default().fg(BRAND_SOFT)),
+                    Span::styled(format!("{d1:<19}"), Style::default().fg(DIM)),
+                    Span::styled(format!("{c2:<10}"), Style::default().fg(BRAND_SOFT)),
+                    Span::styled(d2, Style::default().fg(DIM)),
+                ])
+            };
 
-        let left_lines = vec![
-            Line::from(""),
+        let right_w = cols[1].width as usize;
+        let (clipped_path, _) = clip_str_to_width(&app.project.path, right_w.saturating_sub(1));
+        let rule_w = right_w.min(54);
+
+        let mut ws_spans = vec![Span::styled(app.project.name.clone(), Style::default().fg(MUTED))];
+        if let Some(b) = &app.git_branch {
+            ws_spans.push(Span::styled(" · ", Style::default().fg(DIM)));
+            ws_spans.push(Span::styled(b.clone(), Style::default().fg(BRAND_SOFT)));
+        }
+        ws_spans.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
+        ws_spans.push(Span::styled(model_line.clone(), Style::default().fg(MUTED)));
+
+        let right_lines = vec![
             Line::from(vec![
-                Span::raw("  "),
                 Span::styled(
-                    " ✦ AJELIX CODE ",
+                    "ajelix ",
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    " CODE ",
                     Style::default()
                         .fg(BRAND_SOFT)
                         .bg(BRAND_TINT)
@@ -696,50 +723,28 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
                     Style::default().fg(DIM),
                 ),
             ]),
-            Line::from(""),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    greeting,
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled(workspace_line, Style::default().fg(MUTED)),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled(model_line, Style::default().fg(BRAND_SOFT)),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled(account_line, Style::default().fg(DIM)),
-            ]),
-            Line::from(""),
             Line::from(Span::styled(
-                "  ──────────────────────────────────────",
+                greeting,
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(ws_spans),
+            Line::from(Span::styled(account_line, Style::default().fg(DIM))),
+            Line::from(Span::styled(
+                "─".repeat(rule_w),
                 Style::default().fg(HAIRLINE),
             )),
-            Line::from(""),
-            cmd_row("@file", "Attach workspace files"),
-            cmd_row("/playbooks", "Schedule & inspect runs"),
-            cmd_row("/skills", "Skills & GitHub import"),
-            cmd_row("/plugins", "Browse official catalog"),
-            cmd_row("/agent", "Prompts & hyperparameters"),
-            cmd_row("/settings", "Defaults, effort & compaction"),
-            Line::from(""),
-            Line::from(Span::styled(
-                format!("  {}", app.project.path),
-                Style::default().fg(DIM),
-            )),
+            dual_cmd("@file", "attach files", "Ctrl+K", "commands"),
+            dual_cmd("/playbooks", "schedule & runs", "Ctrl+G", "switch model"),
+            dual_cmd("/skills", "skills & GitHub", "Ctrl+R", "resume chat"),
+            dual_cmd("/agent", "prompts & params", "Shift+Tab", "code / plan"),
+            Line::from(Span::styled(clipped_path, Style::default().fg(DIM))),
         ];
 
-        f.render_widget(Paragraph::new(left_lines), cols[0]);
         f.render_widget(
-            Paragraph::new(render_statue_lines(app.shader_phase)),
-            cols[1],
+            Paragraph::new(render_ajelix_logo_lines(app.shader_phase)),
+            cols[0],
         );
+        f.render_widget(Paragraph::new(right_lines), cols[1]);
         return;
     }
 
