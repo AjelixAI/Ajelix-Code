@@ -547,11 +547,14 @@ impl App {
                             *is_error = is_err;
                         }
                     }
-                    "turn_complete" | "loop_complete" => {
+                    "turn_complete" => {
+                        // Only `turn_complete` carries the single-iteration
+                        // context window size; `loop_complete` reports the
+                        // cumulative sum across all tool iterations.
                         if let Some(toks) = data
-                            .get("iterationPromptTokens")
+                            .pointer("/usage/promptTokens")
+                            .or_else(|| data.get("iterationPromptTokens"))
                             .or_else(|| data.get("promptTokens"))
-                            .or_else(|| data.get("totalPromptTokens"))
                             .and_then(Value::as_u64)
                         {
                             if toks > 0 {
