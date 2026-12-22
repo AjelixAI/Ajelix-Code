@@ -51,7 +51,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),               // 0: 2-row header with real mini Ajelix apex logo
+            Constraint::Length(1),               // 0: clean 1-row top bar
             Constraint::Min(4),                  // 1: calm scrollable transcript
             Constraint::Length(dock_height),     // 2: approval or question dock
             Constraint::Length(composer_height), // 3: rounded composer frame
@@ -90,20 +90,13 @@ fn centered_column(area: Rect, max_w: u16) -> Rect {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
-        .split(area);
-
-    let top_cols = Layout::default()
+    let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(10), Constraint::Length(40)])
-        .split(rows[0]);
+        .split(area);
 
     let mut left = vec![
-        Span::styled(" ▄█▄ ", Style::default().fg(Color::Rgb(196, 181, 253))),
-        Span::raw(" "),
-        Span::styled("ajelix", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+        Span::styled("ajelix", Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD)),
         Span::styled("  ", Style::default()),
         Span::styled(app.project.name.clone(), Style::default().fg(MUTED)),
     ];
@@ -118,27 +111,22 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(WARN).add_modifier(Modifier::BOLD),
         ));
     }
-    f.render_widget(Paragraph::new(Line::from(left)), top_cols[0]);
+    f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
 
     let right = Line::from(vec![
         Span::styled(app.active_agent_name.clone(), Style::default().fg(DIM)),
         Span::styled(" · ", Style::default().fg(DIM)),
         Span::styled(app.active_model_label(), Style::default().fg(MUTED)),
     ]);
-    f.render_widget(Paragraph::new(right).alignment(Alignment::Right), top_cols[1]);
-
-    // Row 2: lower foot of the Ajelix open-bottom apex logo + clean hairline rule
-    let rule_w = area.width.saturating_sub(7) as usize;
-    let bottom = Line::from(vec![
-        Span::styled("▀  ▀▀", Style::default().fg(Color::Rgb(130, 74, 250))),
-        Span::raw("  "),
-        Span::styled("─".repeat(rule_w), Style::default().fg(HAIRLINE)),
-    ]);
-    f.render_widget(Paragraph::new(bottom), rows[1]);
+    f.render_widget(Paragraph::new(right).alignment(Alignment::Right), cols[1]);
 }
 
 fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
-    let inner = area;
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(HAIRLINE));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
 
     if app.items.is_empty() {
         app.last_max_scroll.set(0);
