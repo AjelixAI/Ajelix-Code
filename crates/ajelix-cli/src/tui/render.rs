@@ -302,14 +302,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             "Thinking".to_string()
         };
         let (clipped_phase, _) =
-            clip_str_to_width(&phase_label, avail_extra.saturating_sub(elapsed.len() + 3).max(6));
+            clip_str_to_width(&phase_label, avail_extra.saturating_sub(elapsed.len() + 5).max(6));
         left_spans.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE).bg(CODE_BG)));
-        left_spans.push(Span::styled(
-            "● ",
-            Style::default()
-                .fg(breathing_dot_color(app.shader_phase))
-                .bg(CODE_BG),
-        ));
+        left_spans.extend(pixel_wave_spans(app.shader_phase, Some(CODE_BG)));
+        left_spans.push(Span::styled(" ", Style::default().bg(CODE_BG)));
         for sp in shimmer_spans(&clipped_phase, app.shader_phase) {
             left_spans.push(Span::styled(sp.content, sp.style.bg(CODE_BG)));
         }
@@ -513,7 +509,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                         let (short, _) = clip_str_to_width(preview, avail);
                         lines.push(Line::from(vec![
                             Span::styled(tree_joint, Style::default().fg(HAIRLINE)),
-                            Span::styled("● ", Style::default().fg(live_dot)),
+                            Span::styled("▪ ", Style::default().fg(live_dot)),
                             Span::styled(
                                 short,
                                 Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
@@ -542,13 +538,14 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 ..
             } => {
                 let (glyph, color) = if *running {
-                    ("●", live_dot)
+                    ("▪", live_dot)
                 } else if *is_error {
                     ("×", ERR)
                 } else {
-                    ("●", OK)
+                    ("▪", OK)
                 };
                 let verb = compact_tool_name(name).to_string();
+                let verb_color = if *running { INLINE_CODE_FG } else { MUTED };
 
                 // Build right-side metadata first so we know exact remaining width for summary.
                 let mut meta_spans: Vec<Span<'static>> = Vec::new();
@@ -583,7 +580,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                     Span::styled(tree_joint, Style::default().fg(HAIRLINE)),
                     Span::styled(glyph, Style::default().fg(color)),
                     Span::raw(" "),
-                    Span::styled(verb, Style::default().fg(MUTED)),
+                    Span::styled(verb, Style::default().fg(verb_color)),
                 ];
                 if !summary.is_empty() {
                     let avail = content_width.saturating_sub(prefix_w + meta_w + 2);
@@ -692,7 +689,9 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         } else {
             "Thinking".to_string()
         };
-        let mut status_row = vec![Span::styled("  ● ", Style::default().fg(live_dot))];
+        let mut status_row = vec![Span::raw("  ")];
+        status_row.extend(pixel_wave_spans(app.shader_phase, None));
+        status_row.push(Span::raw("  "));
         status_row.extend(shimmer_spans(&phase, app.shader_phase));
         status_row.push(Span::styled(elapsed, Style::default().fg(DIM)));
         lines.push(Line::from(status_row));
@@ -724,6 +723,27 @@ fn shimmer_spans(label: &str, phase: f32) -> Vec<Span<'static>> {
             let g = (155.0 + (224.0 - 155.0) * t) as u8;
             let b = (164.0 + (255.0 - 164.0) * t) as u8;
             Span::styled(c.to_string(), Style::default().fg(Color::Rgb(r, g, b)))
+        })
+        .collect()
+}
+
+/// Renders a 3-pixel (`▪▪▪`) 24-bit TrueColor micro-LED shader ribbon driven by
+/// the exact same lavender-white -> electric iris -> deep violet gleam curve
+/// as the Ajelix Hero Delta logo.
+fn pixel_wave_spans(phase: f32, bg: Option<Color>) -> Vec<Span<'static>> {
+    (0..3)
+        .map(|i| {
+            let wave = ((i as f32) * 0.95 - phase * 2.1).cos();
+            let t = (wave * 0.5 + 0.5).powf(1.85);
+            // Deep Ajelix violet (78, 38, 168) -> electric iris -> luminous lavender-white (244, 238, 255)
+            let r = (78.0 + (244.0 - 78.0) * t) as u8;
+            let g = (38.0 + (238.0 - 38.0) * t) as u8;
+            let b = (168.0 + (255.0 - 168.0) * t) as u8;
+            let mut st = Style::default().fg(Color::Rgb(r, g, b));
+            if let Some(bg_col) = bg {
+                st = st.bg(bg_col);
+            }
+            Span::styled("▪", st)
         })
         .collect()
 }
@@ -1595,7 +1615,7 @@ fn render_markdown_lines(
             push_wrapped_markdown(
                 done_item,
                 Style::default().fg(TEXT),
-                vec![Span::styled("  ● ", Style::default().fg(OK))],
+                vec![Span::styled("  ▪ ", Style::default().fg(OK))],
                 vec![Span::raw("    ")],
                 max_width,
                 out,
@@ -1607,7 +1627,7 @@ fn render_markdown_lines(
             push_wrapped_markdown(
                 todo_item,
                 Style::default().fg(TEXT),
-                vec![Span::styled("  ○ ", Style::default().fg(DIM))],
+                vec![Span::styled("  ▫ ", Style::default().fg(DIM))],
                 vec![Span::raw("    ")],
                 max_width,
                 out,
@@ -1621,12 +1641,12 @@ fn render_markdown_lines(
             let nested = indent_spaces >= 2;
             let (first_p, cont_p) = if nested {
                 (
-                    vec![Span::styled("    ◦ ", Style::default().fg(MUTED))],
+                    vec![Span::styled("    ▫ ", Style::default().fg(MUTED))],
                     vec![Span::raw("      ")],
                 )
             } else {
                 (
-                    vec![Span::styled("  • ", Style::default().fg(BRAND_SOFT))],
+                    vec![Span::styled("  ▪ ", Style::default().fg(BRAND_SOFT))],
                     vec![Span::raw("    ")],
                 )
             };
@@ -1758,7 +1778,7 @@ fn draw_question(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )];
         if q.multiple {
-            let (box_glyph, box_color) = if is_checked { ("● ", OK) } else { ("○ ", DIM) };
+            let (box_glyph, box_color) = if is_checked { ("▪ ", OK) } else { ("▫ ", DIM) };
             row.push(Span::styled(
                 box_glyph,
                 Style::default().fg(box_color).bg(CODE_BG),
@@ -1804,9 +1824,9 @@ fn draw_question(f: &mut Frame, app: &App, area: Rect) {
     )];
     if q.multiple {
         let (box_glyph, box_color) = if !custom.trim().is_empty() {
-            ("● ", OK)
+            ("▪ ", OK)
         } else {
-            ("○ ", DIM)
+            ("▫ ", DIM)
         };
         other_row.push(Span::styled(
             box_glyph,
@@ -1857,23 +1877,38 @@ fn draw_todo_dock(f: &mut Frame, app: &App, area: Rect) {
                 .unwrap_or(&t.content)
         })
         .unwrap_or("All tasks completed");
-    let bar_cells = 8usize;
-    let filled = ((done * bar_cells) + (total / 2)) / total.max(1);
-    let filled = filled.min(bar_cells);
+    let bar_cells = total.min(8);
+    let done_cells = ((done * bar_cells) + (total / 2)) / total.max(1);
+    let done_cells = done_cells.min(bar_cells);
+    let has_in_progress = active.is_some() && done_cells < bar_cells;
     let avail = (area.width as usize).saturating_sub(28).max(12);
     let (clipped, _) = clip_str_to_width(label, avail);
-    let row = Line::from(vec![
-        Span::raw("  "),
-        Span::styled("━".repeat(filled), Style::default().fg(OK)),
-        Span::styled(
-            "─".repeat(bar_cells.saturating_sub(filled)),
-            Style::default().fg(HAIRLINE),
-        ),
-        Span::styled(format!("  {done}/{total}"), Style::default().fg(MUTED)),
-        Span::styled("  ·  ", Style::default().fg(HAIRLINE)),
-        Span::styled(clipped, Style::default().fg(DIM)),
-    ]);
-    f.render_widget(Paragraph::new(row), area);
+    let mut row_spans = vec![Span::raw("  ")];
+    if done_cells > 0 {
+        row_spans.push(Span::styled("▪".repeat(done_cells), Style::default().fg(OK)));
+    }
+    if has_in_progress {
+        row_spans.push(Span::styled(
+            "▪",
+            Style::default().fg(breathing_dot_color(app.shader_phase)),
+        ));
+    }
+    let rem = bar_cells
+        .saturating_sub(done_cells)
+        .saturating_sub(usize::from(has_in_progress));
+    if rem > 0 {
+        row_spans.push(Span::styled(
+            "▫".repeat(rem),
+            Style::default().fg(COMPOSER_BORDER),
+        ));
+    }
+    row_spans.push(Span::styled(
+        format!("  {done}/{total}"),
+        Style::default().fg(MUTED),
+    ));
+    row_spans.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
+    row_spans.push(Span::styled(clipped, Style::default().fg(DIM)));
+    f.render_widget(Paragraph::new(Line::from(row_spans)), area);
 }
 
 fn draw_approval(f: &mut Frame, app: &App, area: Rect) {
@@ -1888,7 +1923,7 @@ fn draw_approval(f: &mut Frame, app: &App, area: Rect) {
 
     let lines = vec![
         Line::from(vec![
-            Span::styled("  ● ", Style::default().fg(WARN)),
+            Span::styled("  ▪ ", Style::default().fg(WARN)),
             Span::styled(
                 format!("{}: ", pending.tool),
                 Style::default().fg(WARN).add_modifier(Modifier::BOLD),
@@ -2051,20 +2086,38 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let mut left = vec![mode_pill];
 
     if let Some(pct) = app.context_pct() {
-        let (bar_color, txt_color) = if pct >= 90 {
-            (ERR, ERR)
+        let txt_color = if pct >= 90 {
+            ERR
         } else if pct >= 70 {
-            (WARN, WARN)
+            WARN
         } else {
-            (BRAND_SOFT, DIM)
+            DIM
         };
         let filled = (((pct as usize) * 5 + 50) / 100).clamp(1, 5);
         left.push(Span::raw("  "));
-        left.push(Span::styled("━".repeat(filled), Style::default().fg(bar_color)));
-        left.push(Span::styled(
-            "─".repeat(5usize.saturating_sub(filled)),
-            Style::default().fg(HAIRLINE),
-        ));
+        for i in 0..filled {
+            let cell_color = if pct >= 90 {
+                ERR
+            } else if pct >= 70 {
+                WARN
+            } else {
+                // Smooth Ajelix violet -> luminous lavender ramp across lit pixel cells
+                let u = (i as f32) / 4.0;
+                Color::Rgb(
+                    (139.0 + (208.0 - 139.0) * u) as u8,
+                    (92.0 + (192.0 - 92.0) * u) as u8,
+                    (246.0 + (255.0 - 246.0) * u) as u8,
+                )
+            };
+            left.push(Span::styled("▪", Style::default().fg(cell_color)));
+        }
+        let empty = 5usize.saturating_sub(filled);
+        if empty > 0 {
+            left.push(Span::styled(
+                "▫".repeat(empty),
+                Style::default().fg(COMPOSER_BORDER),
+            ));
+        }
         left.push(Span::styled(
             format!(" {pct}%"),
             Style::default().fg(txt_color),
@@ -2220,7 +2273,7 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             for p in &app.playbooks {
                 let sched = match p.schedule.as_ref() {
                     Some(s) if !s.cron.trim().is_empty() => {
-                        let marker = if s.enabled { "●" } else { "○" };
+                        let marker = if s.enabled { "▪" } else { "▫" };
                         format!("{marker} {}", s.cron)
                     }
                     _ => String::new(),
@@ -2284,7 +2337,7 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
                 .playbook_runs
                 .iter()
                 .map(|r| {
-                    let glyph = if r.status == "succeeded" { "●" } else { "×" };
+                    let glyph = if r.status == "succeeded" { "▪" } else { "×" };
                     let ts: String = r.started_at.chars().take(16).collect();
                     let dur = format!("{:.1}s", (r.duration_ms as f32) / 1000.0);
                     (format!("{glyph} {ts}"), format!("{dur} · {}", r.summary))
@@ -2417,7 +2470,7 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
         Overlay::WorktreeManager { selected } => {
             let mut list = vec![("+ New branch…".to_string(), String::new())];
             for wt in &app.worktrees {
-                let marker = if wt.is_current { "● " } else { "  " };
+                let marker = if wt.is_current { "▪ " } else { "  " };
                 list.push((format!("{marker}{}", wt.branch), wt.head_short.clone()));
             }
             (" Branches ", list, *selected)

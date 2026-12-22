@@ -83,7 +83,7 @@ pub async fn run_oneshot(rt: &CliRuntime, cwd: &Path, opts: OneShotOptions) -> R
                     "tool_executing" => {
                         if !opts.json_output {
                             let tool = data.get("tool").and_then(Value::as_str).unwrap_or("tool");
-                            let _ = writeln!(stderr, "\x1b[2m● {tool}\x1b[0m");
+                            let _ = writeln!(stderr, "\x1b[2m▪ {tool}\x1b[0m");
                         }
                     }
                     "tool_complete" => {
@@ -96,7 +96,7 @@ pub async fn run_oneshot(rt: &CliRuntime, cwd: &Path, opts: OneShotOptions) -> R
                             if is_err {
                                 let _ = writeln!(stderr, "\x1b[31m× {tool}\x1b[0m");
                             } else {
-                                let _ = writeln!(stderr, "\x1b[32m● {tool}\x1b[0m");
+                                let _ = writeln!(stderr, "\x1b[32m▪ {tool}\x1b[0m");
                             }
                         }
                     }
