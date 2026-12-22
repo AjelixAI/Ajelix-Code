@@ -588,115 +588,6 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-pub(crate) async fn run_interactive_login(
-    rt: &CliRuntime,
-    allow_empty_cancel: bool,
-) -> ajelix_desktop_lib::error::Result<ajelix_desktop_lib::auth::Account> {
-    let mut pending = rt.auth.begin_sign_in().await.map_err(|e| {
-        ajelix_desktop_lib::error::error(e.to_string())
-    })?;
-    let auth_url = pending.authorization_url().to_string();
-    let expected_state = pending.expected_state().to_string();
-    let headless = ajelix_desktop_lib::auth::is_headless_or_ssh();
-
-    if !headless {
-        println!("Opening browser to sign in to Ajelix Cloud…");
-        let opened = ajelix_desktop_lib::auth::try_open_browser(auth_url.clone()).await;
-        if !opened {
-            println!("Could not launch a local browser automatically.");
-        }
-        println!("\nIf the browser did not open, open this URL:\n");
-        println!("{auth_url}\n");
-        println!("Waiting for sign-in callback (or paste the redirected http://127.0.0.1:45871/callback?... URL and press Enter):");
-    } else {
-        copy_via_osc52(&auth_url);
-        println!("\nAjelix Cloud Sign-In (SSH / headless mode)\n");
-        println!("1. Open this URL in your local browser (also sent to your clipboard via OSC 52):\n");
-        println!("{auth_url}\n");
-        println!("2. After sign-in, your browser redirects to http://127.0.0.1:45871/callback?code=...");
-        println!("   (\"Can't reach this page\" is expected — copy the full URL from your browser's address bar.)");
-        if allow_empty_cancel {
-            println!("   Press Enter on an empty line to cancel and return to TUI.\n");
-        } else {
-            println!();
-        }
-        print!("Callback URL: ");
-        let _ = io::Write::flush(&mut io::stdout());
-    }
-
-    let (code_tx, mut code_rx) = tokio::sync::mpsc::channel::<std::result::Result<String, String>>(2);
-
-    // 1. Race loopback listener (catches local browser OR `ssh -L 45871:127.0.0.1:45871`)
-    if let Some(listener) = pending.take_listener() {
-        let tx = code_tx.clone();
-        let state = expected_state.clone();
-        tokio::spawn(async move {
-            match ajelix_desktop_lib::auth::wait_for_callback_code(listener, state).await {
-                Ok(code) => {
-                    let _ = tx.send(Ok(code)).await;
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e.to_string())).await;
-                }
-            }
-        });
-    }
-
-    // 2. Race stdin callback URL paste
-    {
-        let tx = code_tx.clone();
-        let state = expected_state.clone();
-        std::thread::spawn(move || {
-            let stdin = io::stdin();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match stdin.read_line(&mut line) {
-                    Ok(0) => {
-                        let _ = tx.blocking_send(Err("sign-in cancelled".to_string()));
-                        break;
-                    }
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            if allow_empty_cancel {
-                                let _ = tx.blocking_send(Err("sign-in cancelled".to_string()));
-                                break;
-                            }
-                            continue;
-                        }
-                        match ajelix_desktop_lib::auth::extract_code_from_callback_url(
-                            trimmed, &state,
-                        ) {
-                            Ok(code) => {
-                                let _ = tx.blocking_send(Ok(code));
-                                break;
-                            }
-                            Err(e) => {
-                                eprintln!("Invalid callback URL: {e}");
-                                print!("Callback URL: ");
-                                let _ = io::Write::flush(&mut io::stdout());
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-    }
-
-    let code = match code_rx.recv().await {
-        Some(Ok(code)) => code,
-        Some(Err(err)) => return Err(ajelix_desktop_lib::error::error(err)),
-        None => return Err(ajelix_desktop_lib::error::error("sign-in cancelled")),
-    };
-
-    rt.auth
-        .complete_sign_in_with_code(pending, code)
-        .await
-        .map_err(|e| ajelix_desktop_lib::error::error(e.to_string()))
-}
-
 async fn cmd_update() -> ExitCode {
     println!("Updating AjelixCode CLI (current v{})…", env!("CARGO_PKG_VERSION"));
     #[cfg(windows)]
@@ -766,8 +657,15 @@ async fn run_device_login_cli(
         .await
         .map_err(|e| ajelix_desktop_lib::error::error(e.to_string()))?;
 
+    let full_url = format!("{}?code={}", dev.verification_uri, dev.user_code);
+    if ajelix_desktop_lib::auth::is_headless_or_ssh() {
+        copy_via_osc52(&full_url);
+    } else {
+        let _ = ajelix_desktop_lib::auth::try_open_browser(full_url.clone()).await;
+    }
+
     println!("\nSign in to Ajelix Cloud\n");
-    println!("  1. Open:  {}?code={}", dev.verification_uri, dev.user_code);
+    println!("  1. Open:  {full_url}");
     println!("  2. Code:  {}\n", dev.user_code);
     println!("Waiting for approval in your browser… (Ctrl+C to cancel)");
 
@@ -788,12 +686,8 @@ async fn run_device_login_cli(
     }
 }
 
-async fn cmd_login(rt: &CliRuntime, force_device: bool) -> ajelix_desktop_lib::error::Result<()> {
-    let account = if force_device || ajelix_desktop_lib::auth::is_headless_or_ssh() {
-        run_device_login_cli(rt).await?
-    } else {
-        run_interactive_login(rt, false).await?
-    };
+async fn cmd_login(rt: &CliRuntime, _force_device: bool) -> ajelix_desktop_lib::error::Result<()> {
+    let account = run_device_login_cli(rt).await?;
     let who = account
         .email
         .as_deref()

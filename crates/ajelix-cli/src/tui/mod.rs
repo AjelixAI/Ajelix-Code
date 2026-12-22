@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use ajelix_desktop_lib::auth::{Account, ModelSummary, PendingSignIn};
+use ajelix_desktop_lib::auth::{Account, ModelSummary};
 use ajelix_desktop_lib::engine_host::{EngineStreamEvent, SendMessageRequest, ToolResultRequest};
 use ajelix_desktop_lib::error::Result;
 use ajelix_desktop_lib::models::{
@@ -176,11 +176,6 @@ pub enum Overlay {
     },
     PluginsManager { selected: usize },
     PluginCatalog { selected: usize },
-    Login {
-        url: String,
-        pasted: String,
-        headless: bool,
-    },
     DeviceLogin {
         verification_uri: String,
         user_code: String,
@@ -298,8 +293,6 @@ pub struct App {
     pub status_notice_at: Option<Instant>,
     pub pending_approval: Option<PendingApproval>,
     pub pending_question: Option<PendingQuestion>,
-    pub pending_sign_in: Option<PendingSignIn>,
-    pub pending_suspend_login: bool,
     pub overlay: Overlay,
     pub should_quit: bool,
 }
@@ -824,8 +817,6 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         status_notice_at: None,
         pending_approval: None,
         pending_question: None,
-        pending_sign_in: None,
-        pending_suspend_login: false,
         overlay: if opts.open_resume_picker {
             Overlay::ResumePicker { selected: 0 }
         } else {
@@ -842,19 +833,10 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
 
     let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
     let input_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let input_paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let input_stop_thread = input_stop.clone();
-    let input_paused_thread = input_paused.clone();
     std::thread::spawn(move || {
         while !input_stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
-            if input_paused_thread.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
             if event::poll(Duration::from_millis(50)).unwrap_or(false) {
-                if input_paused_thread.load(std::sync::atomic::Ordering::Relaxed) {
-                    continue;
-                }
                 if let Ok(ev) = event::read() {
                     if term_tx.send(ev).is_err() {
                         break;
@@ -872,7 +854,6 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     terminal.clear()?;
 
     let (engine_tx, mut engine_rx) = mpsc::unbounded_channel::<EngineStreamEvent>();
-    let (login_tx, mut login_rx) = mpsc::unbounded_channel::<std::result::Result<String, String>>();
     let (device_tx, mut device_rx) =
         mpsc::unbounded_channel::<std::result::Result<Account, String>>();
     let (update_tx, mut update_rx) = mpsc::unbounded_channel::<String>();
@@ -897,61 +878,6 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
             }
             mouse_captured = want_mouse;
         }
-        if app.pending_suspend_login {
-            app.pending_suspend_login = false;
-            input_paused.store(true, std::sync::atomic::Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(65)).await;
-            let _ = disable_raw_mode();
-            let _ = execute!(
-                terminal.backend_mut(),
-                LeaveAlternateScreen,
-                DisableMouseCapture
-            );
-            let _ = terminal.show_cursor();
-
-            let login_res = crate::run_interactive_login(&rt, true).await;
-
-            let _ = enable_raw_mode();
-            let _ = execute!(
-                terminal.backend_mut(),
-                EnterAlternateScreen,
-                EnableMouseCapture
-            );
-            let _ = terminal.clear();
-            while term_rx.try_recv().is_ok() {}
-            input_paused.store(false, std::sync::atomic::Ordering::Relaxed);
-
-            match login_res {
-                Ok(acc) => {
-                    app.signed_in = true;
-                    app.account_label = acc.email.or(acc.name).unwrap_or(acc.subject);
-                    app.billing_badge = rt.billing_label().await.unwrap_or_default();
-                    app.models = rt.models().await;
-                    if app.active_model.is_none() {
-                        app.active_model = app.models.first().map(|m| m.id.clone());
-                    }
-                    app.refresh_context_window();
-                    app.items.push(TranscriptItem::System {
-                        text: format!("Signed in as {}.", app.account_label),
-                        is_error: false,
-                    });
-                    app.set_notice(format!("Signed in as {}", app.account_label));
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains("cancelled") {
-                        app.set_notice("Sign-in cancelled");
-                    } else {
-                        app.items.push(TranscriptItem::System {
-                            text: format!("Sign-in failed: {msg}"),
-                            is_error: true,
-                        });
-                        app.set_notice("Sign-in failed");
-                    }
-                }
-            }
-            needs_draw = true;
-        }
         if needs_draw {
             let _ = queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
             terminal.draw(|f| render::draw(f, &app))?;
@@ -965,18 +891,14 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
 
         tokio::select! {
             Some(ev) = term_rx.recv() => {
-                if handle_term_event(&rt, &mut app, ev, &engine_tx, &login_tx, &device_tx).await {
+                if handle_term_event(&rt, &mut app, ev, &engine_tx, &device_tx).await {
                     needs_draw = true;
                 }
                 while let Ok(more) = term_rx.try_recv() {
-                    if handle_term_event(&rt, &mut app, more, &engine_tx, &login_tx, &device_tx).await {
+                    if handle_term_event(&rt, &mut app, more, &engine_tx, &device_tx).await {
                         needs_draw = true;
                     }
                 }
-            }
-            Some(login_res) = login_rx.recv() => {
-                complete_tui_login(&rt, &mut app, login_res).await;
-                needs_draw = true;
             }
             Some(dev_res) = device_rx.recv() => {
                 if matches!(app.overlay, Overlay::DeviceLogin { .. }) {
@@ -1068,7 +990,6 @@ async fn handle_term_event(
     app: &mut App,
     ev: Event,
     engine_tx: &mpsc::UnboundedSender<EngineStreamEvent>,
-    login_tx: &mpsc::UnboundedSender<std::result::Result<String, String>>,
     device_tx: &mpsc::UnboundedSender<std::result::Result<Account, String>>,
 ) -> bool {
     match ev {
@@ -1077,9 +998,6 @@ async fn handle_term_event(
             let cleaned = text.replace(['\r', '\n'], "");
             match &mut app.overlay {
                 Overlay::DeviceLogin { .. } => {}
-                Overlay::Login { pasted, .. } => {
-                    pasted.push_str(&cleaned);
-                }
                 Overlay::AgentEdit {
                     field,
                     name,
@@ -1183,7 +1101,7 @@ async fn handle_term_event(
             if key.kind != KeyEventKind::Press {
                 return false;
             }
-            handle_key(rt, app, key, engine_tx, login_tx, device_tx).await;
+            handle_key(rt, app, key, engine_tx, device_tx).await;
             true
         }
         _ => false,
@@ -1195,7 +1113,6 @@ async fn handle_key(
     app: &mut App,
     mut key: KeyEvent,
     engine_tx: &mpsc::UnboundedSender<EngineStreamEvent>,
-    login_tx: &mpsc::UnboundedSender<std::result::Result<String, String>>,
     device_tx: &mpsc::UnboundedSender<std::result::Result<Account, String>>,
 ) {
     // Many SSH terminals (Windows OpenSSH, PuTTY, xterm) send ASCII BS (0x08),
@@ -2838,55 +2755,6 @@ async fn handle_key(
             }
             return;
         }
-        Overlay::Login {
-            url,
-            mut pasted,
-            headless,
-        } => {
-            match key.code {
-                KeyCode::Esc => {
-                    app.pending_sign_in = None;
-                    app.overlay = Overlay::None;
-                    app.set_notice("Sign-in cancelled");
-                    return;
-                }
-                KeyCode::Backspace => {
-                    pasted.pop();
-                }
-                KeyCode::Char(c) if !is_ctrl_only => {
-                    pasted.push(c);
-                }
-                KeyCode::Enter => {
-                    let Some(expected_state) = app
-                        .pending_sign_in
-                        .as_ref()
-                        .map(|p| p.expected_state().to_string())
-                    else {
-                        app.overlay = Overlay::None;
-                        return;
-                    };
-                    match ajelix_desktop_lib::auth::extract_code_from_callback_url(
-                        &pasted,
-                        &expected_state,
-                    ) {
-                        Ok(code) => {
-                            complete_tui_login(rt, app, Ok(code)).await;
-                            return;
-                        }
-                        Err(e) => {
-                            app.set_notice(format!("Invalid callback URL: {e}"));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            app.overlay = Overlay::Login {
-                url,
-                pasted,
-                headless,
-            };
-            return;
-        }
         Overlay::ResumePicker { selected } => {
             let count = app.recent_chats.len();
             match key.code {
@@ -2940,7 +2808,7 @@ async fn handle_key(
                     app.input.clear();
                     app.cursor = 0;
                     app.overlay = Overlay::None;
-                    execute_slash_command(rt, app, cmd, "", engine_tx, login_tx, device_tx).await;
+                    execute_slash_command(rt, app, cmd, "", engine_tx, device_tx).await;
                     return;
                 }
             }
@@ -3041,7 +2909,7 @@ async fn handle_key(
             {
                 app.insert_char('\n');
             } else {
-                submit_input(rt, app, engine_tx, login_tx, device_tx).await;
+                submit_input(rt, app, engine_tx, device_tx).await;
             }
         }
         KeyCode::Char(c) if !is_ctrl_only => {
@@ -3086,7 +2954,6 @@ async fn submit_input(
     rt: &CliRuntime,
     app: &mut App,
     engine_tx: &mpsc::UnboundedSender<EngineStreamEvent>,
-    login_tx: &mpsc::UnboundedSender<std::result::Result<String, String>>,
     device_tx: &mpsc::UnboundedSender<std::result::Result<Account, String>>,
 ) {
     let text = app.input.trim().to_string();
@@ -3102,7 +2969,7 @@ async fn submit_input(
         let mut parts = text.split_whitespace();
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("");
-        execute_slash_command(rt, app, cmd, arg, engine_tx, login_tx, device_tx).await;
+        execute_slash_command(rt, app, cmd, arg, engine_tx, device_tx).await;
         return;
     }
 
@@ -3163,6 +3030,14 @@ async fn dispatch_user_prompt(
     text: String,
     engine_tx: &mpsc::UnboundedSender<EngineStreamEvent>,
 ) {
+    if !app.signed_in && app.models.is_empty() {
+        app.items.push(TranscriptItem::System {
+            text: "Not signed in yet — type /login to connect Ajelix Cloud, or /providers to add a local model.".to_string(),
+            is_error: true,
+        });
+        app.set_notice("Type /login to sign in");
+        return;
+    }
     app.history.push(text.clone());
     app.items.push(TranscriptItem::User { text: text.clone() });
     app.scroll_from_bottom = 0;
@@ -3205,7 +3080,6 @@ async fn execute_slash_command(
     cmd: &str,
     arg: &str,
     engine_tx: &mpsc::UnboundedSender<EngineStreamEvent>,
-    login_tx: &mpsc::UnboundedSender<std::result::Result<String, String>>,
     device_tx: &mpsc::UnboundedSender<std::result::Result<Account, String>>,
 ) {
     match cmd {
@@ -3477,94 +3351,46 @@ async fn execute_slash_command(
             });
         }
         "/login" => {
-            if ajelix_desktop_lib::auth::is_headless_or_ssh() {
-                app.set_notice("Requesting device code…");
-                match rt.auth.begin_device_sign_in().await {
-                    Ok(dev) => {
-                        let verification_uri = dev.verification_uri.clone();
-                        let user_code = dev.user_code.clone();
-                        app.overlay = Overlay::DeviceLogin {
-                            verification_uri: verification_uri.clone(),
-                            user_code: user_code.clone(),
-                        };
-                        app.set_notice(format!("Open {verification_uri} · Code: {user_code}"));
-                        let auth = rt.auth.clone();
-                        let tx = device_tx.clone();
+            app.set_notice("Requesting device code…");
+            match rt.auth.begin_device_sign_in().await {
+                Ok(dev) => {
+                    let verification_uri = dev.verification_uri.clone();
+                    let user_code = dev.user_code.clone();
+                    let full_url = format!("{verification_uri}?code={user_code}");
+                    if !ajelix_desktop_lib::auth::is_headless_or_ssh() {
                         tokio::spawn(async move {
-                            let deadline =
-                                Instant::now() + Duration::from_secs(dev.expires_in);
-                            let interval = Duration::from_secs(dev.interval.max(3));
-                            loop {
-                                if Instant::now() >= deadline {
-                                    let _ = tx.send(Err("device code expired".to_string()));
+                            let _ = ajelix_desktop_lib::auth::try_open_browser(full_url).await;
+                        });
+                    }
+                    app.overlay = Overlay::DeviceLogin {
+                        verification_uri: verification_uri.clone(),
+                        user_code: user_code.clone(),
+                    };
+                    app.set_notice(format!("Open {verification_uri}?code={user_code}"));
+                    let auth = rt.auth.clone();
+                    let tx = device_tx.clone();
+                    tokio::spawn(async move {
+                        let deadline = Instant::now() + Duration::from_secs(dev.expires_in);
+                        let interval = Duration::from_secs(dev.interval.max(3));
+                        loop {
+                            if Instant::now() >= deadline {
+                                let _ = tx.send(Err("device code expired".to_string()));
+                                break;
+                            }
+                            tokio::time::sleep(interval).await;
+                            match auth.poll_device_sign_in(&dev).await {
+                                Ok(Some(acc)) => {
+                                    let _ = tx.send(Ok(acc));
                                     break;
                                 }
-                                tokio::time::sleep(interval).await;
-                                match auth.poll_device_sign_in(&dev).await {
-                                    Ok(Some(acc)) => {
-                                        let _ = tx.send(Ok(acc));
-                                        break;
-                                    }
-                                    Ok(None) => continue,
-                                    Err(e) => {
-                                        let _ = tx.send(Err(e.to_string()));
-                                        break;
-                                    }
+                                Ok(None) => continue,
+                                Err(e) => {
+                                    let _ = tx.send(Err(e.to_string()));
+                                    break;
                                 }
                             }
-                        });
-                    }
-                    Err(e) => {
-                        app.items.push(TranscriptItem::System {
-                            text: format!("Sign-in failed: {e}"),
-                            is_error: true,
-                        });
-                    }
-                }
-                return;
-            }
-            app.set_notice("Preparing sign-in…");
-            match rt.auth.begin_sign_in().await {
-                Ok(mut pending) => {
-                    let url = pending.authorization_url().to_string();
-                    let expected_state = pending.expected_state().to_string();
-                    let headless = ajelix_desktop_lib::auth::is_headless_or_ssh();
-
-                    if let Some(listener) = pending.take_listener() {
-                        let tx = login_tx.clone();
-                        tokio::spawn(async move {
-                            let res = ajelix_desktop_lib::auth::wait_for_callback_code(
-                                listener,
-                                expected_state,
-                            )
-                            .await
-                            .map_err(|e| e.to_string());
-                            let _ = tx.send(res);
-                        });
-                    }
-
-                    if !headless {
-                        let open_url = url.clone();
-                        tokio::spawn(async move {
-                            let _ = ajelix_desktop_lib::auth::try_open_browser(open_url).await;
-                        });
-                        app.set_notice("Browser opened — waiting for callback…");
-                    } else {
-                        app.items.push(TranscriptItem::System {
-                            text: format!(
-                                "SSH sign-in URL (tip: you can also run `ajelix login` outside TUI for easier copy):\n{url}"
-                            ),
-                            is_error: false,
-                        });
-                        app.set_notice("Open URL in local browser, then paste callback URL");
-                    }
-
-                    app.pending_sign_in = Some(pending);
-                    app.overlay = Overlay::Login {
-                        url,
-                        pasted: String::new(),
-                        headless,
-                    };
+                        }
+                    });
                 }
                 Err(e) => {
                     app.items.push(TranscriptItem::System {
@@ -3608,53 +3434,6 @@ async fn execute_slash_command(
                 text: format!("Unknown command: {cmd}. Type /help for available commands."),
                 is_error: true,
             });
-        }
-    }
-}
-
-async fn complete_tui_login(
-    rt: &CliRuntime,
-    app: &mut App,
-    res: std::result::Result<String, String>,
-) {
-    let Some(pending) = app.pending_sign_in.take() else {
-        return;
-    };
-    app.overlay = Overlay::None;
-    let code = match res {
-        Ok(c) => c,
-        Err(e) => {
-            app.items.push(TranscriptItem::System {
-                text: format!("Sign-in failed: {e}"),
-                is_error: true,
-            });
-            app.set_notice("Sign-in failed");
-            return;
-        }
-    };
-    app.set_notice("Completing sign-in…");
-    match rt.auth.complete_sign_in_with_code(pending, code).await {
-        Ok(acc) => {
-            app.signed_in = true;
-            app.account_label = acc.email.or(acc.name).unwrap_or(acc.subject);
-            app.billing_badge = rt.billing_label().await.unwrap_or_default();
-            app.models = rt.models().await;
-            if app.active_model.is_none() {
-                app.active_model = app.models.first().map(|m| m.id.clone());
-            }
-            app.refresh_context_window();
-            app.items.push(TranscriptItem::System {
-                text: format!("Signed in as {}.", app.account_label),
-                is_error: false,
-            });
-            app.set_notice(format!("Signed in as {}", app.account_label));
-        }
-        Err(e) => {
-            app.items.push(TranscriptItem::System {
-                text: format!("Sign-in failed: {e}"),
-                is_error: true,
-            });
-            app.set_notice("Sign-in failed");
         }
     }
 }

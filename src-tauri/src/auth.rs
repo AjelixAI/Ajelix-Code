@@ -301,15 +301,21 @@ pub fn is_headless_or_ssh() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        let has_display = std::env::var("DISPLAY")
-            .ok()
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false);
+        // `sudo su` / `sudo -i` strips SSH_* env vars; MobaXterm X11 forwarding
+        // sets DISPLAY=localhost:10.0 which is a remote X11 tunnel, not a local desktop.
+        if std::env::var_os("SUDO_USER").is_some() {
+            return true;
+        }
+        let display = std::env::var("DISPLAY").unwrap_or_default();
+        let trimmed = display.trim();
+        let is_x11_forwarding =
+            trimmed.starts_with("localhost:") || trimmed.starts_with("127.0.0.1:");
+        let has_local_display = !trimmed.is_empty() && !is_x11_forwarding;
         let has_wayland = std::env::var("WAYLAND_DISPLAY")
             .ok()
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
-        if !has_display && !has_wayland {
+        if !has_local_display && !has_wayland {
             return true;
         }
     }
