@@ -1,0 +1,161 @@
+use std::io::{self, Write};
+use std::path::Path;
+
+use ajelix_desktop_lib::engine_host::{EngineStreamEvent, SendMessageRequest, ToolResultRequest};
+use ajelix_desktop_lib::error::Result;
+use ajelix_desktop_lib::models::RunState;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::runtime::CliRuntime;
+
+pub struct OneShotOptions {
+    pub prompt: String,
+    pub model: Option<String>,
+    pub agent: Option<String>,
+    pub mode: String,
+    pub chat_id: Option<String>,
+    pub auto_approve: bool,
+    pub json_output: bool,
+}
+
+/// Non-interactive streaming runner for `ajelix "prompt"` (scripting & CI).
+pub async fn run_oneshot(rt: &CliRuntime, cwd: &Path, opts: OneShotOptions) -> Result<i32> {
+    let project = rt.ensure_project(cwd)?;
+    let chat = if let Some(id) = opts.chat_id {
+        rt.storage.find_chat(&id)?
+    } else {
+        rt.storage.create_chat(&project.id, opts.agent.clone())?
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let req = SendMessageRequest {
+        chat_id: chat.id.clone(),
+        content: opts.prompt,
+        agent_id: opts.agent,
+        model: opts.model,
+        parent_message_id: None,
+        client_request_id: Some(Uuid::new_v4().to_string()),
+        reasoning_effort: None,
+        version: None,
+        steer_after: false,
+        files: Vec::new(),
+        mode: Some(opts.mode),
+        notice: false,
+    };
+
+    rt.engine.send_message_with_channel(req, tx).await?;
+
+    let mut exit_code = 0;
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    let mut wrote_content = false;
+
+    while let Some(item) = rx.recv().await {
+        match item {
+            EngineStreamEvent::Event(ev) => {
+                if opts.json_output {
+                    let parsed: Value =
+                        serde_json::from_str(&ev.data).unwrap_or_else(|_| json!({}));
+                    let line = json!({
+                        "event": ev.event,
+                        "chatId": ev.chat_id,
+                        "runId": ev.run_id,
+                        "data": parsed,
+                    });
+                    let _ = writeln!(stdout, "{line}");
+                    let _ = stdout.flush();
+                }
+
+                let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
+                match ev.event.as_str() {
+                    "content" => {
+                        if !opts.json_output {
+                            if let Some(text) = data.get("content").and_then(Value::as_str) {
+                                let _ = write!(stdout, "{text}");
+                                let _ = stdout.flush();
+                                wrote_content = true;
+                            }
+                        }
+                    }
+                    "tool_executing" => {
+                        if !opts.json_output {
+                            let tool = data.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                            let _ = writeln!(stderr, "\x1b[2m▸ {tool}\x1b[0m");
+                        }
+                    }
+                    "tool_complete" => {
+                        if !opts.json_output {
+                            let tool = data.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                            let is_err = data
+                                .get("isError")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if is_err {
+                                let _ = writeln!(stderr, "\x1b[31m✗ {tool}\x1b[0m");
+                            } else {
+                                let _ = writeln!(stderr, "\x1b[32m✓ {tool}\x1b[0m");
+                            }
+                        }
+                    }
+                    "tool_request" => {
+                        if let Some(req_id) = data.get("requestId").and_then(Value::as_str) {
+                            let tool = data.get("tool").and_then(Value::as_str).unwrap_or("");
+                            let answer = if tool == "shell_approval" {
+                                if opts.auto_approve {
+                                    "approve_once".to_string()
+                                } else {
+                                    let cmd = data
+                                        .pointer("/arguments/command")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let _ = writeln!(
+                                        stderr,
+                                        "\x1b[33m[approval denied in non-interactive mode — pass --yes to allow]\x1b[0m {cmd}"
+                                    );
+                                    "deny".to_string()
+                                }
+                            } else {
+                                "declined in non-interactive mode".to_string()
+                            };
+                            let _ = rt.engine.submit_tool_result(ToolResultRequest {
+                                request_id: req_id.to_string(),
+                                result: Some(answer),
+                                error: None,
+                            });
+                        }
+                    }
+                    "error" => {
+                        exit_code = 1;
+                        if !opts.json_output {
+                            let msg = data
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Run failed");
+                            let _ = writeln!(stderr, "\x1b[31mError: {msg}\x1b[0m");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            EngineStreamEvent::Done(done) => {
+                if opts.json_output {
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        json!({"event": "done", "state": done.state, "chatId": done.chat_id})
+                    );
+                } else if wrote_content {
+                    let _ = writeln!(stdout);
+                }
+                if matches!(done.state, RunState::Failed | RunState::Cancelled) {
+                    exit_code = 1;
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(exit_code)
+}

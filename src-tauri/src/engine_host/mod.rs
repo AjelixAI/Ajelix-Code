@@ -7,6 +7,7 @@ mod tools;
 #[cfg(test)]
 mod run_tests;
 
+pub use events::EngineStreamEvent;
 pub use tools::RecallTool;
 use events::{fail_run, forward_updates, LiveUpdateForwarder, RunEventSink};
 use prompt::{
@@ -372,6 +373,28 @@ impl EngineHost {
         app: &AppHandle,
         request: SendMessageRequest,
     ) -> Result<SendMessageAccepted> {
+        let _ = self.app.set(app.clone());
+        self.send_message_inner(request, Some(app.clone()), None).await
+    }
+
+    /// Headless / CLI / TUI entry point: dispatches a chat turn using the exact
+    /// same engine, tools, permissions, compaction, and persistence as Desktop,
+    /// streaming `EngineStreamEvent`s into `tx`.
+    pub async fn send_message_with_channel(
+        &self,
+        request: SendMessageRequest,
+        tx: tokio::sync::mpsc::UnboundedSender<EngineStreamEvent>,
+    ) -> Result<SendMessageAccepted> {
+        self.send_message_inner(request, None, Some(tx)).await
+    }
+
+    async fn send_message_inner(
+        &self,
+        request: SendMessageRequest,
+        #[cfg(feature = "desktop")] app: Option<AppHandle>,
+        #[cfg(not(feature = "desktop"))] _app: Option<()>,
+        channel: Option<tokio::sync::mpsc::UnboundedSender<EngineStreamEvent>>,
+    ) -> Result<SendMessageAccepted> {
         ensure_message_admission(&request.content, !request.files.is_empty())?;
         let client_request_id = request
             .client_request_id
@@ -543,13 +566,19 @@ impl EngineHost {
             async_results: Mutex::new(None),
         });
         control.steering.clear();
-        let _ = self.app.set(app.clone());
-        let sink = RunEventSink::new(
-            app.clone(),
-            self.storage.clone(),
-            run_id.clone(),
-            chat.id.clone(),
-        );
+        let sink = if let Some(tx) = channel {
+            RunEventSink::new_channel(tx, self.storage.clone(), run_id.clone(), chat.id.clone())
+        } else {
+            #[cfg(feature = "desktop")]
+            {
+                let app = app.ok_or_else(|| error("missing event sink"))?;
+                RunEventSink::new(app, self.storage.clone(), run_id.clone(), chat.id.clone())
+            }
+            #[cfg(not(feature = "desktop"))]
+            {
+                return Err(error("missing event sink"));
+            }
+        };
         let mut runs = self.runs.lock().await;
         if let Some(handle) = runs.get(&request.chat_id) {
             if client_request_id.is_some() && handle.client_request_id == client_request_id {
@@ -1684,14 +1713,16 @@ modify files or run mutating commands.\n",
         self.finish_run(&run_id, &chat.id).await;
         #[cfg(feature = "desktop")]
         if matches!(outcome, RunState::Completed | RunState::Failed) {
-            let settings = self.storage.load_settings().unwrap_or_default();
-            crate::notifications::notify_run_finished(
-                &sink.app,
-                &chat.topic,
-                completed,
-                settings.notify_on_complete_enabled(),
-                settings.notify_taskbar_badge_enabled(),
-            );
+            if let Some(app) = &sink.app {
+                let settings = self.storage.load_settings().unwrap_or_default();
+                crate::notifications::notify_run_finished(
+                    app,
+                    &chat.topic,
+                    completed,
+                    settings.notify_on_complete_enabled(),
+                    settings.notify_taskbar_badge_enabled(),
+                );
+            }
         }
         // Name the chat AFTER the run is fully over, detached: the title is
         // cosmetic, so it must not delay the transcript, hold the run open, or
@@ -1699,12 +1730,13 @@ modify files or run mutating commands.\n",
         // nothing else.
         #[cfg(feature = "desktop")]
         if completed {
-            let host = self.clone();
-            let app = sink.app.clone();
-            let (chat_id, model) = (chat.id.clone(), topic_model.clone());
-            tauri::async_runtime::spawn(async move {
-                host.generate_topic(app, chat_id, model, topic_account).await;
-            });
+            if let Some(app) = sink.app.clone() {
+                let host = self.clone();
+                let (chat_id, model) = (chat.id.clone(), topic_model.clone());
+                tauri::async_runtime::spawn(async move {
+                    host.generate_topic(app, chat_id, model, topic_account).await;
+                });
+            }
         }
         #[cfg(not(feature = "desktop"))]
         let _ = (completed, topic_model, topic_account);

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ajelix-agent", "src-tauri"]
+members = ["crates/ajelix-agent", "crates/ajelix-cli", "src-tauri"]
 resolver = "2"
 
 [workspace.package]

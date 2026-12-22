@@ -209,5 +209,16 @@ const manifest = path.join('target', 'release', 'bundle', 'nsis', `latest-${vers
 writeFileSync(manifest, JSON.stringify(feed, null, 2) + '\n', 'utf8');
 await upload(manifest, 'latest.json', 'application/json');
 
+// Also publish the standalone Windows CLI binary when built alongside Desktop.
+const cliBinary = path.join('target', 'release', 'ajelix.exe');
+if (existsSync(cliBinary)) {
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('node', [path.join('scripts', 'sign-windows.mjs'), cliBinary], { stdio: 'inherit' });
+    } catch { /* best-effort signing */ }
+  }
+  await upload(cliBinary, 'ajelix-windows-x86_64.exe', 'application/octet-stream');
+}
+
 console.log(`\n[release] published https://github.com/${FEED_REPO}/releases/tag/${tag}`);
 console.log(`[release] user-facing hash: ${hash}`);

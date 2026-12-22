@@ -1,0 +1,1794 @@
+mod render;
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use ajelix_desktop_lib::auth::ModelSummary;
+use ajelix_desktop_lib::engine_host::{EngineStreamEvent, SendMessageRequest, ToolResultRequest};
+use ajelix_desktop_lib::error::Result;
+use ajelix_desktop_lib::models::{AgentDefinition, ChatSummary, Project, RunState};
+use ajelix_desktop_lib::provider_config::{ProviderView, UpsertProviderRequest};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
+};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
+    EnterAlternateScreen, LeaveAlternateScreen,
+};
+use crossterm::{execute, queue};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::runtime::{detect_git_branch, list_workspace_files, CliRuntime};
+
+pub struct TuiOptions {
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub agent: Option<String>,
+    pub mode: String,
+    pub chat_id: Option<String>,
+    pub open_resume_picker: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum TranscriptItem {
+    User {
+        text: String,
+    },
+    Assistant {
+        reasoning: String,
+        content: String,
+    },
+    Tool {
+        call_id: String,
+        name: String,
+        summary: String,
+        output: String,
+        added: Option<u64>,
+        removed: Option<u64>,
+        running: bool,
+        is_error: bool,
+    },
+    System {
+        text: String,
+        is_error: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingApproval {
+    pub request_id: String,
+    pub tool: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingQuestion {
+    pub request_id: String,
+    pub prompt: String,
+    pub options: Vec<QuestionOption>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Overlay {
+    None,
+    SlashCommands { selected: usize },
+    FilePicker { at_char_idx: usize, selected: usize },
+    ModelPicker { selected: usize },
+    AgentPicker { selected: usize },
+    ResumePicker { selected: usize },
+    ProviderManager { selected: usize },
+    ProviderAdd {
+        preset_idx: usize,
+        field: usize, // 0=preset, 1=name, 2=url, 3=api_key
+        name: String,
+        url: String,
+        api_key: String,
+    },
+}
+
+pub const PROVIDER_PRESETS: &[(&str, &str, &str)] = &[
+    ("ollama", "Ollama", "http://localhost:11434/v1"),
+    ("lmstudio", "LM Studio", "http://localhost:1234/v1"),
+    ("vllm", "vLLM", "http://localhost:8000/v1"),
+    ("llamacpp", "llama.cpp", "http://localhost:8080/v1"),
+    ("custom", "Custom", "https://"),
+];
+
+pub const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/model", "Switch active model"),
+    ("/agent", "Switch active agent"),
+    ("/providers", "Manage local & custom providers"),
+    ("/diff", "Show current git diff in workspace"),
+    ("/undo", "Restore last checkpoint (undo AI edits)"),
+    ("/init", "Generate AGENTS.md project memory"),
+    ("/mode", "Toggle Code / Plan mode"),
+    ("/compact", "Compact conversation context"),
+    ("/new", "Start a fresh conversation"),
+    ("/resume", "Resume a recent conversation"),
+    ("/tools", "Toggle expanded tool outputs (Ctrl+O)"),
+    ("/thinking", "Toggle expanded reasoning (Ctrl+T)"),
+    ("/login", "Sign in to Ajelix Cloud"),
+    ("/logout", "Sign out of Ajelix Cloud"),
+    ("/clear", "Clear visible transcript"),
+    ("/help", "Show keyboard shortcuts"),
+    ("/quit", "Exit AjelixCode"),
+];
+
+pub struct App {
+    pub project: Project,
+    pub git_branch: Option<String>,
+    pub chat: ChatSummary,
+    pub models: Vec<ModelSummary>,
+    pub agents: Vec<AgentDefinition>,
+    pub providers: Vec<ProviderView>,
+    pub recent_chats: Vec<ChatSummary>,
+    pub workspace_files: Vec<String>,
+    pub active_model: Option<String>,
+    pub active_agent_id: Option<String>,
+    pub active_agent_name: String,
+    pub mode: String, // "code" | "plan"
+    pub billing_badge: String,
+    pub account_label: String,
+    pub signed_in: bool,
+
+    pub context_tokens: u64,
+    pub context_window: usize,
+
+    pub items: Vec<TranscriptItem>,
+    pub pending_content: String,
+    pub input: String,
+    pub cursor: usize, // char index in `input`
+    pub history: Vec<String>,
+    pub history_idx: Option<usize>,
+
+    pub is_running: bool,
+    pub run_started_at: Option<Instant>,
+    pub spinner_tick: usize,
+    pub expand_tools: bool,
+    pub expand_reasoning: bool,
+    pub scroll_from_bottom: u16,
+    pub status_notice: Option<String>,
+    pub status_notice_at: Option<Instant>,
+    pub pending_approval: Option<PendingApproval>,
+    pub pending_question: Option<PendingQuestion>,
+    pub overlay: Overlay,
+    pub should_quit: bool,
+}
+
+impl App {
+    pub fn filtered_slash_commands(&self) -> Vec<(&'static str, &'static str)> {
+        let q = self.input.trim().to_ascii_lowercase();
+        SLASH_COMMANDS
+            .iter()
+            .copied()
+            .filter(|(cmd, _)| q.is_empty() || cmd.starts_with(&q))
+            .collect()
+    }
+
+    pub fn filtered_workspace_files(&self, at_char_idx: usize) -> Vec<String> {
+        let start_b = char_to_byte_idx(&self.input, at_char_idx + 1);
+        let end_b = char_to_byte_idx(&self.input, self.cursor);
+        let query = if start_b <= end_b && end_b <= self.input.len() {
+            self.input[start_b..end_b].to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        self.workspace_files
+            .iter()
+            .filter(|p| query.is_empty() || fuzzy_match(&p.to_ascii_lowercase(), &query))
+            .take(12)
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_model_label(&self) -> String {
+        if let Some(id) = &self.active_model {
+            if let Some(m) = self.models.iter().find(|m| m.id == *id) {
+                return m.name.clone().unwrap_or_else(|| m.id.clone());
+            }
+            return id.clone();
+        }
+        self.models
+            .first()
+            .map(|m| m.name.clone().unwrap_or_else(|| m.id.clone()))
+            .unwrap_or_else(|| "default".to_string())
+    }
+
+    pub fn refresh_context_window(&mut self) {
+        if let Some(id) = &self.active_model {
+            if let Some(cw) = self
+                .models
+                .iter()
+                .find(|m| m.id == *id)
+                .and_then(|m| m.context_window)
+            {
+                if cw > 0 {
+                    self.context_window = cw;
+                    return;
+                }
+            }
+        }
+        self.context_window =
+            ajelix_agent::defaults::model_context_windows::resolve(self.active_model.as_deref());
+    }
+
+    pub fn context_pct(&self) -> Option<u8> {
+        if self.context_tokens == 0 || self.context_window == 0 {
+            return None;
+        }
+        let pct = ((self.context_tokens as f64 / self.context_window as f64) * 100.0).round();
+        Some(pct.clamp(1.0, 100.0) as u8)
+    }
+
+    pub fn set_notice(&mut self, msg: impl Into<String>) {
+        self.status_notice = Some(msg.into());
+        self.status_notice_at = Some(Instant::now());
+    }
+
+    fn drain_smooth_stream(&mut self, flush_all: bool) -> bool {
+        if self.pending_content.is_empty() {
+            return false;
+        }
+        let chunk = if flush_all {
+            std::mem::take(&mut self.pending_content)
+        } else {
+            let total_chars = self.pending_content.chars().count();
+            let take_chars = if total_chars <= 24 {
+                4
+            } else if total_chars <= 120 {
+                (total_chars / 6).max(6)
+            } else {
+                total_chars / 3
+            }
+            .min(total_chars);
+            let split_byte = char_to_byte_idx(&self.pending_content, take_chars);
+            let rest = self.pending_content.split_off(split_byte);
+            std::mem::replace(&mut self.pending_content, rest)
+        };
+
+        if let Some(TranscriptItem::Assistant { content, .. }) = self.items.last_mut() {
+            content.push_str(&chunk);
+        } else {
+            self.items.push(TranscriptItem::Assistant {
+                reasoning: String::new(),
+                content: chunk,
+            });
+        }
+        true
+    }
+
+    fn insert_char(&mut self, c: char) {
+        let byte_idx = char_to_byte_idx(&self.input, self.cursor);
+        self.input.insert(byte_idx, c);
+        self.cursor += 1;
+        self.sync_inline_overlays();
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let end = char_to_byte_idx(&self.input, self.cursor);
+        let start = char_to_byte_idx(&self.input, self.cursor - 1);
+        self.input.replace_range(start..end, "");
+        self.cursor -= 1;
+        self.sync_inline_overlays();
+    }
+
+    fn delete_char(&mut self) {
+        let len = self.input.chars().count();
+        if self.cursor >= len {
+            return;
+        }
+        let start = char_to_byte_idx(&self.input, self.cursor);
+        let end = char_to_byte_idx(&self.input, self.cursor + 1);
+        self.input.replace_range(start..end, "");
+        self.sync_inline_overlays();
+    }
+
+    fn sync_inline_overlays(&mut self) {
+        // 1. Slash command palette when composer starts with `/`
+        if self.input.starts_with('/') && !self.input.contains('\n') && !self.input.contains(' ') {
+            let count = self.filtered_slash_commands().len();
+            if !matches!(self.overlay, Overlay::SlashCommands { .. }) {
+                self.overlay = Overlay::SlashCommands { selected: 0 };
+            } else if let Overlay::SlashCommands { selected } = &mut self.overlay {
+                if count == 0 {
+                    *selected = 0;
+                } else if *selected >= count {
+                    *selected = count - 1;
+                }
+            }
+            return;
+        } else if matches!(self.overlay, Overlay::SlashCommands { .. }) {
+            self.overlay = Overlay::None;
+        }
+
+        // 2. `@file` fuzzy picker when typing `@...` token at cursor
+        if let Some(at_idx) = find_active_at_token(&self.input, self.cursor) {
+            let count = self.filtered_workspace_files(at_idx).len();
+            if let Overlay::FilePicker {
+                at_char_idx,
+                selected,
+            } = &mut self.overlay
+            {
+                *at_char_idx = at_idx;
+                if count == 0 {
+                    *selected = 0;
+                } else if *selected >= count {
+                    *selected = count - 1;
+                }
+            } else {
+                self.overlay = Overlay::FilePicker {
+                    at_char_idx: at_idx,
+                    selected: 0,
+                };
+            }
+        } else if matches!(self.overlay, Overlay::FilePicker { .. }) {
+            self.overlay = Overlay::None;
+        }
+    }
+
+    fn load_chat_history(&mut self, rt: &CliRuntime, chat_id: &str) {
+        self.items.clear();
+        self.pending_content.clear();
+        self.context_tokens = 0;
+        if let Ok(hist) = rt.storage.load_chat(chat_id) {
+            self.chat = hist.summary;
+            for msg in hist.messages {
+                if msg.role == "user" {
+                    self.items.push(TranscriptItem::User { text: msg.content });
+                } else if msg.role == "assistant" {
+                    self.items.push(TranscriptItem::Assistant {
+                        reasoning: msg.reasoning.unwrap_or_default(),
+                        content: msg.content,
+                    });
+                }
+            }
+        }
+        self.scroll_from_bottom = 0;
+    }
+
+    fn apply_stream_event(&mut self, ev: EngineStreamEvent) {
+        match ev {
+            EngineStreamEvent::Event(run_ev) => {
+                let data: Value = serde_json::from_str(&run_ev.data).unwrap_or(Value::Null);
+                match run_ev.event.as_str() {
+                    "content" => {
+                        if let Some(delta) = data.get("content").and_then(Value::as_str) {
+                            self.pending_content.push_str(delta);
+                        }
+                    }
+                    "reasoning" => {
+                        if let Some(delta) = data.get("reasoning").and_then(Value::as_str) {
+                            if let Some(TranscriptItem::Assistant { reasoning, .. }) =
+                                self.items.last_mut()
+                            {
+                                reasoning.push_str(delta);
+                            } else {
+                                self.items.push(TranscriptItem::Assistant {
+                                    reasoning: delta.to_string(),
+                                    content: String::new(),
+                                });
+                            }
+                        }
+                    }
+                    "tool_start" => {
+                        self.drain_smooth_stream(true);
+                        let call_id = data
+                            .get("toolCallId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let name = data
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_string();
+                        self.items.push(TranscriptItem::Tool {
+                            call_id,
+                            name,
+                            summary: String::new(),
+                            output: String::new(),
+                            added: None,
+                            removed: None,
+                            running: true,
+                            is_error: false,
+                        });
+                    }
+                    "tool_executing" => {
+                        self.drain_smooth_stream(true);
+                        let call_id = data
+                            .get("toolCallId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let name = data.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                        let summary = summarize_tool_args(name, data.get("arguments"));
+                        if let Some(TranscriptItem::Tool {
+                            summary: s,
+                            running,
+                            ..
+                        }) = self.items.iter_mut().rev().find(|it| {
+                            matches!(it, TranscriptItem::Tool { call_id: id, .. } if id == call_id)
+                        }) {
+                            *s = summary;
+                            *running = true;
+                        } else {
+                            self.items.push(TranscriptItem::Tool {
+                                call_id: call_id.to_string(),
+                                name: name.to_string(),
+                                summary,
+                                output: String::new(),
+                                added: None,
+                                removed: None,
+                                running: true,
+                                is_error: false,
+                            });
+                        }
+                    }
+                    "tool_complete" => {
+                        let call_id = data
+                            .get("toolCallId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let is_err = data
+                            .get("isError")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let result = data
+                            .get("result")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let meta = data.get("metadata");
+                        let added = meta
+                            .and_then(|m| {
+                                m.get("added")
+                                    .or_else(|| m.get("addedLines"))
+                                    .or_else(|| m.get("linesAdded"))
+                                    .and_then(Value::as_u64)
+                            });
+                        let removed = meta
+                            .and_then(|m| {
+                                m.get("removed")
+                                    .or_else(|| m.get("removedLines"))
+                                    .or_else(|| m.get("linesRemoved"))
+                                    .and_then(Value::as_u64)
+                            });
+                        if let Some(TranscriptItem::Tool {
+                            output,
+                            added: a,
+                            removed: r,
+                            running,
+                            is_error,
+                            ..
+                        }) = self.items.iter_mut().rev().find(|it| {
+                            matches!(it, TranscriptItem::Tool { call_id: id, .. } if id == call_id)
+                        }) {
+                            *output = result;
+                            *a = added;
+                            *r = removed;
+                            *running = false;
+                            *is_error = is_err;
+                        }
+                    }
+                    "turn_complete" | "loop_complete" => {
+                        if let Some(toks) = data
+                            .get("iterationPromptTokens")
+                            .or_else(|| data.get("promptTokens"))
+                            .or_else(|| data.get("totalPromptTokens"))
+                            .and_then(Value::as_u64)
+                        {
+                            if toks > 0 {
+                                self.context_tokens = toks;
+                            }
+                        }
+                    }
+                    "tool_request" => {
+                        self.drain_smooth_stream(true);
+                        if let Some(req_id) = data.get("requestId").and_then(Value::as_str) {
+                            let tool = data
+                                .get("tool")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_string();
+                            if tool == "question" {
+                                if let Some(q) = parse_question_request(req_id, &data) {
+                                    self.pending_question = Some(q);
+                                    return;
+                                }
+                            }
+                            let prompt = if tool == "shell_approval" {
+                                data.pointer("/arguments/command")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Run shell command")
+                                    .to_string()
+                            } else {
+                                data.pointer("/arguments/question")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| data.get("arguments").and_then(Value::as_str))
+                                    .unwrap_or("Confirm tool action")
+                                    .to_string()
+                            };
+                            self.pending_approval = Some(PendingApproval {
+                                request_id: req_id.to_string(),
+                                tool,
+                                prompt,
+                            });
+                        }
+                    }
+                    "error" => {
+                        self.drain_smooth_stream(true);
+                        let msg = data
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Run failed")
+                            .to_string();
+                        self.items.push(TranscriptItem::System {
+                            text: msg,
+                            is_error: true,
+                        });
+                    }
+                    "cancelled" => {
+                        self.drain_smooth_stream(true);
+                        self.items.push(TranscriptItem::System {
+                            text: "Run stopped.".to_string(),
+                            is_error: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            EngineStreamEvent::Done(done) => {
+                self.drain_smooth_stream(true);
+                self.is_running = false;
+                self.run_started_at = None;
+                self.pending_approval = None;
+                self.pending_question = None;
+                if done.state == RunState::Failed {
+                    self.set_notice("Run ended with error");
+                } else if done.state == RunState::Cancelled {
+                    self.set_notice("Stopped");
+                }
+            }
+        }
+    }
+}
+
+pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
+    let project = rt.ensure_project(&opts.cwd)?;
+    let git_branch = detect_git_branch(&opts.cwd);
+    let auth_status = rt.auth_status().await.unwrap_or_else(|_| {
+        ajelix_desktop_lib::auth::AuthStatus {
+            signed_in: false,
+            account: None,
+        }
+    });
+    let billing_badge = rt.billing_label().await.unwrap_or_default();
+    let models = rt.models().await;
+    let agents = rt.agents();
+    let providers = rt.list_providers();
+    let recent_chats = rt.recent_chats(&project.id);
+    let workspace_files = list_workspace_files(&opts.cwd, 2000);
+
+    let settings = rt.storage.load_settings().unwrap_or_default();
+    let active_model = opts
+        .model
+        .or(settings.default_model.clone())
+        .or_else(|| models.first().map(|m| m.id.clone()));
+
+    let (active_agent_id, active_agent_name) = resolve_initial_agent(&agents, opts.agent.as_deref());
+
+    let chat = if let Some(id) = opts.chat_id {
+        rt.storage.find_chat(&id).unwrap_or_else(|_| {
+            rt.storage
+                .create_chat(&project.id, active_agent_id.clone())
+                .expect("create chat")
+        })
+    } else {
+        rt.storage.create_chat(&project.id, active_agent_id.clone())?
+    };
+
+    let account_label = auth_status
+        .account
+        .as_ref()
+        .and_then(|a| a.email.clone().or_else(|| a.name.clone()))
+        .unwrap_or_default();
+
+    let mut app = App {
+        project,
+        git_branch,
+        chat: chat.clone(),
+        models,
+        agents,
+        providers,
+        recent_chats,
+        workspace_files,
+        active_model,
+        active_agent_id,
+        active_agent_name,
+        mode: opts.mode,
+        billing_badge,
+        account_label,
+        signed_in: auth_status.signed_in,
+        context_tokens: 0,
+        context_window: 200_000,
+        items: Vec::new(),
+        pending_content: String::new(),
+        input: String::new(),
+        cursor: 0,
+        history: Vec::new(),
+        history_idx: None,
+        is_running: false,
+        run_started_at: None,
+        spinner_tick: 0,
+        expand_tools: false,
+        expand_reasoning: false,
+        scroll_from_bottom: 0,
+        status_notice: None,
+        status_notice_at: None,
+        pending_approval: None,
+        pending_question: None,
+        overlay: if opts.open_resume_picker {
+            Overlay::ResumePicker { selected: 0 }
+        } else {
+            Overlay::None
+        },
+        should_quit: false,
+    };
+    app.refresh_context_window();
+
+    if !app.chat.id.is_empty() {
+        let id = app.chat.id.clone();
+        app.load_chat_history(&rt, &id);
+    }
+    if !app.signed_in && app.models.is_empty() {
+        app.items.push(TranscriptItem::System {
+            text: "Not signed in. Type /login to sign in to Ajelix Cloud, or add a local provider via `ajelix provider add --preset ollama`.".to_string(),
+            is_error: false,
+        });
+    }
+
+    let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
+    let input_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let input_stop_thread = input_stop.clone();
+    std::thread::spawn(move || {
+        while !input_stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+            if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                if let Ok(ev) = event::read() {
+                    if term_tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let (engine_tx, mut engine_rx) = mpsc::unbounded_channel::<EngineStreamEvent>();
+    let mut frame_tick = tokio::time::interval(Duration::from_millis(16));
+    frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_spinner_at = Instant::now();
+    let mut needs_draw = true;
+
+    let res = loop {
+        if needs_draw {
+            let _ = queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
+            terminal.draw(|f| render::draw(f, &app))?;
+            let _ = queue!(terminal.backend_mut(), EndSynchronizedUpdate);
+            let _ = terminal.backend_mut().flush();
+            needs_draw = false;
+        }
+        if app.should_quit {
+            break Ok(());
+        }
+
+        tokio::select! {
+            Some(ev) = term_rx.recv() => {
+                if handle_term_event(&rt, &mut app, ev, &engine_tx).await {
+                    needs_draw = true;
+                }
+                while let Ok(more) = term_rx.try_recv() {
+                    if handle_term_event(&rt, &mut app, more, &engine_tx).await {
+                        needs_draw = true;
+                    }
+                }
+            }
+            Some(stream_ev) = engine_rx.recv() => {
+                app.apply_stream_event(stream_ev);
+                while let Ok(more) = engine_rx.try_recv() {
+                    app.apply_stream_event(more);
+                }
+                needs_draw = true;
+            }
+            _ = frame_tick.tick() => {
+                if app.drain_smooth_stream(false) {
+                    needs_draw = true;
+                }
+                if app.is_running && last_spinner_at.elapsed() >= Duration::from_millis(100) {
+                    app.spinner_tick = app.spinner_tick.wrapping_add(1);
+                    last_spinner_at = Instant::now();
+                    needs_draw = true;
+                }
+                if let Some(at) = app.status_notice_at {
+                    if at.elapsed() >= Duration::from_millis(3500) {
+                        app.status_notice = None;
+                        app.status_notice_at = None;
+                        needs_draw = true;
+                    }
+                }
+            }
+        }
+    };
+
+    input_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if app.is_running {
+        let _ = rt.engine.cancel_run(&app.chat.id).await;
+    }
+
+    disable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
+    terminal.show_cursor()?;
+    res
+}
+
+async fn handle_term_event(
+    rt: &CliRuntime,
+    app: &mut App,
+    ev: Event,
+    engine_tx: &mpsc::UnboundedSender<EngineStreamEvent>,
+) -> bool {
+    match ev {
+        Event::Resize(_, _) => true,
+        Event::Mouse(m) => match m.kind {
+            MouseEventKind::ScrollUp => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3);
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
+                true
+            }
+            _ => false,
+        },
+        Event::Key(key) => {
+            if key.kind != KeyEventKind::Press {
+                return false;
+            }
+            handle_key(rt, app, key, engine_tx).await;
+            true
+        }
+        _ => false,
+    }
+}
+
+async fn handle_key(
+    rt: &CliRuntime,
+    app: &mut App,
+    key: KeyEvent,
+    engine_tx: &mpsc::UnboundedSender<EngineStreamEvent>,
+) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('c') => {
+                if app.is_running {
+                    let _ = rt.engine.cancel_run(&app.chat.id).await;
+                    app.set_notice("Stopping…");
+                } else if !app.input.is_empty() {
+                    app.input.clear();
+                    app.cursor = 0;
+                    app.overlay = Overlay::None;
+                } else {
+                    app.should_quit = true;
+                }
+                return;
+            }
+            KeyCode::Char('d') => {
+                app.should_quit = true;
+                return;
+            }
+            KeyCode::Char('o') => {
+                app.expand_tools = !app.expand_tools;
+                app.set_notice(if app.expand_tools {
+                    "Tool outputs expanded"
+                } else {
+                    "Tool outputs collapsed"
+                });
+                return;
+            }
+            KeyCode::Char('t') => {
+                app.expand_reasoning = !app.expand_reasoning;
+                app.set_notice(if app.expand_reasoning {
+                    "Reasoning expanded"
+                } else {
+                    "Reasoning collapsed"
+                });
+                return;
+            }
+            KeyCode::Char('l') => {
+                app.items.clear();
+                app.scroll_from_bottom = 0;
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // Pending structured question picker takes priority
+    if let Some(mut q) = app.pending_question.take() {
+        match key.code {
+            KeyCode::Up => {
+                q.selected = q.selected.saturating_sub(1);
+                app.pending_question = Some(q);
+            }
+            KeyCode::Down => {
+                if !q.options.is_empty() {
+                    q.selected = (q.selected + 1).min(q.options.len() - 1);
+                }
+                app.pending_question = Some(q);
+            }
+            KeyCode::Enter => {
+                let chosen = q
+                    .options
+                    .get(q.selected)
+                    .map(|o| o.label.clone())
+                    .unwrap_or_default();
+                let payload = json!({ "answers": [[chosen]] }).to_string();
+                let _ = rt.engine.submit_tool_result(ToolResultRequest {
+                    request_id: q.request_id,
+                    result: Some(payload),
+                    error: None,
+                });
+                app.items.push(TranscriptItem::System {
+                    text: format!("Answered: {chosen}"),
+                    is_error: false,
+                });
+            }
+            KeyCode::Esc => {
+                let _ = rt.engine.submit_tool_result(ToolResultRequest {
+                    request_id: q.request_id,
+                    result: None,
+                    error: Some("User dismissed question".to_string()),
+                });
+            }
+            _ => {
+                app.pending_question = Some(q);
+            }
+        }
+        return;
+    }
+
+    // Pending approval bar takes priority
+    if let Some(pending) = app.pending_approval.clone() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                let _ = rt.engine.submit_tool_result(ToolResultRequest {
+                    request_id: pending.request_id,
+                    result: Some("approve_once".to_string()),
+                    error: None,
+                });
+                app.pending_approval = None;
+                return;
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                let _ = rt.engine.submit_tool_result(ToolResultRequest {
+                    request_id: pending.request_id,
+                    result: Some("approve_always".to_string()),
+                    error: None,
+                });
+                app.pending_approval = None;
+                return;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                let _ = rt.engine.submit_tool_result(ToolResultRequest {
+                    request_id: pending.request_id,
+                    result: Some("deny".to_string()),
+                    error: None,
+                });
+                app.pending_approval = None;
+                return;
+            }
+            _ => return,
+        }
+    }
+
+    // Overlays
+    match app.overlay.clone() {
+        Overlay::FilePicker {
+            at_char_idx,
+            selected,
+        } => {
+            let matches = app.filtered_workspace_files(at_char_idx);
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::None;
+                    return;
+                }
+                KeyCode::Up => {
+                    app.overlay = Overlay::FilePicker {
+                        at_char_idx,
+                        selected: selected.saturating_sub(1),
+                    };
+                    return;
+                }
+                KeyCode::Down => {
+                    if !matches.is_empty() {
+                        app.overlay = Overlay::FilePicker {
+                            at_char_idx,
+                            selected: (selected + 1).min(matches.len() - 1),
+                        };
+                    }
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Enter => {
+                    if let Some(path) = matches.get(selected) {
+                        let start_b = char_to_byte_idx(&self_input_ref(app), at_char_idx);
+                        let end_b = char_to_byte_idx(&self_input_ref(app), app.cursor);
+                        let replacement = format!("@{path} ");
+                        app.input.replace_range(start_b..end_b, &replacement);
+                        app.cursor = at_char_idx + replacement.chars().count();
+                        app.overlay = Overlay::None;
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Overlay::ModelPicker { selected } => {
+            let count = app.models.len();
+            match key.code {
+                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Up => {
+                    app.overlay = Overlay::ModelPicker {
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        app.overlay = Overlay::ModelPicker {
+                            selected: (selected + 1).min(count - 1),
+                        };
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(m) = app.models.get(selected) {
+                        app.active_model = Some(m.id.clone());
+                        app.refresh_context_window();
+                        app.set_notice(format!("Model → {}", app.active_model_label()));
+                    }
+                    app.overlay = Overlay::None;
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::AgentPicker { selected } => {
+            let count = app.agents.len() + 1;
+            match key.code {
+                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Up => {
+                    app.overlay = Overlay::AgentPicker {
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    app.overlay = Overlay::AgentPicker {
+                        selected: (selected + 1).min(count - 1),
+                    };
+                }
+                KeyCode::Enter => {
+                    if selected == 0 {
+                        app.active_agent_id = None;
+                        app.active_agent_name = "General".to_string();
+                    } else if let Some(a) = app.agents.get(selected - 1) {
+                        app.active_agent_id = Some(a.id.clone());
+                        app.active_agent_name = a.name.clone();
+                    }
+                    app.set_notice(format!("Agent → {}", app.active_agent_name));
+                    app.overlay = Overlay::None;
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::ProviderManager { selected } => {
+            let count = app.providers.len() + 1; // index 0 = "+ Add provider…"
+            match key.code {
+                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Up => {
+                    app.overlay = Overlay::ProviderManager {
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        app.overlay = Overlay::ProviderManager {
+                            selected: (selected + 1).min(count - 1),
+                        };
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if selected == 0 {
+                        let (_, label, default_url) = PROVIDER_PRESETS[0];
+                        app.overlay = Overlay::ProviderAdd {
+                            preset_idx: 0,
+                            field: 0,
+                            name: label.to_string(),
+                            url: default_url.to_string(),
+                            api_key: String::new(),
+                        };
+                    } else if let Some(p) = app.providers.get(selected - 1).cloned() {
+                        let next_enabled = !p.enabled;
+                        let req = UpsertProviderRequest {
+                            id: Some(p.id.clone()),
+                            name: p.name.clone(),
+                            preset: p.preset.clone(),
+                            base_url: p.base_url.clone(),
+                            default_model: p.default_model.clone(),
+                            enabled: next_enabled,
+                            api_key: None,
+                            clear_api_key: false,
+                            context_window: p.context_window,
+                        };
+                        match rt.upsert_provider(req) {
+                            Ok(_) => {
+                                app.providers = rt.list_providers();
+                                app.models = rt.models().await;
+                                app.set_notice(format!(
+                                    "{} → {}",
+                                    p.name,
+                                    if next_enabled { "enabled" } else { "disabled" }
+                                ));
+                            }
+                            Err(e) => app.set_notice(format!("Error: {e}")),
+                        }
+                    }
+                }
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    if selected > 0 {
+                        if let Some(p) = app.providers.get(selected - 1).cloned() {
+                            app.set_notice(format!("Testing {}…", p.name));
+                            let res = rt
+                                .test_provider(UpsertProviderRequest {
+                                    id: Some(p.id),
+                                    name: p.name.clone(),
+                                    preset: p.preset,
+                                    base_url: p.base_url,
+                                    default_model: p.default_model,
+                                    enabled: p.enabled,
+                                    api_key: None,
+                                    clear_api_key: false,
+                                    context_window: p.context_window,
+                                })
+                                .await;
+                            if res.ok {
+                                app.set_notice(format!(
+                                    "{}: OK ({} models)",
+                                    p.name, res.models_count
+                                ));
+                            } else {
+                                app.set_notice(format!(
+                                    "{}: {}",
+                                    p.name,
+                                    res.error.unwrap_or_else(|| "failed".into())
+                                ));
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    if selected > 0 {
+                        if let Some(p) = app.providers.get(selected - 1).cloned() {
+                            if rt.delete_provider(&p.id).is_ok() {
+                                app.providers = rt.list_providers();
+                                app.models = rt.models().await;
+                                let next_sel = selected.min(app.providers.len());
+                                app.overlay = Overlay::ProviderManager { selected: next_sel };
+                                app.set_notice(format!("Removed {}", p.name));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::ProviderAdd {
+            mut preset_idx,
+            mut field,
+            mut name,
+            mut url,
+            mut api_key,
+        } => {
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = Overlay::ProviderManager { selected: 0 };
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    field = (field + 1) % 4;
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    field = if field == 0 { 3 } else { field - 1 };
+                }
+                KeyCode::Left if field == 0 => {
+                    preset_idx = if preset_idx == 0 {
+                        PROVIDER_PRESETS.len() - 1
+                    } else {
+                        preset_idx - 1
+                    };
+                    let (_, label, default_url) = PROVIDER_PRESETS[preset_idx];
+                    name = label.to_string();
+                    url = default_url.to_string();
+                }
+                KeyCode::Right if field == 0 => {
+                    preset_idx = (preset_idx + 1) % PROVIDER_PRESETS.len();
+                    let (_, label, default_url) = PROVIDER_PRESETS[preset_idx];
+                    name = label.to_string();
+                    url = default_url.to_string();
+                }
+                KeyCode::Backspace => match field {
+                    1 => { name.pop(); }
+                    2 => { url.pop(); }
+                    3 => { api_key.pop(); }
+                    _ => {}
+                },
+                KeyCode::Char(c) => match field {
+                    1 => name.push(c),
+                    2 => url.push(c),
+                    3 => api_key.push(c),
+                    _ => {}
+                },
+                KeyCode::Enter => {
+                    let (preset_id, _, _) = PROVIDER_PRESETS[preset_idx];
+                    let req = UpsertProviderRequest {
+                        id: None,
+                        name: name.trim().to_string(),
+                        preset: preset_id.to_string(),
+                        base_url: url.trim().to_string(),
+                        default_model: String::new(),
+                        enabled: true,
+                        api_key: if api_key.trim().is_empty() {
+                            None
+                        } else {
+                            Some(api_key.trim().to_string())
+                        },
+                        clear_api_key: false,
+                        context_window: None,
+                    };
+                    match rt.upsert_provider(req) {
+                        Ok(saved) => {
+                            app.providers = rt.list_providers();
+                            app.models = rt.models().await;
+                            app.set_notice(format!("Added provider {}", saved.name));
+                            app.overlay = Overlay::ProviderManager {
+                                selected: app.providers.len(),
+                            };
+                            return;
+                        }
+                        Err(e) => {
+                            app.set_notice(format!("Error: {e}"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::ProviderAdd {
+                preset_idx,
+                field,
+                name,
+                url,
+                api_key,
+            };
+            return;
+        }
+        Overlay::ResumePicker { selected } => {
+            let count = app.recent_chats.len();
+            match key.code {
+                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Up => {
+                    app.overlay = Overlay::ResumePicker {
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    if count > 0 {
+                        app.overlay = Overlay::ResumePicker {
+                            selected: (selected + 1).min(count - 1),
+                        };
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(c) = app.recent_chats.get(selected).cloned() {
+                        app.load_chat_history(rt, &c.id);
+                        app.set_notice(format!("Resumed: {}", c.topic));
+                    }
+                    app.overlay = Overlay::None;
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::SlashCommands { selected } => match key.code {
+            KeyCode::Esc => {
+                app.overlay = Overlay::None;
+                return;
+            }
+            KeyCode::Up => {
+                app.overlay = Overlay::SlashCommands {
+                    selected: selected.saturating_sub(1),
+                };
+                return;
+            }
+            KeyCode::Down => {
+                let count = app.filtered_slash_commands().len();
+                if count > 0 {
+                    app.overlay = Overlay::SlashCommands {
+                        selected: (selected + 1).min(count - 1),
+                    };
+                }
+                return;
+            }
+            KeyCode::Tab | KeyCode::Enter => {
+                let cmds = app.filtered_slash_commands();
+                if let Some((cmd, _)) = cmds.get(selected) {
+                    app.input.clear();
+                    app.cursor = 0;
+                    app.overlay = Overlay::None;
+                    execute_slash_command(rt, app, cmd, engine_tx).await;
+                    return;
+                }
+            }
+            _ => {}
+        },
+        Overlay::None => {}
+    }
+
+    match key.code {
+        KeyCode::BackTab => {
+            app.mode = if app.mode == "plan" {
+                "code".to_string()
+            } else {
+                "plan".to_string()
+            };
+            app.set_notice(format!("Mode → {}", app.mode));
+        }
+        KeyCode::Esc => {
+            if app.is_running {
+                let _ = rt.engine.cancel_run(&app.chat.id).await;
+                app.set_notice("Stopping…");
+            }
+        }
+        KeyCode::PageUp => {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(10);
+        }
+        KeyCode::PageDown => {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(10);
+        }
+        KeyCode::Up if !app.input.contains('\n') => {
+            if !app.history.is_empty() {
+                let next = match app.history_idx {
+                    None => app.history.len() - 1,
+                    Some(i) => i.saturating_sub(1),
+                };
+                app.history_idx = Some(next);
+                app.input = app.history[next].clone();
+                app.cursor = app.input.chars().count();
+            }
+        }
+        KeyCode::Down if !app.input.contains('\n') => {
+            if let Some(i) = app.history_idx {
+                if i + 1 < app.history.len() {
+                    app.history_idx = Some(i + 1);
+                    app.input = app.history[i + 1].clone();
+                    app.cursor = app.input.chars().count();
+                } else {
+                    app.history_idx = None;
+                    app.input.clear();
+                    app.cursor = 0;
+                }
+            }
+        }
+        KeyCode::Left => {
+            app.cursor = app.cursor.saturating_sub(1);
+        }
+        KeyCode::Right => {
+            let max = app.input.chars().count();
+            if app.cursor < max {
+                app.cursor += 1;
+            }
+        }
+        KeyCode::Home => app.cursor = 0,
+        KeyCode::End => app.cursor = app.input.chars().count(),
+        KeyCode::Backspace => app.backspace(),
+        KeyCode::Delete => app.delete_char(),
+        KeyCode::Enter => {
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::ALT)
+            {
+                app.insert_char('\n');
+            } else {
+                submit_input(rt, app, engine_tx).await;
+            }
+        }
+        KeyCode::Char(c) => {
+            app.insert_char(c);
+        }
+        _ => {}
+    }
+}
+
+fn self_input_ref(app: &App) -> &str {
+    &app.input
+}
+
+async fn submit_input(
+    rt: &CliRuntime,
+    app: &mut App,
+    engine_tx: &mpsc::UnboundedSender<EngineStreamEvent>,
+) {
+    let text = app.input.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    app.input.clear();
+    app.cursor = 0;
+    app.history_idx = None;
+    app.overlay = Overlay::None;
+
+    if text.starts_with('/') {
+                    let cmd = text.split_whitespace().next().unwrap_or("");
+        execute_slash_command(rt, app, cmd, engine_tx).await;
+        return;
+    }
+
+    // Mid-run steering: redirect a live agent turn without stopping it.
+    if app.is_running {
+        match rt.engine.steer_run(&app.chat.id, &text).await {
+            Ok(()) => {
+                app.items.push(TranscriptItem::System {
+                    text: format!("↳ steering: {text}"),
+                    is_error: false,
+                });
+                app.set_notice("Steering sent");
+            }
+            Err(e) => {
+                app.set_notice(format!("Could not steer: {e}"));
+            }
+        }
+        return;
+    }
+
+    dispatch_user_prompt(rt, app, text, engine_tx).await;
+}
+
+async fn dispatch_user_prompt(
+    rt: &CliRuntime,
+    app: &mut App,
+    text: String,
+    engine_tx: &mpsc::UnboundedSender<EngineStreamEvent>,
+) {
+    app.history.push(text.clone());
+    app.items.push(TranscriptItem::User { text: text.clone() });
+    app.scroll_from_bottom = 0;
+    app.is_running = true;
+    app.run_started_at = Some(Instant::now());
+    app.status_notice = None;
+    app.status_notice_at = None;
+
+    let req = SendMessageRequest {
+        chat_id: app.chat.id.clone(),
+        content: text,
+        agent_id: app.active_agent_id.clone(),
+        model: app.active_model.clone(),
+        parent_message_id: None,
+        client_request_id: Some(Uuid::new_v4().to_string()),
+        reasoning_effort: None,
+        version: None,
+        steer_after: false,
+        files: Vec::new(),
+        mode: Some(app.mode.clone()),
+        notice: false,
+    };
+
+    if let Err(e) = rt.engine.send_message_with_channel(req, engine_tx.clone()).await {
+        app.is_running = false;
+        app.run_started_at = None;
+        app.items.push(TranscriptItem::System {
+            text: format!("Failed to send: {e}"),
+            is_error: true,
+        });
+    }
+}
+
+async fn execute_slash_command(
+    rt: &CliRuntime,
+    app: &mut App,
+    cmd: &str,
+    engine_tx: &mpsc::UnboundedSender<EngineStreamEvent>,
+) {
+    match cmd {
+        "/model" | "/models" => {
+            if app.models.is_empty() {
+                app.models = rt.models().await;
+            }
+            app.overlay = Overlay::ModelPicker { selected: 0 };
+        }
+        "/agent" | "/agents" => {
+            app.agents = rt.agents();
+            app.overlay = Overlay::AgentPicker { selected: 0 };
+        }
+        "/provider" | "/providers" => {
+            app.providers = rt.list_providers();
+            app.overlay = Overlay::ProviderManager { selected: 0 };
+        }
+        "/diff" => {
+            let cwd = std::path::Path::new(&app.project.path);
+            let out = std::process::Command::new("git")
+                .args(["diff", "--stat"])
+                .current_dir(cwd)
+                .output();
+            match out {
+                Ok(res) if res.status.success() => {
+                    let stat = String::from_utf8_lossy(&res.stdout).trim().to_string();
+                    if stat.is_empty() {
+                        app.items.push(TranscriptItem::System {
+                            text: "Working tree is clean (no uncommitted changes).".to_string(),
+                            is_error: false,
+                        });
+                    } else {
+                        let full = std::process::Command::new("git")
+                            .args(["diff", "--no-color"])
+                            .current_dir(cwd)
+                            .output()
+                            .ok()
+                            .map(|d| String::from_utf8_lossy(&d.stdout).to_string())
+                            .unwrap_or_default();
+                        app.items.push(TranscriptItem::Tool {
+                            call_id: format!("diff-{}", Uuid::new_v4()),
+                            name: "git diff".to_string(),
+                            summary: stat.lines().last().unwrap_or("").trim().to_string(),
+                            output: if full.is_empty() { stat } else { full },
+                            added: None,
+                            removed: None,
+                            running: false,
+                            is_error: false,
+                        });
+                        app.expand_tools = true;
+                        app.scroll_from_bottom = 0;
+                    }
+                }
+                _ => {
+                    app.items.push(TranscriptItem::System {
+                        text: "Not a git repository (or git is unavailable).".to_string(),
+                        is_error: true,
+                    });
+                }
+            }
+        }
+        "/undo" => {
+            if app.is_running {
+                app.set_notice("Stop the active run first (Esc)");
+                return;
+            }
+            let repo = std::path::Path::new(&app.project.path);
+            match ajelix_desktop_lib::checkpoints::list_checkpoints(repo, &app.chat.id).await {
+                Ok(list) if !list.is_empty() => {
+                    let latest = &list[list.len() - 1];
+                    match ajelix_desktop_lib::checkpoints::restore_checkpoint(
+                        repo,
+                        &app.chat.id,
+                        &latest.turn_id,
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            app.items.push(TranscriptItem::System {
+                                text: format!(
+                                    "Restored checkpoint {} ({}).",
+                                    res.turn_id,
+                                    &res.tree_sha[..res.tree_sha.len().min(8)]
+                                ),
+                                is_error: false,
+                            });
+                            app.set_notice("Checkpoint restored");
+                        }
+                        Err(e) => {
+                            app.items.push(TranscriptItem::System {
+                                text: format!("Undo failed: {e}"),
+                                is_error: true,
+                            });
+                        }
+                    }
+                }
+                Ok(_) => {
+                    app.items.push(TranscriptItem::System {
+                        text: "No checkpoints found for this conversation yet.".to_string(),
+                        is_error: false,
+                    });
+                }
+                Err(e) => {
+                    app.items.push(TranscriptItem::System {
+                        text: format!("Could not read checkpoints: {e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        }
+        "/init" => {
+            if app.is_running {
+                app.set_notice("Wait for current turn to finish");
+                return;
+            }
+            dispatch_user_prompt(rt, app, crate::INIT_REPO_PROMPT.to_string(), engine_tx).await;
+        }
+        "/mode" => {
+            app.mode = if app.mode == "plan" {
+                "code".to_string()
+            } else {
+                "plan".to_string()
+            };
+            app.set_notice(format!("Mode → {}", app.mode));
+        }
+        "/compact" => {
+            if app.is_running {
+                app.set_notice("Cannot compact while running");
+                return;
+            }
+            app.set_notice("Compacting context…");
+            match rt
+                .engine
+                .compact_chat(&app.chat.id, app.active_model.clone())
+                .await
+            {
+                Ok(out) => {
+                    app.context_tokens = 0;
+                    app.items.push(TranscriptItem::System {
+                        text: format!("Compacted {} message(s).", out.messages_compacted),
+                        is_error: false,
+                    });
+                    app.set_notice("Context compacted");
+                }
+                Err(e) => {
+                    app.items.push(TranscriptItem::System {
+                        text: format!("Compaction failed: {e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        }
+        "/new" => {
+            if let Ok(new_chat) = rt
+                .storage
+                .create_chat(&app.project.id, app.active_agent_id.clone())
+            {
+                app.chat = new_chat;
+                app.items.clear();
+                app.pending_content.clear();
+                app.context_tokens = 0;
+                app.scroll_from_bottom = 0;
+                app.set_notice("New conversation");
+            }
+        }
+        "/resume" => {
+            app.recent_chats = rt.recent_chats(&app.project.id);
+            app.overlay = Overlay::ResumePicker { selected: 0 };
+        }
+        "/tools" => {
+            app.expand_tools = !app.expand_tools;
+            app.set_notice(if app.expand_tools {
+                "Tool outputs expanded"
+            } else {
+                "Tool outputs collapsed"
+            });
+        }
+        "/thinking" => {
+            app.expand_reasoning = !app.expand_reasoning;
+            app.set_notice(if app.expand_reasoning {
+                "Reasoning expanded"
+            } else {
+                "Reasoning collapsed"
+            });
+        }
+        "/login" => {
+            app.set_notice("Opening browser for sign-in…");
+            match rt.auth.sign_in().await {
+                Ok(acc) => {
+                    app.signed_in = true;
+                    app.account_label = acc
+                        .email
+                        .or(acc.name)
+                        .unwrap_or(acc.subject);
+                    app.billing_badge = rt.billing_label().await.unwrap_or_default();
+                    app.models = rt.models().await;
+                    if app.active_model.is_none() {
+                        app.active_model = app.models.first().map(|m| m.id.clone());
+                    }
+                    app.refresh_context_window();
+                    app.set_notice(format!("Signed in as {}", app.account_label));
+                }
+                Err(e) => {
+                    app.items.push(TranscriptItem::System {
+                        text: format!("Sign-in failed: {e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        }
+        "/logout" => match rt.auth.sign_out().await {
+            Ok(()) => {
+                app.signed_in = false;
+                app.account_label.clear();
+                app.billing_badge.clear();
+                app.models = rt.models().await;
+                app.set_notice("Signed out");
+            }
+            Err(e) => {
+                app.items.push(TranscriptItem::System {
+                    text: format!("Sign-out failed: {e}"),
+                    is_error: true,
+                });
+            }
+        },
+        "/clear" => {
+            app.items.clear();
+            app.pending_content.clear();
+            app.scroll_from_bottom = 0;
+        }
+        "/help" => {
+            app.items.push(TranscriptItem::System {
+                text: "Enter send/steer · Shift+Enter newline · @ file picker · / commands · Shift+Tab Code/Plan · Ctrl+T reasoning · Ctrl+O tools · Esc stop · Ctrl+C quit".to_string(),
+                is_error: false,
+            });
+        }
+        "/quit" | "/exit" => {
+            app.should_quit = true;
+        }
+        _ => {
+            app.items.push(TranscriptItem::System {
+                text: format!("Unknown command: {cmd}. Type /help for available commands."),
+                is_error: true,
+            });
+        }
+    }
+}
+
+fn parse_question_request(request_id: &str, data: &Value) -> Option<PendingQuestion> {
+    let q0 = data.pointer("/arguments/questions/0")?;
+    let prompt = q0.get("question").and_then(Value::as_str)?.to_string();
+    let options = q0
+        .get("options")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|o| {
+            let label = o.get("label").and_then(Value::as_str)?.to_string();
+            let description = o
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Some(QuestionOption { label, description })
+        })
+        .collect::<Vec<_>>();
+    if options.is_empty() {
+        return None;
+    }
+    Some(PendingQuestion {
+        request_id: request_id.to_string(),
+        prompt,
+        options,
+        selected: 0,
+    })
+}
+
+fn find_active_at_token(input: &str, cursor_char: usize) -> Option<usize> {
+    let chars: Vec<char> = input.chars().take(cursor_char).collect();
+    let mut i = chars.len();
+    while i > 0 {
+        i -= 1;
+        let c = chars[i];
+        if c == '@' {
+            if i == 0 || chars[i - 1].is_whitespace() {
+                return Some(i);
+            }
+            return None;
+        }
+        if c.is_whitespace() {
+            return None;
+        }
+    }
+    None
+}
+
+fn fuzzy_match(haystack: &str, needle: &str) -> bool {
+    if haystack.contains(needle) {
+        return true;
+    }
+    let mut chars = needle.chars();
+    let mut cur = match chars.next() {
+        Some(c) => c,
+        None => return true,
+    };
+    for h in haystack.chars() {
+        if h == cur {
+            cur = match chars.next() {
+                Some(c) => c,
+                None => return true,
+            };
+        }
+    }
+    false
+}
+
+fn resolve_initial_agent(
+    agents: &[AgentDefinition],
+    requested: Option<&str>,
+) -> (Option<String>, String) {
+    if let Some(req) = requested {
+        if let Some(found) = agents
+            .iter()
+            .find(|a| a.id.eq_ignore_ascii_case(req) || a.name.eq_ignore_ascii_case(req))
+        {
+            return (Some(found.id.clone()), found.name.clone());
+        }
+    }
+    (None, "General".to_string())
+}
+
+fn summarize_tool_args(tool: &str, args: Option<&Value>) -> String {
+    let Some(v) = args else {
+        return String::new();
+    };
+    let parsed: Value = match v {
+        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+        other => other.clone(),
+    };
+    let pick = |k: &str| parsed.get(k).and_then(Value::as_str).map(str::to_string);
+    let raw = pick("path")
+        .or_else(|| pick("file_path"))
+        .or_else(|| pick("command"))
+        .or_else(|| pick("pattern"))
+        .or_else(|| pick("query"))
+        .unwrap_or_default();
+    let trimmed = raw.lines().next().unwrap_or("").trim();
+    if trimmed.is_empty() {
+        let _ = tool;
+        return String::new();
+    }
+    if trimmed.chars().count() > 68 {
+        let short: String = trimmed.chars().take(65).collect();
+        format!("{short}…")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}

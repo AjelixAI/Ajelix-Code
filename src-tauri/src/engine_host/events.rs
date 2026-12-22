@@ -1,11 +1,19 @@
 use super::*;
 
+/// Live stream item emitted by `EngineHost::send_message_with_channel` for
+/// headless / CLI / TUI consumers (identical events to Desktop's Tauri IPC).
+#[derive(Debug, Clone)]
+pub enum EngineStreamEvent {
+    Event(RunEvent),
+    Done(RunDone),
+}
+
 #[derive(Clone)]
 pub(super) struct RunEventSink {
-    /// None in the headless build: there is no window to emit to, and the only
-    /// observer is the trace the caller writes.
+    /// None when created for a channel-based consumer (CLI / TUI) or headless build.
     #[cfg(feature = "desktop")]
-    pub(super) app: AppHandle,
+    pub(super) app: Option<AppHandle>,
+    channel: Option<tokio::sync::mpsc::UnboundedSender<EngineStreamEvent>>,
     storage: Arc<Storage>,
     run_id: String,
     chat_id: String,
@@ -22,7 +30,28 @@ impl RunEventSink {
     #[cfg(feature = "desktop")]
     pub(super) fn new(app: AppHandle, storage: Arc<Storage>, run_id: String, chat_id: String) -> Self {
         Self {
-            app,
+            app: Some(app),
+            channel: None,
+            storage,
+            run_id,
+            chat_id,
+            state: Arc::new(Mutex::new(RunEventSinkState {
+                next_sequence: 1,
+                terminal: None,
+            })),
+        }
+    }
+
+    pub(super) fn new_channel(
+        channel: tokio::sync::mpsc::UnboundedSender<EngineStreamEvent>,
+        storage: Arc<Storage>,
+        run_id: String,
+        chat_id: String,
+    ) -> Self {
+        Self {
+            #[cfg(feature = "desktop")]
+            app: None,
+            channel: Some(channel),
             storage,
             run_id,
             chat_id,
@@ -54,14 +83,12 @@ impl RunEventSink {
         // A live success is never emitted unless its exact replay record exists.
         self.storage.append_run_event(&event)?;
         state.next_sequence += 1;
-        #[cfg(feature = "desktop")]
-        {
-            let _ = self.app.emit("run-event", event);
+        if let Some(tx) = &self.channel {
+            let _ = tx.send(EngineStreamEvent::Event(event.clone()));
         }
-        #[cfg(not(feature = "desktop"))]
-        {
-            // No window: the event is already durable, which is the contract.
-            let _ = &event;
+        #[cfg(feature = "desktop")]
+        if let Some(app) = &self.app {
+            let _ = app.emit("run-event", event);
         }
         Ok(())
     }
@@ -92,13 +119,12 @@ impl RunEventSink {
         if let Some(event) = emitted {
             state.terminal = event.state;
             if let Some(done) = RunDone::from_event(&event) {
-                #[cfg(feature = "desktop")]
-                {
-                    let _ = self.app.emit("run-done", done);
+                if let Some(tx) = &self.channel {
+                    let _ = tx.send(EngineStreamEvent::Done(done.clone()));
                 }
-                #[cfg(not(feature = "desktop"))]
-                {
-                    let _ = done;
+                #[cfg(feature = "desktop")]
+                if let Some(app) = &self.app {
+                    let _ = app.emit("run-done", done);
                 }
             }
         } else {
