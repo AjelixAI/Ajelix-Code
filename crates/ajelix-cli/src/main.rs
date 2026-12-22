@@ -544,7 +544,44 @@ async fn cmd_playbook(
     }
 }
 
-async fn cmd_login(rt: &CliRuntime) -> ajelix_desktop_lib::error::Result<()> {
+/// Copies `text` to the user's local clipboard over SSH via the standard OSC 52
+/// terminal escape sequence (supported by MobaXterm, Windows Terminal, iTerm2,
+/// Kitty, WezTerm, Alacritty, tmux, etc.).
+pub(crate) fn copy_via_osc52(text: &str) {
+    let encoded = base64_encode(text.as_bytes());
+    let mut out = io::stdout();
+    let _ = io::Write::write_all(&mut out, format!("\x1b]52;c;{encoded}\x07").as_bytes());
+    let _ = io::Write::flush(&mut out);
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(crate) async fn run_interactive_login(
+    rt: &CliRuntime,
+    allow_empty_cancel: bool,
+) -> ajelix_desktop_lib::error::Result<ajelix_desktop_lib::auth::Account> {
     let mut pending = rt.auth.begin_sign_in().await.map_err(|e| {
         ajelix_desktop_lib::error::error(e.to_string())
     })?;
@@ -558,14 +595,21 @@ async fn cmd_login(rt: &CliRuntime) -> ajelix_desktop_lib::error::Result<()> {
         if !opened {
             println!("Could not launch a local browser automatically.");
         }
-        println!("\nIf the browser did not open, visit:\n  {auth_url}\n");
+        println!("\nIf the browser did not open, open this URL:\n");
+        println!("{auth_url}\n");
         println!("Waiting for sign-in callback (or paste the redirected http://127.0.0.1:45871/callback?... URL and press Enter):");
     } else {
-        println!("SSH / headless session detected.\n");
-        println!("1. Open this URL in your local browser and sign in:\n\n   {auth_url}\n");
-        println!("2. After sign-in, your browser will redirect to http://127.0.0.1:45871/callback?code=...");
-        println!("   (\"Can't reach this page\" is expected unless port 45871 is forwarded.)");
-        println!("   Copy the full URL from your browser's address bar and paste it below:\n");
+        copy_via_osc52(&auth_url);
+        println!("\nAjelix Cloud Sign-In (SSH / headless mode)\n");
+        println!("1. Open this URL in your local browser (also sent to your clipboard via OSC 52):\n");
+        println!("{auth_url}\n");
+        println!("2. After sign-in, your browser redirects to http://127.0.0.1:45871/callback?code=...");
+        println!("   (\"Can't reach this page\" is expected — copy the full URL from your browser's address bar.)");
+        if allow_empty_cancel {
+            println!("   Press Enter on an empty line to cancel and return to TUI.\n");
+        } else {
+            println!();
+        }
         print!("Callback URL: ");
         let _ = io::Write::flush(&mut io::stdout());
     }
@@ -598,10 +642,17 @@ async fn cmd_login(rt: &CliRuntime) -> ajelix_desktop_lib::error::Result<()> {
             loop {
                 line.clear();
                 match stdin.read_line(&mut line) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        let _ = tx.blocking_send(Err("sign-in cancelled".to_string()));
+                        break;
+                    }
                     Ok(_) => {
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
+                            if allow_empty_cancel {
+                                let _ = tx.blocking_send(Err("sign-in cancelled".to_string()));
+                                break;
+                            }
                             continue;
                         }
                         match ajelix_desktop_lib::auth::extract_code_from_callback_url(
@@ -630,11 +681,14 @@ async fn cmd_login(rt: &CliRuntime) -> ajelix_desktop_lib::error::Result<()> {
         None => return Err(ajelix_desktop_lib::error::error("sign-in cancelled")),
     };
 
-    let account = rt
-        .auth
+    rt.auth
         .complete_sign_in_with_code(pending, code)
         .await
-        .map_err(|e| ajelix_desktop_lib::error::error(e.to_string()))?;
+        .map_err(|e| ajelix_desktop_lib::error::error(e.to_string()))
+}
+
+async fn cmd_login(rt: &CliRuntime) -> ajelix_desktop_lib::error::Result<()> {
+    let account = run_interactive_login(rt, false).await?;
     let who = account
         .email
         .as_deref()

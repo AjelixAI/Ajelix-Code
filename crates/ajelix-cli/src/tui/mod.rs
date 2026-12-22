@@ -194,6 +194,7 @@ pub struct App {
     pub pending_approval: Option<PendingApproval>,
     pub pending_question: Option<PendingQuestion>,
     pub pending_sign_in: Option<PendingSignIn>,
+    pub pending_suspend_login: bool,
     pub overlay: Overlay,
     pub should_quit: bool,
 }
@@ -682,6 +683,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         pending_approval: None,
         pending_question: None,
         pending_sign_in: None,
+        pending_suspend_login: false,
         overlay: if opts.open_resume_picker {
             Overlay::ResumePicker { selected: 0 }
         } else {
@@ -704,10 +706,19 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
 
     let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
     let input_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let input_paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let input_stop_thread = input_stop.clone();
+    let input_paused_thread = input_paused.clone();
     std::thread::spawn(move || {
         while !input_stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+            if input_paused_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
             if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                if input_paused_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
                 if let Ok(ev) = event::read() {
                     if term_tx.send(ev).is_err() {
                         break;
@@ -738,6 +749,61 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     let mut needs_draw = true;
 
     let res = loop {
+        if app.pending_suspend_login {
+            app.pending_suspend_login = false;
+            input_paused.store(true, std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(65)).await;
+            let _ = disable_raw_mode();
+            let _ = execute!(
+                terminal.backend_mut(),
+                LeaveAlternateScreen,
+                DisableMouseCapture
+            );
+            let _ = terminal.show_cursor();
+
+            let login_res = crate::run_interactive_login(&rt, true).await;
+
+            let _ = enable_raw_mode();
+            let _ = execute!(
+                terminal.backend_mut(),
+                EnterAlternateScreen,
+                EnableMouseCapture
+            );
+            let _ = terminal.clear();
+            while term_rx.try_recv().is_ok() {}
+            input_paused.store(false, std::sync::atomic::Ordering::Relaxed);
+
+            match login_res {
+                Ok(acc) => {
+                    app.signed_in = true;
+                    app.account_label = acc.email.or(acc.name).unwrap_or(acc.subject);
+                    app.billing_badge = rt.billing_label().await.unwrap_or_default();
+                    app.models = rt.models().await;
+                    if app.active_model.is_none() {
+                        app.active_model = app.models.first().map(|m| m.id.clone());
+                    }
+                    app.refresh_context_window();
+                    app.items.push(TranscriptItem::System {
+                        text: format!("Signed in as {}.", app.account_label),
+                        is_error: false,
+                    });
+                    app.set_notice(format!("Signed in as {}", app.account_label));
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("cancelled") {
+                        app.set_notice("Sign-in cancelled");
+                    } else {
+                        app.items.push(TranscriptItem::System {
+                            text: format!("Sign-in failed: {msg}"),
+                            is_error: true,
+                        });
+                        app.set_notice("Sign-in failed");
+                    }
+                }
+            }
+            needs_draw = true;
+        }
         if needs_draw {
             let _ = queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
             terminal.draw(|f| render::draw(f, &app))?;
@@ -2130,6 +2196,12 @@ async fn execute_slash_command(
             });
         }
         "/login" => {
+            if ajelix_desktop_lib::auth::is_headless_or_ssh() {
+                // Temporarily leave alternate screen & mouse capture so the
+                // full unwrapped URL is clickable/copyable in SSH terminals.
+                app.pending_suspend_login = true;
+                return;
+            }
             app.set_notice("Preparing sign-in…");
             match rt.auth.begin_sign_in().await {
                 Ok(mut pending) => {
@@ -2445,25 +2517,46 @@ fn copy_to_clipboard(text: &str) -> std::result::Result<(), String> {
         .spawn()
         .map_err(|e| e.to_string())?;
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut child = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .spawn()
-        .or_else(|_| {
-            Command::new("xclip")
-                .args(["-selection", "clipboard"])
-                .stdin(Stdio::piped())
-                .spawn()
-        })
-        .map_err(|e| e.to_string())?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    {
+        let spawned = Command::new("wl-copy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .or_else(|_| {
+                Command::new("xclip")
+                    .args(["-selection", "clipboard"])
+                    .stdin(Stdio::piped())
+                    .spawn()
+            });
+        match spawned {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+                }
+                let status = child.wait().map_err(|e| e.to_string())?;
+                if status.success() {
+                    return Ok(());
+                }
+                crate::copy_via_osc52(text);
+                return Ok(());
+            }
+            Err(_) => {
+                crate::copy_via_osc52(text);
+                return Ok(());
+            }
+        }
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("clipboard command failed".to_string())
+
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("clipboard command failed".to_string())
+        }
     }
 }
 
