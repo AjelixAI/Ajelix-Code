@@ -1,5 +1,5 @@
 # AjelixCode CLI installer for Windows (PowerShell)
-# Usage: irm https://raw.githubusercontent.com/AjelixAI/Ajelix-Code/main/scripts/install.ps1 | iex
+# Usage: irm https://console.ajelix.com/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 
 $Repo = if ($env:AJELIX_REPO) { $env:AJELIX_REPO } else { 'AjelixAI/Ajelix-Code' }

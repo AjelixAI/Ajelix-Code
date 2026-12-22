@@ -1933,9 +1933,9 @@ async fn execute_slash_command(
                 Some(ver) => {
                     app.update_available = Some(ver.clone());
                     #[cfg(windows)]
-                    let hint = "irm https://raw.githubusercontent.com/AjelixAI/Ajelix-Code/main/scripts/install.ps1 | iex";
+                    let hint = "irm https://console.ajelix.com/install.ps1 | iex";
                     #[cfg(not(windows))]
-                    let hint = "curl -fsSL https://raw.githubusercontent.com/AjelixAI/Ajelix-Code/main/scripts/install.sh | sh";
+                    let hint = "curl -fsSL https://console.ajelix.com/install.sh | sh";
                     app.items.push(TranscriptItem::System {
                         text: format!("AjelixCode v{ver} is available (current v{}). Run: {hint}", env!("CARGO_PKG_VERSION")),
                         is_error: false,

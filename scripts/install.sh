@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # AjelixCode CLI installer for Linux & macOS
-# Usage: curl -fsSL https://raw.githubusercontent.com/AjelixAI/Ajelix-Code/main/scripts/install.sh | sh
+# Usage: curl -fsSL https://console.ajelix.com/install.sh | sh
 set -eu
 
 REPO="${AJELIX_REPO:-AjelixAI/Ajelix-Code}"
