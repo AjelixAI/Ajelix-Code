@@ -833,7 +833,7 @@ impl App {
                     self.set_notice("Run ended with error");
                 } else if done.state == RunState::Cancelled {
                     self.set_notice("Stopped");
-                } else if elapsed >= 0.2 {
+                } else if self.turn_tool_count > 0 || elapsed >= 6.0 {
                     self.items.push(TranscriptItem::Receipt {
                         elapsed_secs: elapsed,
                         tool_count: self.turn_tool_count,
@@ -1070,9 +1070,15 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
                 }
             }
             Some(stream_ev) = engine_rx.recv() => {
+                let was_running = app.is_running;
                 app.apply_stream_event(stream_ev);
                 while let Ok(more) = engine_rx.try_recv() {
                     app.apply_stream_event(more);
+                }
+                if was_running && !app.is_running {
+                    if let Ok(updated) = rt.storage.find_chat(&app.chat.id) {
+                        app.chat = updated;
+                    }
                 }
                 needs_draw = true;
             }
@@ -3572,7 +3578,7 @@ async fn submit_input(
         match rt.engine.steer_run(&app.chat.id, &text).await {
             Ok(()) => {
                 app.items.push(TranscriptItem::System {
-                    text: format!("↳ steering: {text}"),
+                    text: format!("» steering: {text}"),
                     is_error: false,
                 });
                 app.set_notice("Steering sent");

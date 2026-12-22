@@ -94,9 +94,9 @@ pub async fn run_oneshot(rt: &CliRuntime, cwd: &Path, opts: OneShotOptions) -> R
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
                             if is_err {
-                                let _ = writeln!(stderr, "\x1b[31m✗ {tool}\x1b[0m");
+                                let _ = writeln!(stderr, "\x1b[31m× {tool}\x1b[0m");
                             } else {
-                                let _ = writeln!(stderr, "\x1b[32m✓ {tool}\x1b[0m");
+                                let _ = writeln!(stderr, "\x1b[32m● {tool}\x1b[0m");
                             }
                         }
                     }
