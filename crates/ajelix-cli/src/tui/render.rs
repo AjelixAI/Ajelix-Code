@@ -12,26 +12,27 @@ use super::{
     SCHEDULE_PRESETS,
 };
 
-// WCAG AA/AAA compliant calm Ajelix terminal palette (all readable text >= 5.9:1 on #121216).
-const BRAND: Color = Color::Rgb(110, 24, 245); // #6E18F5 — fills with white text (7.1:1 AAA) & borders
-const BRAND_SOFT: Color = Color::Rgb(183, 148, 255); // #B794FF — 7.8:1 AAA foreground accent
-const TEXT: Color = Color::Rgb(243, 244, 246); // #F3F4F6 — 16.5:1 AAA primary prose
-const MUTED: Color = Color::Rgb(180, 188, 203); // #B4BCCB — 9.6:1 AAA secondary text
-const DIM: Color = Color::Rgb(140, 149, 166); // #8C95A6 — 5.9:1 AA+ metadata & hints
-const HAIRLINE: Color = Color::Rgb(64, 70, 84); // subtle non-text structural divider
-const OK: Color = Color::Rgb(74, 222, 128); // #4ADE80 — 10.8:1 AAA
-const WARN: Color = Color::Rgb(251, 191, 36); // #FBBF24 — 11.2:1 AAA
-const ERR: Color = Color::Rgb(252, 165, 165); // #FCA5A5 — 9.4:1 AAA
-const CODE_BG: Color = Color::Rgb(30, 34, 44);
-const USER_BG: Color = Color::Rgb(34, 31, 48);
+// 1:1 with Ajelix Design System `.app-dark` (src/assets/tokens.css), WCAG AA/AAA verified.
+const BRAND: Color = Color::Rgb(109, 40, 217); // --ws-primary (light) #6d28d9 — active selection fill with white text
+const BRAND_TINT: Color = Color::Rgb(46, 16, 101); // --ws-primary-light #2e1065 — velvet violet pill fill
+const BRAND_SOFT: Color = Color::Rgb(167, 139, 250); // --ws-primary (dark) #a78bfa — 7.1:1 AAA accent
+const TEXT: Color = Color::Rgb(236, 236, 238); // --ws-ink #ececee — 15.6:1 AAA warm zinc prose
+const MUTED: Color = Color::Rgb(154, 155, 164); // --ws-muted #9a9ba4 — 6.9:1 AA+ secondary
+const DIM: Color = Color::Rgb(126, 131, 144); // --ws-faint lifted to 4.9:1 AA metadata & hints
+const HAIRLINE: Color = Color::Rgb(56, 58, 66); // --ws-border zinc hairline
+const OK: Color = Color::Rgb(52, 211, 153); // --ws-success #34d399 — 10.2:1 AAA
+const WARN: Color = Color::Rgb(251, 191, 36); // amber 400 — 11.2:1 AAA
+const ERR: Color = Color::Rgb(248, 113, 113); // --ws-error #f87171 — 7.6:1 AAA
+const CODE_BG: Color = Color::Rgb(23, 24, 28); // --ws-surface #17181c
+const USER_BG: Color = Color::Rgb(31, 32, 36); // --ws-surface-100 #1f2024
 
-// Real Ajelix open-bottom apex logo mark with vertical violet gradient.
+// Real Ajelix open-bottom apex logo mark with subtle Ajelix violet gradient.
 const AJELIX_LOGO: &[(&str, Color)] = &[
-    ("    ▄█▄    ", Color::Rgb(196, 181, 253)),
-    ("   ▄█▀█▄   ", Color::Rgb(177, 148, 255)),
-    ("  ▄█▀ ▀█▄  ", Color::Rgb(152, 110, 255)),
-    (" ▄█▀ ▄▄▄█▄ ", Color::Rgb(130, 74, 250)),
-    (" ▀▀  ▀▀▀▀▀ ", Color::Rgb(110, 24, 245)),
+    ("    ▄█▄    ", Color::Rgb(221, 214, 254)),
+    ("   ▄█▀█▄   ", Color::Rgb(196, 181, 253)),
+    ("  ▄█▀ ▀█▄  ", Color::Rgb(167, 139, 250)),
+    (" ▄█▀ ▄▄▄█▄ ", Color::Rgb(139, 92, 246)),
+    (" ▀▀  ▀▀▀▀▀ ", Color::Rgb(109, 40, 217)),
 ];
 
 const PULSE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -140,9 +141,8 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let pulse = PULSE[app.spinner_tick % PULSE.len()];
     let content_width = inner.width.max(24) as usize;
-    let last_idx = app.items.len().saturating_sub(1);
 
-    for (item_idx, item) in app.items.iter().enumerate() {
+    for item in &app.items {
         match item {
             TranscriptItem::User { text } => {
                 lines.push(Line::from(""));
@@ -214,8 +214,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                     }
                 }
                 if !content.is_empty() {
-                    let show_caret = app.is_running && item_idx == last_idx;
-                    render_markdown_lines(content, content_width, show_caret, &mut lines);
+                    render_markdown_lines(content, content_width, &mut lines);
                     lines.push(Line::from(""));
                 }
             }
@@ -476,7 +475,6 @@ fn draw_welcome(f: &mut Frame, app: &App, inner: Rect) {
 fn render_markdown_lines(
     text: &str,
     max_width: usize,
-    show_caret: bool,
     out: &mut Vec<Line<'static>>,
 ) {
     let mut in_code = false;
@@ -543,15 +541,6 @@ fn render_markdown_lines(
                 max_width,
                 out,
             );
-        }
-    }
-
-    if show_caret {
-        if let Some(last) = out.last_mut() {
-            last.spans.push(Span::styled(
-                "▍",
-                Style::default().fg(BRAND_SOFT),
-            ));
         }
     }
 }
@@ -805,7 +794,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
 
     let mode_pill = if app.mode == "plan" {
         Span::styled(
-            " PLAN ",
+            " plan ",
             Style::default()
                 .fg(Color::Rgb(18, 18, 22))
                 .bg(WARN)
@@ -813,10 +802,10 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
         )
     } else {
         Span::styled(
-            " CODE ",
+            " code ",
             Style::default()
-                .fg(Color::White)
-                .bg(BRAND)
+                .fg(BRAND_SOFT)
+                .bg(BRAND_TINT)
                 .add_modifier(Modifier::BOLD),
         )
     };
