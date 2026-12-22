@@ -3756,7 +3756,7 @@ async fn submit_input(
         match rt.engine.steer_run(&app.chat.id, &text).await {
             Ok(()) => {
                 app.items.push(TranscriptItem::System {
-                    text: format!("» {text}"),
+                    text: format!("› {text}"),
                     is_error: false,
                 });
                 app.set_notice("Follow-up sent");

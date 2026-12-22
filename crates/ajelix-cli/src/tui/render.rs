@@ -37,8 +37,6 @@ const AJELIX_LOGO: &[(&str, Color)] = &[
     (" ▀▀  ▀▀▀▀▀ ", Color::Rgb(109, 40, 217)),
 ];
 
-// Soft breathing wave (replaces harsh braille spinner for calm editorial presence).
-const BREATHE: &[&str] = &["• · ·", "· • ·", "· · •", "· • ·"];
 const MAX_CONTENT_WIDTH: u16 = 104;
 
 pub fn draw(f: &mut Frame, app: &App) {
@@ -109,12 +107,11 @@ fn centered_column(area: Rect, max_w: u16) -> Rect {
     }
 }
 
-/// Renders the vector-crisp per-cell 24-bit TrueColor living iris-gradient
-/// Ajelix Jewel Capsule (` Λ ajelix ` + velvet ` CODE ` badge).
-/// Uses the open-bottom `Λ` (`U+039B`, matching the Ajelix icon silhouette)
-/// rather than a solid triangle so the mark is unmistakably Ajelix.
+/// Renders the 24-bit TrueColor living iris-gradient Ajelix Wordmark Capsule
+/// (` ajelix ` + velvet ` CODE ` badge) — pure Ajelix typography with zero
+/// generic geometric triangles or caret symbols.
 fn render_brand_jewel_spans(phase: f32) -> Vec<Span<'static>> {
-    let label = " Λ ajelix ";
+    let label = " ajelix ";
     let chars: Vec<char> = label.chars().collect();
     let last = chars.len().saturating_sub(1).max(1) as f32;
     let mut spans = Vec::with_capacity(chars.len() + 1);
@@ -307,7 +304,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         let (clipped_phase, _) =
             clip_str_to_width(&phase_label, avail_extra.saturating_sub(elapsed.len() + 3).max(6));
         left_spans.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE).bg(CODE_BG)));
-        left_spans.push(Span::styled("● ", Style::default().fg(BRAND_SOFT).bg(CODE_BG)));
+        left_spans.push(Span::styled(
+            "● ",
+            Style::default()
+                .fg(breathing_dot_color(app.shader_phase))
+                .bg(CODE_BG),
+        ));
         for sp in shimmer_spans(&clipped_phase, app.shader_phase) {
             left_spans.push(Span::styled(sp.content, sp.style.bg(CODE_BG)));
         }
@@ -385,13 +387,12 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let breathe = BREATHE[(app.spinner_tick / 3) % BREATHE.len()];
+    let live_dot = breathing_dot_color(app.shader_phase);
     let content_width = inner.width.max(24) as usize;
     let raw_len = app.items.len();
 
     // Filter out silent intermediate collapsed-reasoning items so consecutive
-    // tool calls snap together into one crisp, unbroken timeline without
-    // spamming `◊ thought (Ctrl+T)` between every step.
+    // tool calls snap together into one crisp, unbroken timeline.
     let visible: Vec<(usize, &TranscriptItem)> = app
         .items
         .iter()
@@ -479,17 +480,8 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
             TranscriptItem::Assistant { reasoning, content } => {
                 if !reasoning.is_empty() {
                     if app.expand_reasoning {
-                        let header = if content.trim().is_empty()
-                            && app.is_running
-                            && orig_idx + 1 == raw_len
-                        {
-                            format!("  {breathe}  Thinking")
-                        } else {
-                            "  ◊ Thought".to_string()
-                        };
-                        let (clipped_hdr, _) = clip_str_to_width(&header, content_width);
                         lines.push(Line::from(Span::styled(
-                            clipped_hdr,
+                            "  Thinking",
                             Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
                         )));
                         let r_avail = content_width.saturating_sub(6).max(12);
@@ -521,7 +513,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                         let (short, _) = clip_str_to_width(preview, avail);
                         lines.push(Line::from(vec![
                             Span::styled(tree_joint, Style::default().fg(HAIRLINE)),
-                            Span::styled("◊ ", Style::default().fg(BRAND_SOFT)),
+                            Span::styled("● ", Style::default().fg(live_dot)),
                             Span::styled(
                                 short,
                                 Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
@@ -550,11 +542,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 ..
             } => {
                 let (glyph, color) = if *running {
-                    if (app.spinner_tick / 4) % 2 == 0 {
-                        ("●", BRAND_SOFT)
-                    } else {
-                        ("◦", BRAND_SOFT)
-                    }
+                    ("●", live_dot)
                 } else if *is_error {
                     ("×", ERR)
                 } else {
@@ -646,10 +634,10 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 removed,
                 ..
             } => {
-                let mut spans = vec![
-                    Span::styled("  ▪ ", Style::default().fg(BRAND_SOFT)),
-                    Span::styled(format!("{elapsed_secs:.1}s"), Style::default().fg(DIM)),
-                ];
+                let mut spans = vec![Span::styled(
+                    format!("  {elapsed_secs:.1}s"),
+                    Style::default().fg(DIM),
+                )];
                 if *tool_count > 0 {
                     let noun = if *tool_count == 1 { "step" } else { "steps" };
                     spans.push(Span::styled(
@@ -674,7 +662,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
             }
             TranscriptItem::System { text, is_error } => {
                 let color = if *is_error { ERR } else { MUTED };
-                let prefix = if *is_error { "  ! " } else { "  · " };
+                let prefix = if *is_error { "  × " } else { "  · " };
                 let avail = content_width.saturating_sub(4).max(12);
                 for (i, chunk) in wrap_plain_str(text, avail).into_iter().enumerate() {
                     let p = if i == 0 { prefix } else { "    " };
@@ -704,10 +692,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         } else {
             "Thinking".to_string()
         };
-        let mut status_row = vec![Span::styled(
-            format!("  {breathe}  "),
-            Style::default().fg(BRAND_SOFT),
-        )];
+        let mut status_row = vec![Span::styled("  ● ", Style::default().fg(live_dot))];
         status_row.extend(shimmer_spans(&phase, app.shader_phase));
         status_row.push(Span::styled(elapsed, Style::default().fg(DIM)));
         lines.push(Line::from(status_row));
@@ -741,6 +726,15 @@ fn shimmer_spans(label: &str, phase: f32) -> Vec<Span<'static>> {
             Span::styled(c.to_string(), Style::default().fg(Color::Rgb(r, g, b)))
         })
         .collect()
+}
+
+fn breathing_dot_color(phase: f32) -> Color {
+    // Smooth 24-bit TrueColor breath between deep Ajelix violet (118,62,232) and luminous lavender (221,214,254)
+    let t = ((phase * 0.9).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+    let r = (118.0 + (221.0 - 118.0) * t) as u8;
+    let g = (62.0 + (214.0 - 62.0) * t) as u8;
+    let b = (232.0 + (254.0 - 232.0) * t) as u8;
+    Color::Rgb(r, g, b)
 }
 
 fn breathing_border_color(phase: f32) -> Color {
@@ -1601,7 +1595,7 @@ fn render_markdown_lines(
             push_wrapped_markdown(
                 done_item,
                 Style::default().fg(TEXT),
-                vec![Span::styled("  ■ ", Style::default().fg(OK))],
+                vec![Span::styled("  ● ", Style::default().fg(OK))],
                 vec![Span::raw("    ")],
                 max_width,
                 out,
@@ -1613,7 +1607,7 @@ fn render_markdown_lines(
             push_wrapped_markdown(
                 todo_item,
                 Style::default().fg(TEXT),
-                vec![Span::styled("  □ ", Style::default().fg(DIM))],
+                vec![Span::styled("  ○ ", Style::default().fg(DIM))],
                 vec![Span::raw("    ")],
                 max_width,
                 out,
@@ -1684,9 +1678,9 @@ fn draw_question(f: &mut Frame, app: &App, area: Rect) {
     };
 
     let title_text = if q.header.trim().is_empty() {
-        " ? Question ".to_string()
+        " Question ".to_string()
     } else {
-        format!(" ? {} ", q.header.trim())
+        format!(" {} ", q.header.trim())
     };
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -1755,7 +1749,7 @@ fn draw_question(f: &mut Frame, app: &App, area: Rect) {
     {
         let is_cur = i == pq.cursor_opt;
         let is_checked = picks.iter().any(|s| s == &opt.label);
-        let marker = if is_cur { " ▸ " } else { "   " };
+        let marker = if is_cur { " › " } else { "   " };
         let mut row = vec![Span::styled(
             marker,
             Style::default()
@@ -1764,7 +1758,7 @@ fn draw_question(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )];
         if q.multiple {
-            let (box_glyph, box_color) = if is_checked { ("■ ", OK) } else { ("□ ", DIM) };
+            let (box_glyph, box_color) = if is_checked { ("● ", OK) } else { ("○ ", DIM) };
             row.push(Span::styled(
                 box_glyph,
                 Style::default().fg(box_color).bg(CODE_BG),
@@ -1800,7 +1794,7 @@ fn draw_question(f: &mut Frame, app: &App, area: Rect) {
 
     // Inline custom free-text option ("Other…")
     let is_other_cur = pq.cursor_opt == total_opts;
-    let marker = if is_other_cur { " ▸ " } else { "   " };
+    let marker = if is_other_cur { " › " } else { "   " };
     let mut other_row = vec![Span::styled(
         marker,
         Style::default()
@@ -1810,9 +1804,9 @@ fn draw_question(f: &mut Frame, app: &App, area: Rect) {
     )];
     if q.multiple {
         let (box_glyph, box_color) = if !custom.trim().is_empty() {
-            ("■ ", OK)
+            ("● ", OK)
         } else {
-            ("□ ", DIM)
+            ("○ ", DIM)
         };
         other_row.push(Span::styled(
             box_glyph,
@@ -1876,7 +1870,7 @@ fn draw_todo_dock(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(HAIRLINE),
         ),
         Span::styled(format!("  {done}/{total}"), Style::default().fg(MUTED)),
-        Span::styled("  ·  ▸ ", Style::default().fg(BRAND_SOFT)),
+        Span::styled("  ·  ", Style::default().fg(HAIRLINE)),
         Span::styled(clipped, Style::default().fg(DIM)),
     ]);
     f.render_widget(Paragraph::new(row), area);
@@ -1966,11 +1960,10 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Length(3), Constraint::Min(1)])
         .split(inner);
 
-    let chevron = if app.is_running { " » " } else { " › " };
     let chevron_color = if app.is_running { MUTED } else { BRAND_SOFT };
     f.render_widget(
         Paragraph::new(Span::styled(
-            chevron,
+            " › ",
             Style::default()
                 .fg(chevron_color)
                 .bg(CODE_BG)
@@ -2227,7 +2220,7 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             for p in &app.playbooks {
                 let sched = match p.schedule.as_ref() {
                     Some(s) if !s.cron.trim().is_empty() => {
-                        let marker = if s.enabled { "●" } else { "◦" };
+                        let marker = if s.enabled { "●" } else { "○" };
                         format!("{marker} {}", s.cron)
                     }
                     _ => String::new(),
@@ -2516,7 +2509,7 @@ fn draw_list_overlay(
                 let row_bg = if is_sel { BRAND_TINT } else { CODE_BG };
                 let marker = if is_sel {
                     Span::styled(
-                        " ▸ ",
+                        " › ",
                         Style::default()
                             .fg(BRAND_SOFT)
                             .bg(row_bg)
@@ -2621,7 +2614,7 @@ fn draw_provider_add_overlay(
 
     let row = |idx: usize, label: &str, value: String| {
         let active = idx == field;
-        let marker = if active { " ▸ " } else { "   " };
+        let marker = if active { " › " } else { "   " };
         let val_style = if active {
             Style::default().fg(Color::White).bg(BRAND)
         } else {
@@ -2680,7 +2673,7 @@ fn draw_mcp_add_overlay(
 
     let row = |idx: usize, label: &str, value: String| {
         let active = idx == field;
-        let marker = if active { " ▸ " } else { "   " };
+        let marker = if active { " › " } else { "   " };
         let val_style = if active {
             Style::default().fg(Color::White).bg(BRAND)
         } else {
@@ -2797,7 +2790,7 @@ fn draw_agent_edit_overlay(
 
     let row = |idx: usize, label: &str, val: &str, placeholder: &str| {
         let active = idx == field;
-        let marker = if active { " ▸ " } else { "   " };
+        let marker = if active { " › " } else { "   " };
         let val_style = if active {
             Style::default().fg(Color::White).bg(BRAND)
         } else if val.is_empty() {
@@ -2879,7 +2872,7 @@ fn draw_settings_overlay(
 
     let row = |idx: usize, label: &str, val: String| {
         let active = idx == field;
-        let marker = if active { " ▸ " } else { "   " };
+        let marker = if active { " › " } else { "   " };
         let val_style = if active {
             Style::default().fg(Color::White).bg(BRAND)
         } else {
@@ -2937,7 +2930,7 @@ fn draw_two_field_form(
 
     let row = |idx: usize, label: &str, val: &str, placeholder: &str| {
         let active = idx == field;
-        let marker = if active { " ▸ " } else { "   " };
+        let marker = if active { " › " } else { "   " };
         let val_style = if active {
             Style::default().fg(Color::White).bg(BRAND)
         } else if val.is_empty() {
@@ -3004,7 +2997,7 @@ fn draw_three_field_form(
 
     let row = |idx: usize, label: &str, val: &str| {
         let active = idx == field;
-        let marker = if active { " ▸ " } else { "   " };
+        let marker = if active { " › " } else { "   " };
         let val_style = if active {
             Style::default().fg(Color::White).bg(BRAND)
         } else {
@@ -3068,7 +3061,7 @@ fn draw_playbook_schedule_overlay(
 
     let row = |idx: usize, label: &str, value: String, extra: Option<Span<'static>>| {
         let active = idx == field;
-        let marker = if active { " ▸ " } else { "   " };
+        let marker = if active { " › " } else { "   " };
         let val_style = if active {
             Style::default().fg(Color::White).bg(BRAND)
         } else {
