@@ -1,4 +1,5 @@
 mod render;
+mod unix_input;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -19,8 +20,8 @@ use ajelix_desktop_lib::provider_config::{ProviderView, UpsertProviderRequest};
 use ajelix_desktop_lib::secrets::{KeyringSecrets, SecretStore};
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
-    self, DisableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
@@ -1048,37 +1049,58 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
     let input_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let input_paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let input_stop_thread = input_stop.clone();
-    let input_paused_thread = input_paused.clone();
-    std::thread::spawn(move || {
-        while !input_stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
-            if input_paused_thread.load(std::sync::atomic::Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(30));
-                continue;
-            }
-            if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+
+    #[cfg(unix)]
+    unix_input::spawn_unix_input_thread(term_tx, input_stop.clone(), input_paused.clone());
+
+    #[cfg(not(unix))]
+    {
+        let input_stop_thread = input_stop.clone();
+        let input_paused_thread = input_paused.clone();
+        std::thread::spawn(move || {
+            while !input_stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
                 if input_paused_thread.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(30));
                     continue;
                 }
-                if let Ok(ev) = event::read() {
-                    if term_tx.send(ev).is_err() {
-                        break;
+                if crossterm::event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                    if input_paused_thread.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
+                    }
+                    if let Ok(ev) = crossterm::event::read() {
+                        if term_tx.send(ev).is_err() {
+                            break;
+                        }
                     }
                 }
             }
-        }
-    });
+        });
+    }
+
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let mut out = io::stdout();
+        let _ = out.write_all(b"\x1b[<u\x1b[>4;0m\x1b[?1007l\x1b[?2004l");
+        let _ = execute!(out, SetCursorStyle::DefaultUserShape, LeaveAlternateScreen);
+        let _ = out.flush();
+        prev_hook(info);
+    }));
 
     enable_raw_mode()?;
     let hold_flush = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut stdout = AtomicFrameStdout::new(io::stdout(), hold_flush.clone());
-    // Do NOT enable mouse capture (`?1000h`): leaving mouse tracking off lets
-    // the terminal handle native click-and-drag text selection, auto-copy on
-    // select (MobaXterm/PuTTY), and clickable URLs everywhere, while DEC
-    // Alternate Scroll Mode (`\x1b[?1007h`) translates mouse-wheel ticks in
-    // Alternate Screen into Up/Down scroll events.
-    execute!(stdout, EnterAlternateScreen, SetCursorStyle::SteadyBar)?;
-    stdout.write_all(b"\x1b[?1007h")?;
+    // Enable Alternate Screen + Bracketed Paste + DEC Alternate Scroll (`?1007h`)
+    // + xterm/MobaXterm `modifyOtherKeys=1` (`>4;1m`) + Kitty/CSI-u (`>1u`) so
+    // `Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`, multiline paste, mouse wheel,
+    // and native mouse text selection all work out-of-the-box locally & over SSH.
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        SetCursorStyle::SteadyBar
+    )?;
+    stdout.write_all(b"\x1b[?1007h\x1b[>4;1m\x1b[>1u")?;
     stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -1109,9 +1131,12 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
             while term_rx.try_recv().is_ok() {}
 
             let _ = disable_raw_mode();
-            let _ = terminal.backend_mut().write_all(b"\x1b[?1007l");
+            let _ = terminal
+                .backend_mut()
+                .write_all(b"\x1b[<u\x1b[>4;0m\x1b[?1007l");
             let _ = execute!(
                 terminal.backend_mut(),
+                DisableBracketedPaste,
                 SetCursorStyle::DefaultUserShape,
                 LeaveAlternateScreen
             );
@@ -1124,9 +1149,12 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
             let _ = execute!(
                 terminal.backend_mut(),
                 EnterAlternateScreen,
+                EnableBracketedPaste,
                 SetCursorStyle::SteadyBar
             );
-            let _ = terminal.backend_mut().write_all(b"\x1b[?1007h");
+            let _ = terminal
+                .backend_mut()
+                .write_all(b"\x1b[?1007h\x1b[>4;1m\x1b[>1u");
             let _ = terminal.backend_mut().flush();
             let _ = terminal.clear();
             let _ = terminal.hide_cursor();
@@ -1284,9 +1312,12 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     }
 
     disable_raw_mode()?;
-    let _ = terminal.backend_mut().write_all(b"\x1b[?1007l");
+    let _ = terminal
+        .backend_mut()
+        .write_all(b"\x1b[<u\x1b[>4;0m\x1b[?1007l");
     execute!(
         terminal.backend_mut(),
+        DisableBracketedPaste,
         SetCursorStyle::DefaultUserShape,
         DisableMouseCapture,
         LeaveAlternateScreen
@@ -1461,10 +1492,9 @@ async fn handle_term_event(
                     *selected = 0;
                 }
                 _ => {
-                    for c in text.chars() {
-                        if c != '\r' {
-                            app.insert_char(c);
-                        }
+                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                    for c in normalized.chars() {
+                        app.insert_char(c);
                     }
                 }
             }
@@ -3768,12 +3798,12 @@ async fn handle_key(
         KeyCode::Backspace => app.backspace(),
         KeyCode::Delete => app.delete_char(),
         KeyCode::Enter => {
-            if key.modifiers.contains(KeyModifiers::SHIFT)
-                || key.modifiers.contains(KeyModifiers::ALT)
+            if key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL)
             {
                 app.insert_char('\n');
             } else if app.char_before_cursor() == Some('\\') {
-                // Trailing `\` + Enter continuation — works across every SSH client (MobaXterm, PuTTY)
                 app.backspace();
                 app.insert_char('\n');
             } else {
