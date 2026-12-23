@@ -61,7 +61,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else {
         0
     };
-    let input_lines = app.input.lines().count().max(1).min(5) as u16;
+    let input_lines = app.input.split('\n').count().clamp(1, 6) as u16;
     let composer_height = input_lines + 2;
 
     let chunks = Layout::default()
@@ -2007,6 +2007,16 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
         prompt_col[0],
     );
 
+    let before: String = app.input.chars().take(app.cursor).collect();
+    let cursor_row = before.matches('\n').count() as u16;
+    let cursor_col = before
+        .rsplit('\n')
+        .next()
+        .map(str_width)
+        .unwrap_or(0) as u16;
+    let visible_h = prompt_col[1].height.max(1);
+    let scroll_y = cursor_row.saturating_sub(visible_h.saturating_sub(1));
+
     if app.input.is_empty() {
         let placeholder = if app.is_running {
             "Add a follow-up…"
@@ -2021,12 +2031,15 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
             prompt_col[1],
         );
     } else {
+        let input_lines: Vec<Line<'_>> = app
+            .input
+            .split('\n')
+            .map(|line| Line::from(Span::styled(line, Style::default().fg(UI_TEXT).bg(CODE_BG))))
+            .collect();
         f.render_widget(
-            Paragraph::new(Span::styled(
-                app.input.as_str(),
-                Style::default().fg(UI_TEXT).bg(CODE_BG),
-            ))
-            .wrap(Wrap { trim: false }),
+            Paragraph::new(input_lines)
+                .scroll((scroll_y, 0))
+                .wrap(Wrap { trim: false }),
             prompt_col[1],
         );
     }
@@ -2041,20 +2054,14 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
             Overlay::None | Overlay::SlashCommands { .. } | Overlay::FilePicker { .. }
         );
     if show_composer_cursor {
-        let before: String = app.input.chars().take(app.cursor).collect();
-        let row = before.matches('\n').count() as u16;
-        let col = before
-            .rsplit('\n')
-            .next()
-            .map(|l| l.chars().count())
-            .unwrap_or(0) as u16;
+        let visible_row = cursor_row.saturating_sub(scroll_y);
         let cx = prompt_col[1]
             .x
-            .saturating_add(col)
+            .saturating_add(cursor_col)
             .min(prompt_col[1].x + prompt_col[1].width.saturating_sub(1));
         let cy = prompt_col[1]
             .y
-            .saturating_add(row)
+            .saturating_add(visible_row)
             .min(prompt_col[1].y + prompt_col[1].height.saturating_sub(1));
         f.set_cursor_position((cx, cy));
     }

@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ajelix_desktop_lib::engine_host::{EngineStreamEvent, SendMessageRequest, ToolResultRequest};
 use ajelix_desktop_lib::error::Result;
@@ -18,6 +18,7 @@ pub struct OneShotOptions {
     pub chat_id: Option<String>,
     pub auto_approve: bool,
     pub json_output: bool,
+    pub output_file: Option<PathBuf>,
 }
 
 /// Non-interactive streaming runner for `ajelix "prompt"` (scripting & CI).
@@ -52,6 +53,8 @@ pub async fn run_oneshot(rt: &CliRuntime, cwd: &Path, opts: OneShotOptions) -> R
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let mut wrote_content = false;
+    let mut current_turn_text = String::new();
+    let mut last_turn_text = String::new();
 
     while let Some(item) = rx.recv().await {
         match item {
@@ -72,16 +75,20 @@ pub async fn run_oneshot(rt: &CliRuntime, cwd: &Path, opts: OneShotOptions) -> R
                 let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
                 match ev.event.as_str() {
                     "content" => {
-                        if !opts.json_output {
-                            if let Some(text) = data.get("content").and_then(Value::as_str) {
+                        if let Some(text) = data.get("content").and_then(Value::as_str) {
+                            current_turn_text.push_str(text);
+                            if !opts.json_output {
                                 let _ = write!(stdout, "{text}");
                                 let _ = stdout.flush();
                                 wrote_content = true;
                             }
                         }
                     }
-                    "tool_executing" => {
-                        if !opts.json_output {
+                    "tool_start" | "tool_executing" => {
+                        if !current_turn_text.trim().is_empty() {
+                            last_turn_text = std::mem::take(&mut current_turn_text);
+                        }
+                        if ev.event == "tool_executing" && !opts.json_output {
                             let tool = data.get("tool").and_then(Value::as_str).unwrap_or("tool");
                             let _ = writeln!(stderr, "\x1b[2m▪ {tool}\x1b[0m");
                         }
@@ -161,6 +168,23 @@ pub async fn run_oneshot(rt: &CliRuntime, cwd: &Path, opts: OneShotOptions) -> R
                 }
                 if matches!(done.state, RunState::Failed | RunState::Cancelled) {
                     exit_code = 1;
+                } else if let Some(out_path) = &opts.output_file {
+                    let final_text = if !current_turn_text.trim().is_empty() {
+                        &current_turn_text
+                    } else {
+                        &last_turn_text
+                    };
+                    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = std::fs::write(out_path, final_text) {
+                        let _ = writeln!(
+                            stderr,
+                            "\x1b[31mError writing output file {}: {e}\x1b[0m",
+                            out_path.display()
+                        );
+                        exit_code = 1;
+                    }
                 }
                 break;
             }

@@ -131,6 +131,7 @@ async fn execute_scheduled_playbook(
                             chat_id: None,
                             auto_approve,
                             json_output: false,
+                            output_file: None,
                         };
                         match run_oneshot(rt, &cwd, opts).await {
                             Ok(0) => {
@@ -177,6 +178,7 @@ async fn execute_scheduled_playbook(
             chat_id: None,
             auto_approve,
             json_output: false,
+            output_file: None,
         };
         match run_oneshot(rt, &cwd, opts).await {
             Ok(0) => summary = "Completed".to_string(),

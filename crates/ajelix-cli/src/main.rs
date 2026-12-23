@@ -4,6 +4,7 @@ mod oneshot;
 mod runtime;
 mod service;
 mod tui;
+mod updater;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
@@ -61,6 +62,10 @@ struct Cli {
     /// Emit raw NDJSON events in one-shot mode (for scripting / CI)
     #[arg(long = "json")]
     json: bool,
+
+    /// Write final assistant response text to a file in one-shot mode
+    #[arg(short = 'o', long = "output", value_name = "FILE", global = true)]
+    output: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -182,6 +187,7 @@ enum PlaybookAction {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    updater::cleanup_old_binary();
     let cli = Cli::parse();
     let cwd = match cli.cwd {
         Some(dir) => dir,
@@ -228,6 +234,9 @@ async fn main() -> ExitCode {
         Some(Commands::Logout) => match rt.auth.sign_out().await {
             Ok(()) => {
                 println!("Signed out of Ajelix Cloud.");
+                if ajelix_desktop_lib::auth::env_api_key().is_some() {
+                    println!("Note: AJELIX_API_KEY is still set in your shell environment.");
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -269,7 +278,16 @@ async fn main() -> ExitCode {
         }
         Some(Commands::Provider { action }) => cmd_provider(&rt, action).await,
         Some(Commands::Playbook { action }) => {
-            cmd_playbook(&rt, &cwd, action, cli.model, cli.agent, normalize_mode(&cli.mode)).await
+            cmd_playbook(
+                &rt,
+                &cwd,
+                action,
+                cli.model,
+                cli.agent,
+                normalize_mode(&cli.mode),
+                cli.output,
+            )
+            .await
         }
         Some(Commands::Init) => {
             let opts = OneShotOptions {
@@ -280,6 +298,7 @@ async fn main() -> ExitCode {
                 chat_id: None,
                 auto_approve: cli.yes,
                 json_output: cli.json,
+                output_file: cli.output,
             };
             match oneshot::run_oneshot(&rt, &cwd, opts).await {
                 Ok(code) => ExitCode::from(code as u8),
@@ -371,6 +390,7 @@ async fn main() -> ExitCode {
                     chat_id: cli.chat,
                     auto_approve: cli.yes,
                     json_output: cli.json,
+                    output_file: cli.output,
                 };
                 match oneshot::run_oneshot(&rt, &cwd, opts).await {
                     Ok(code) => ExitCode::from(code as u8),
@@ -575,6 +595,7 @@ async fn cmd_playbook(
     model: Option<String>,
     agent: Option<String>,
     mode: String,
+    output_file: Option<PathBuf>,
 ) -> ExitCode {
     match action {
         PlaybookAction::List => {
@@ -615,6 +636,7 @@ async fn cmd_playbook(
                 chat_id: None,
                 auto_approve: yes,
                 json_output: json,
+                output_file,
             };
             match oneshot::run_oneshot(rt, cwd, opts).await {
                 Ok(code) => ExitCode::from(code as u8),
@@ -662,27 +684,15 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
 }
 
 async fn cmd_update() -> ExitCode {
-    println!("Updating AjelixCode CLI (current v{})…", env!("CARGO_PKG_VERSION"));
-    #[cfg(windows)]
-    let status = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            "irm https://console.ajelix.com/install.ps1 | iex",
-        ])
-        .status();
-    #[cfg(not(windows))]
-    let status = std::process::Command::new("sh")
-        .args(["-c", "curl -fsSL https://console.ajelix.com/install.sh | sh"])
-        .status();
-
-    match status {
-        Ok(s) if s.success() => ExitCode::SUCCESS,
-        Ok(s) => {
-            eprintln!("Update exited with status {s}.");
-            ExitCode::from(1)
+    println!("Checking for updates (current v{})…", env!("CARGO_PKG_VERSION"));
+    match updater::perform_self_update(false).await {
+        Ok(updater::UpdateOutcome::AlreadyUpToDate(ver)) => {
+            println!("AjelixCode CLI is already up to date (v{ver}).");
+            ExitCode::SUCCESS
+        }
+        Ok(updater::UpdateOutcome::Updated { from, to, path }) => {
+            println!("Updated AjelixCode CLI v{from} → v{to} ({})", path.display());
+            ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("Update failed: {e}");

@@ -834,7 +834,16 @@ impl EngineHost {
             return Ok(model);
         }
         let models = crate::provider_config::resolve_models_list(&self.storage, &self.auth).await?;
-        if let Some(model) = models.into_iter().next() {
+        if let Some(model) = models
+            .iter()
+            .find(|m| {
+                m.category
+                    .as_deref()
+                    .is_none_or(|c| c.eq_ignore_ascii_case("agentic"))
+            })
+            .cloned()
+            .or_else(|| models.into_iter().next())
+        {
             return Ok(model.id);
         }
         let cloud_signed_in = self.auth.status().await.is_ok_and(|s| s.signed_in);

@@ -261,6 +261,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/hooks", "Automated checks"),
     ("/worktree", "Parallel branches"),
     ("/attach", "Attach file or image"),
+    ("/editor", "Open in editor"),
     ("/commit", "Commit changes"),
     ("/review", "Review changes"),
     ("/fork", "Branch conversation"),
@@ -341,6 +342,7 @@ pub struct App {
     pub pending_approval: Option<PendingApproval>,
     pub pending_question: Option<PendingQuestion>,
     pub overlay: Overlay,
+    pub open_external_editor: bool,
     pub should_quit: bool,
 }
 
@@ -515,6 +517,41 @@ impl App {
         let end = char_to_byte_idx(&self.input, self.cursor + 1);
         self.input.replace_range(start..end, "");
         self.sync_inline_overlays();
+    }
+
+    fn char_before_cursor(&self) -> Option<char> {
+        if self.cursor == 0 {
+            return None;
+        }
+        self.input.chars().nth(self.cursor - 1)
+    }
+
+    fn move_cursor_up_line(&mut self) -> bool {
+        let lines = line_char_spans(&self.input);
+        let Some((row, col)) = find_cursor_row_col(&lines, self.cursor) else {
+            return false;
+        };
+        if row == 0 {
+            return false;
+        }
+        let (prev_start, prev_len) = lines[row - 1];
+        self.cursor = prev_start + col.min(prev_len);
+        self.sync_inline_overlays();
+        true
+    }
+
+    fn move_cursor_down_line(&mut self) -> bool {
+        let lines = line_char_spans(&self.input);
+        let Some((row, col)) = find_cursor_row_col(&lines, self.cursor) else {
+            return false;
+        };
+        if row + 1 >= lines.len() {
+            return false;
+        }
+        let (next_start, next_len) = lines[row + 1];
+        self.cursor = next_start + col.min(next_len);
+        self.sync_inline_overlays();
+        true
     }
 
     fn sync_inline_overlays(&mut self) {
@@ -998,6 +1035,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         } else {
             Overlay::None
         },
+        open_external_editor: false,
         should_quit: false,
     };
     app.refresh_context_window();
@@ -1009,10 +1047,19 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
 
     let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
     let input_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let input_paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let input_stop_thread = input_stop.clone();
+    let input_paused_thread = input_paused.clone();
     std::thread::spawn(move || {
         while !input_stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+            if input_paused_thread.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(30));
+                continue;
+            }
             if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                if input_paused_thread.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
                 if let Ok(ev) = event::read() {
                     if term_tx.send(ev).is_err() {
                         break;
@@ -1045,7 +1092,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     let (billing_tx, mut billing_rx) = mpsc::unbounded_channel::<String>();
     let (topic_tx, mut topic_rx) = mpsc::unbounded_channel::<ChatSummary>();
     tokio::spawn(async move {
-        if let Some(ver) = check_latest_cli_version().await {
+        if let Some(ver) = crate::updater::check_latest_cli_version().await {
             let _ = update_tx.send(ver);
         }
     });
@@ -1055,6 +1102,49 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     let mut needs_draw = true;
 
     let res = loop {
+        if app.open_external_editor {
+            app.open_external_editor = false;
+            input_paused.store(true, std::sync::atomic::Ordering::Release);
+            std::thread::sleep(Duration::from_millis(65));
+            while term_rx.try_recv().is_ok() {}
+
+            let _ = disable_raw_mode();
+            let _ = terminal.backend_mut().write_all(b"\x1b[?1007l");
+            let _ = execute!(
+                terminal.backend_mut(),
+                SetCursorStyle::DefaultUserShape,
+                LeaveAlternateScreen
+            );
+            let _ = terminal.show_cursor();
+            let _ = terminal.backend_mut().flush();
+
+            let edited = edit_in_external_editor(&app.input);
+
+            let _ = enable_raw_mode();
+            let _ = execute!(
+                terminal.backend_mut(),
+                EnterAlternateScreen,
+                SetCursorStyle::SteadyBar
+            );
+            let _ = terminal.backend_mut().write_all(b"\x1b[?1007h");
+            let _ = terminal.backend_mut().flush();
+            let _ = terminal.clear();
+            let _ = terminal.hide_cursor();
+            while term_rx.try_recv().is_ok() {}
+            input_paused.store(false, std::sync::atomic::Ordering::Release);
+
+            match edited {
+                Ok(Some(updated)) => {
+                    app.input = updated;
+                    app.cursor = app.input.chars().count();
+                    app.sync_inline_overlays();
+                }
+                Ok(None) => {}
+                Err(e) => app.set_notice(e),
+            }
+            needs_draw = true;
+        }
+
         if needs_draw {
             hold_flush.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
@@ -1469,8 +1559,28 @@ async fn handle_key(
                 return;
             }
             KeyCode::Char('j') => {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(10);
+                if app.pending_approval.is_none()
+                    && app.pending_question.is_none()
+                    && matches!(
+                        app.overlay,
+                        Overlay::None | Overlay::SlashCommands { .. } | Overlay::FilePicker { .. }
+                    )
+                {
+                    // ASCII LF (`0x0A`, Ctrl+J) — universal SSH / Unix multiline newline
+                    app.insert_char('\n');
+                } else {
+                    app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(10);
+                }
                 return;
+            }
+            KeyCode::Char('e') => {
+                if app.pending_approval.is_none()
+                    && app.pending_question.is_none()
+                    && matches!(app.overlay, Overlay::None)
+                {
+                    app.open_external_editor = true;
+                    return;
+                }
             }
             KeyCode::Char('p') => {
                 recall_history_prev(app);
@@ -3630,6 +3740,14 @@ async fn handle_key(
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
             }
         }
+        KeyCode::Up => {
+            if !app.move_cursor_up_line() && app.history_idx.is_some() {
+                recall_history_prev(app);
+            }
+        }
+        KeyCode::Down => {
+            let _ = app.move_cursor_down_line();
+        }
         KeyCode::Left => {
             app.cursor = app.cursor.saturating_sub(1);
         }
@@ -3653,6 +3771,10 @@ async fn handle_key(
             if key.modifiers.contains(KeyModifiers::SHIFT)
                 || key.modifiers.contains(KeyModifiers::ALT)
             {
+                app.insert_char('\n');
+            } else if app.char_before_cursor() == Some('\\') {
+                // Trailing `\` + Enter continuation — works across every SSH client (MobaXterm, PuTTY)
+                app.backspace();
                 app.insert_char('\n');
             } else {
                 submit_input(rt, app, engine_tx, device_tx).await;
@@ -4107,23 +4229,32 @@ async fn execute_slash_command(
                 Err(e) => app.set_notice(format!("Copy failed: {e}")),
             }
         }
+        "/editor" | "/edit" => {
+            app.open_external_editor = true;
+        }
         "/update" => {
             app.set_notice("Checking for updates…");
-            match check_latest_cli_version().await {
-                Some(ver) => {
-                    app.update_available = Some(ver.clone());
-                    #[cfg(windows)]
-                    let hint = "irm https://console.ajelix.com/install.ps1 | iex";
-                    #[cfg(not(windows))]
-                    let hint = "curl -fsSL https://console.ajelix.com/install.sh | sh";
+            match crate::updater::perform_self_update(false).await {
+                Ok(crate::updater::UpdateOutcome::AlreadyUpToDate(ver)) => {
+                    app.update_available = None;
+                    app.set_notice(format!("Up to date (v{ver})"));
+                }
+                Ok(crate::updater::UpdateOutcome::Updated { from, to, .. }) => {
+                    app.update_available = None;
                     app.items.push(TranscriptItem::System {
-                        text: format!("AjelixCode v{ver} is available (current v{}). Run: {hint}", env!("CARGO_PKG_VERSION")),
+                        text: format!(
+                            "Updated AjelixCode CLI v{from} → v{to}. Restart ajelix to launch the new build."
+                        ),
                         is_error: false,
                     });
-                    app.set_notice(format!("Update v{ver} available"));
+                    app.set_notice(format!("Updated to v{to}"));
                 }
-                None => {
-                    app.set_notice(format!("Up to date (v{})", env!("CARGO_PKG_VERSION")));
+                Err(e) => {
+                    app.items.push(TranscriptItem::System {
+                        text: format!("Update failed: {e}"),
+                        is_error: true,
+                    });
+                    app.set_notice("Update failed");
                 }
             }
         }
@@ -4251,11 +4382,19 @@ async fn execute_slash_command(
         }
         "/logout" => match rt.auth.sign_out().await {
             Ok(()) => {
-                app.signed_in = false;
-                app.account_label.clear();
-                app.billing_badge.clear();
-                app.models = rt.models().await;
-                app.set_notice("Signed out");
+                if ajelix_desktop_lib::auth::env_api_key().is_some() {
+                    app.signed_in = true;
+                    app.account_label = "API key".to_string();
+                    app.billing_badge = rt.billing_label().await.unwrap_or_default();
+                    app.models = rt.models().await;
+                    app.set_notice("AJELIX_API_KEY remains active in shell environment");
+                } else {
+                    app.signed_in = false;
+                    app.account_label.clear();
+                    app.billing_badge.clear();
+                    app.models = rt.models().await;
+                    app.set_notice("Signed out");
+                }
             }
             Err(e) => {
                 app.items.push(TranscriptItem::System {
@@ -4271,7 +4410,7 @@ async fn execute_slash_command(
         }
         "/help" => {
             app.items.push(TranscriptItem::System {
-                text: "/ commands · @ attach · Alt+V paste image · Shift+Tab mode · Ctrl+F search · Ctrl+G model · Ctrl+T thinking · Ctrl+O output · Esc stop".to_string(),
+                text: "/ commands · @ attach · Ctrl+J newline · Ctrl+E editor · Alt+V paste image · Shift+Tab mode · Ctrl+F search · Ctrl+G model · Ctrl+T thinking · Ctrl+O output · Esc stop".to_string(),
                 is_error: false,
             });
         }
@@ -4916,38 +5055,81 @@ fn copy_to_clipboard(text: &str) -> std::result::Result<(), String> {
     }
 }
 
-async fn check_latest_cli_version() -> Option<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .user_agent("ajelix-cli")
-        .build()
-        .ok()?;
-    let resp = client
-        .get("https://github.com/AjelixAI/Ajelix-Code/releases/latest/download/latest.json")
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+fn line_char_spans(input: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    for seg in input.split('\n') {
+        let len = seg.chars().count();
+        spans.push((start, len));
+        start += len + 1;
     }
-    let json: Value = resp.json().await.ok()?;
-    let latest = json.get("version").and_then(Value::as_str)?.trim();
-    if is_newer_semver(latest, env!("CARGO_PKG_VERSION")) {
-        Some(latest.to_string())
-    } else {
-        None
-    }
+    spans
 }
 
-fn is_newer_semver(candidate: &str, current: &str) -> bool {
-    let parse = |s: &str| -> (u64, u64, u64) {
-        let mut parts = s.trim_start_matches('v').split('.');
-        let a = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-        let b = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-        let c = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-        (a, b, c)
+fn find_cursor_row_col(lines: &[(usize, usize)], cursor: usize) -> Option<(usize, usize)> {
+    for (idx, &(start, len)) in lines.iter().enumerate() {
+        if cursor >= start && cursor <= start + len {
+            return Some((idx, cursor - start));
+        }
+    }
+    lines.last().map(|&(start, len)| (lines.len() - 1, len.max(cursor.saturating_sub(start))))
+}
+
+fn edit_in_external_editor(initial: &str) -> std::result::Result<Option<String>, String> {
+    use std::process::Command;
+
+    let tmp_path = std::env::temp_dir().join(format!("ajelix-prompt-{}.md", Uuid::new_v4()));
+    std::fs::write(&tmp_path, initial).map_err(|e| format!("Could not write temp draft: {e}"))?;
+
+    let configured = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()));
+
+    let status = if let Some(ed) = configured {
+        let parts: Vec<&str> = ed.split_whitespace().collect();
+        let (bin, extra_args) = parts
+            .split_first()
+            .ok_or_else(|| "Empty EDITOR variable".to_string())?;
+        Command::new(bin)
+            .args(extra_args)
+            .arg(&tmp_path)
+            .status()
+            .map_err(|e| format!("Failed to launch '{bin}': {e}"))?
+    } else {
+        #[cfg(windows)]
+        {
+            Command::new("notepad")
+                .arg(&tmp_path)
+                .status()
+                .map_err(|e| format!("Failed to launch editor: {e}"))?
+        }
+        #[cfg(not(windows))]
+        {
+            let mut launched = None;
+            for candidate in ["nano", "vim", "vi"] {
+                if let Ok(st) = Command::new(candidate).arg(&tmp_path).status() {
+                    launched = Some(st);
+                    break;
+                }
+            }
+            launched.ok_or_else(|| "Set $EDITOR (e.g. export EDITOR=nano)".to_string())?
+        }
     };
-    parse(candidate) > parse(current)
+
+    let result = if status.success() {
+        let raw = std::fs::read_to_string(&tmp_path)
+            .map_err(|e| format!("Could not read edited draft: {e}"))?;
+        let mut normalized = raw.replace("\r\n", "\n");
+        if normalized.ends_with('\n') {
+            normalized.pop();
+        }
+        Ok(Some(normalized))
+    } else {
+        Ok(None)
+    };
+    let _ = std::fs::remove_file(&tmp_path);
+    result
 }
 
 #[cfg(test)]
@@ -5020,5 +5202,15 @@ mod tests {
             format_question_answers(&pq),
             "\"What project name should we use?\"=\"ajelix-core\""
         );
+    }
+
+    #[test]
+    fn multiline_line_spans_track_trailing_newlines_and_column_navigation() {
+        let spans = line_char_spans("first\nsecond\n");
+        assert_eq!(spans, vec![(0, 5), (6, 6), (13, 0)]);
+        assert_eq!(find_cursor_row_col(&spans, 0), Some((0, 0)));
+        assert_eq!(find_cursor_row_col(&spans, 5), Some((0, 5)));
+        assert_eq!(find_cursor_row_col(&spans, 8), Some((1, 2)));
+        assert_eq!(find_cursor_row_col(&spans, 13), Some((2, 0)));
     }
 }

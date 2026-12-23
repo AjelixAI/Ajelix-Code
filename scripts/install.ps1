@@ -11,8 +11,19 @@ Write-Host "Installing AjelixCode CLI from $Url ..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 $Tmp = "$Target.download"
+$Old = "$Target.old"
+Remove-Item -Force -ErrorAction SilentlyContinue $Old
 Invoke-WebRequest -Uri $Url -OutFile $Tmp -UseBasicParsing
-Move-Item -Force $Tmp $Target
+try {
+    Move-Item -Force $Tmp $Target -ErrorAction Stop
+} catch {
+    # If ajelix.exe is currently running, Windows blocks overwriting it directly
+    # but permits renaming the running binary to ajelix.exe.old first.
+    if (Test-Path $Target) {
+        Move-Item -Force $Target $Old
+    }
+    Move-Item -Force $Tmp $Target
+}
 
 # Add to User PATH if not already present
 $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')

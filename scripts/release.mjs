@@ -220,13 +220,14 @@ if (existsSync(cliBinary)) {
   await upload(cliBinary, 'ajelix-windows-x86_64.exe', 'application/octet-stream');
 }
 
-// Build & publish the Linux x86_64 CLI binary automatically via WSL2 when available.
-const linuxCliBinary = path.join('target-linux', 'release', 'ajelix');
-if (process.platform === 'win32' && !existsSync(linuxCliBinary) && process.env.SKIP_LINUX_CLI !== '1') {
+// Build & publish Linux CLI binaries (x86_64 + aarch64) automatically via WSL2 when available.
+const linuxX64Binary = path.join('target-linux', 'release', 'ajelix');
+const linuxArm64Binary = path.join('target-linux', 'aarch64-unknown-linux-gnu', 'release', 'ajelix');
+if (process.platform === 'win32' && process.env.SKIP_LINUX_CLI !== '1') {
+  const wslRepo = process.cwd()
+    .replace(/^([A-Za-z]):\\/, (_, d) => `/mnt/${d.toLowerCase()}/`)
+    .replace(/\\/g, '/');
   try {
-    const wslRepo = process.cwd()
-      .replace(/^([A-Za-z]):\\/, (_, d) => `/mnt/${d.toLowerCase()}/`)
-      .replace(/\\/g, '/');
     console.log('[release] building Linux x86_64 CLI via WSL2 Ubuntu-24.04...');
     execFileSync(
       'wsl',
@@ -234,11 +235,31 @@ if (process.platform === 'win32' && !existsSync(linuxCliBinary) && process.env.S
       { stdio: 'inherit' },
     );
   } catch (e) {
-    console.warn(`[release] Linux CLI build skipped: ${e.message}`);
+    console.warn(`[release] Linux x86_64 CLI build skipped: ${e.message}`);
+  }
+  try {
+    console.log('[release] building Linux aarch64 CLI via WSL2 Ubuntu-24.04...');
+    execFileSync(
+      'wsl',
+      [
+        '-d',
+        'Ubuntu-24.04',
+        '--',
+        'bash',
+        '-lc',
+        `cd '${wslRepo}' && command -v aarch64-linux-gnu-gcc >/dev/null && CARGO_TARGET_DIR=target-linux CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc cargo build -p ajelix-cli --release --target aarch64-unknown-linux-gnu`,
+      ],
+      { stdio: 'inherit' },
+    );
+  } catch (e) {
+    console.warn(`[release] Linux aarch64 CLI build skipped: ${e.message}`);
   }
 }
-if (existsSync(linuxCliBinary)) {
-  await upload(linuxCliBinary, 'ajelix-linux-x86_64', 'application/octet-stream');
+if (existsSync(linuxX64Binary)) {
+  await upload(linuxX64Binary, 'ajelix-linux-x86_64', 'application/octet-stream');
+}
+if (existsSync(linuxArm64Binary)) {
+  await upload(linuxArm64Binary, 'ajelix-linux-aarch64', 'application/octet-stream');
 }
 
 console.log(`\n[release] published https://github.com/${FEED_REPO}/releases/tag/${tag}`);

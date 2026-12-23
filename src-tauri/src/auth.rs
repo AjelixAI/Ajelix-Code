@@ -73,6 +73,20 @@ pub const USER_AGENT: &str = concat!("ajelix-code/", env!("CARGO_PKG_VERSION"));
 const KEYRING_SERVICE: &str = "com.ajelix.desktop";
 const KEYRING_REFRESH_USER: &str = "oidc-refresh-token";
 const ACCOUNT_FILE: &str = "account.json";
+/// Zero-config environment variable for authenticating Ajelix Cloud in CI/CD,
+/// containers, and headless SSH sessions without interactive OIDC sign-in.
+pub const ENV_API_KEY_VAR: &str = "AJELIX_API_KEY";
+
+/// Reads `AJELIX_API_KEY` from the process environment when non-empty.
+pub fn env_api_key() -> Option<String> {
+    env_api_key_from(std::env::var(ENV_API_KEY_VAR).ok().as_deref())
+}
+
+fn env_api_key_from(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(ToOwned::to_owned)
+}
 const SCOPES: &str = "openid email profile roles org api:read api:manage agent.run inference workflows.run offline_access";
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -418,6 +432,22 @@ impl AuthManager {
     }
 
     pub async fn status(&self) -> Result<AuthStatus> {
+        if env_api_key().is_some() {
+            let account = self.account_metadata().await.ok().flatten().or_else(|| {
+                Some(Account {
+                    subject: "api-key".to_owned(),
+                    email: None,
+                    name: Some("API key".to_owned()),
+                    org: None,
+                    tenant_id: None,
+                })
+            });
+            return Ok(AuthStatus {
+                signed_in: true,
+                account,
+            });
+        }
+
         if read_refresh_token().await?.is_none() {
             let mut cache = self.cache.lock().await;
             cache.access_token = None;
@@ -799,6 +829,10 @@ impl AuthManager {
     /// Returns a currently usable access token, refreshing it when necessary.
     /// Concurrent callers share one refresh operation.
     pub async fn access_token(&self) -> Result<String> {
+        if let Some(api_key) = env_api_key() {
+            return Ok(api_key);
+        }
+
         if let Some(token) = self.usable_cached_token().await {
             return Ok(token);
         }
@@ -814,6 +848,16 @@ impl AuthManager {
     /// If another caller has already refreshed it, that token is reused instead
     /// of performing a second rotating-refresh request.
     pub async fn access_token_for_retry(&self, rejected_token: &str) -> Result<String> {
+        if let Some(api_key) = env_api_key() {
+            if api_key != rejected_token {
+                return Ok(api_key);
+            }
+            return Err(AuthError::new(
+                AuthErrorKind::Unauthorized,
+                "AJELIX_API_KEY was rejected by Ajelix Cloud (HTTP 401)",
+            ));
+        }
+
         let _refresh = self.refresh_lock.lock().await;
         {
             let cache = self.cache.lock().await;
@@ -2037,5 +2081,16 @@ mod tests {
         .unwrap();
         assert_eq!(numeric.expires_in, Some(3600));
         assert_eq!(string.expires_in, Some(3600));
+    }
+
+    #[test]
+    fn env_api_key_trims_and_rejects_blank_or_control_values() {
+        assert_eq!(
+            env_api_key_from(Some("  ajx_live_test_key_123  ")).as_deref(),
+            Some("ajx_live_test_key_123")
+        );
+        assert_eq!(env_api_key_from(None), None);
+        assert_eq!(env_api_key_from(Some("   ")), None);
+        assert_eq!(env_api_key_from(Some("ajx_bad\nheader")), None);
     }
 }
