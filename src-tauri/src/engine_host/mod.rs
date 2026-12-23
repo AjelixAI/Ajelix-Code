@@ -500,7 +500,13 @@ impl EngineHost {
         }
         let chat = self.storage.find_chat(&request.chat_id)?;
         let settings = self.storage.load_settings()?;
-        let model = self.resolve_model(request.model.clone(), &settings).await?;
+        let agent_definition = self.resolve_agent(request.agent_id, &chat, &settings)?;
+        let requested_model = request
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| agent_definition.model.clone());
+        let model = self.resolve_model(requested_model, &settings).await?;
         let (provider_settings, is_byok) =
             crate::provider_config::resolve_provider_settings(&self.storage, &self.auth, &model)
                 .await?;
@@ -627,7 +633,6 @@ impl EngineHost {
             }
             user.content = Some(AgentContent::Parts(parts));
         }
-        let agent_definition = self.resolve_agent(request.agent_id, &chat, &settings)?;
         let run_id = Uuid::new_v4().to_string();
         let cancellation = CancellationToken::new();
         let control = Arc::new(RunControl {

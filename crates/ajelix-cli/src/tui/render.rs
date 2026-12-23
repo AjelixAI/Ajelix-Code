@@ -666,6 +666,35 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 lines.push(Line::from(spans));
                 push_blank_once(&mut lines);
             }
+            TranscriptItem::Checkpoint { label, summary } => {
+                push_blank_once(&mut lines);
+                let inner_w = content_width.saturating_sub(4).max(20);
+                let max_label_w = inner_w.saturating_sub(12).max(12);
+                let (clipped_label, lw) = clip_str_to_width(label, max_label_w);
+                let badge_w = 4 + lw + 2; // "  ▪ " + label + "  "
+                let side_total = inner_w.saturating_sub(badge_w);
+                let left_w = side_total / 2;
+                let right_w = side_total.saturating_sub(left_w);
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("─".repeat(left_w), Style::default().fg(HAIRLINE)),
+                    Span::styled("  ▪ ", Style::default().fg(BRAND_SOFT)),
+                    Span::styled(format!("{clipped_label}  "), Style::default().fg(MUTED)),
+                    Span::styled("─".repeat(right_w), Style::default().fg(HAIRLINE)),
+                ]));
+                if app.expand_tools && !summary.trim().is_empty() {
+                    let s_avail = content_width.saturating_sub(8).max(16);
+                    for s_line in summary.lines().take(10) {
+                        for chunk in wrap_plain_str(s_line, s_avail) {
+                            lines.push(Line::from(vec![
+                                Span::styled("    │ ", Style::default().fg(HAIRLINE)),
+                                Span::styled(chunk, Style::default().fg(DIM)),
+                            ]));
+                        }
+                    }
+                }
+                push_blank_once(&mut lines);
+            }
             TranscriptItem::System { text, is_error } => {
                 let color = if *is_error { ERR } else { MUTED };
                 let prefix = if *is_error { "  × " } else { "  · " };
@@ -2209,12 +2238,29 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             *selected,
         ),
         Overlay::AgentPicker { selected } => {
+            let default_label = app
+                .workspace_default_model
+                .as_deref()
+                .map(|id| app.model_label_for(id))
+                .unwrap_or_default();
             let mut list = vec![
                 ("+ New agent…".to_string(), String::new()),
-                ("General".to_string(), String::new()),
+                ("General".to_string(), default_label),
             ];
             for a in &app.agents {
-                list.push((a.name.clone(), a.description.clone()));
+                let model_meta = a
+                    .model
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                    .map(|id| app.model_label_for(id))
+                    .unwrap_or_default();
+                let meta = match (model_meta.is_empty(), a.description.trim().is_empty()) {
+                    (false, false) => format!("{model_meta} · {}", a.description.trim()),
+                    (false, true) => model_meta,
+                    (true, false) => a.description.trim().to_string(),
+                    (true, true) => String::new(),
+                };
+                list.push((a.name.clone(), meta));
             }
             (" Agents ", list, *selected)
         }

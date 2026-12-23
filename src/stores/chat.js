@@ -1582,7 +1582,10 @@ export const useChatStore = defineStore('chat', () => {
       const chosen = found || preferred || agents.value[0] || null;
       if (chosen) {
         activeAgent.value = chosen.key;
-        if (chosen.model) model.value = chosen.model;
+        if (!modelOverride.value) {
+          const next = defaultModelForActiveAgent();
+          if (next) model.value = next;
+        }
       }
     } catch { agents.value = []; }
   }
@@ -1630,7 +1633,18 @@ export const useChatStore = defineStore('chat', () => {
     if (isStreaming.value) return;
     activeAgent.value = a ? a.key : null;
     meta.value.agentKey = activeAgent.value || '';   // reload restores the exact context
-    if (!modelOverride.value && a && a.model) model.value = a.model;
+    if (a && a.key) {
+      const idx = agents.value.findIndex(x => x.key === a.key);
+      const entry = {
+        key: a.key,
+        name: a.name || a.displayName || a.key,
+        model: a.model || null,
+        tools: Array.isArray(a.tools) ? a.tools : (idx >= 0 ? agents.value[idx].tools : null),
+      };
+      if (idx >= 0) agents.value[idx] = entry;
+      else agents.value.push(entry);
+    }
+    setModelOverride(null);
   }
 
   // Active agent's tool-token set (Set<string>), or null when no agent is

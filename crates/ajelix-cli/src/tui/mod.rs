@@ -80,6 +80,10 @@ pub enum TranscriptItem {
         added: u64,
         removed: u64,
     },
+    Checkpoint {
+        label: String,
+        summary: String,
+    },
     System {
         text: String,
         is_error: bool,
@@ -310,6 +314,8 @@ pub struct App {
     pub daemon_service_active: bool,
     pub recent_chats: Vec<ChatSummary>,
     pub workspace_files: Vec<String>,
+    pub workspace_default_model: Option<String>,
+    pub chat_model_override: Option<String>,
     pub active_model: Option<String>,
     pub active_agent_id: Option<String>,
     pub active_agent_name: String,
@@ -399,6 +405,9 @@ impl App {
         self.recent_chats = rt.recent_chats(&project.id);
         self.project = project;
         self.chat = new_chat;
+        self.chat_model_override = None;
+        self.active_model = self.resolve_model_for_agent(self.active_agent_id.as_deref());
+        self.refresh_context_window();
         self.items.clear();
         self.pending_content.clear();
         self.todos.clear();
@@ -434,6 +443,73 @@ impl App {
             .first()
             .map(|m| m.name.clone().unwrap_or_else(|| m.id.clone()))
             .unwrap_or_else(|| "default".to_string())
+    }
+
+    pub fn model_label_for(&self, id: &str) -> String {
+        self.models
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    pub fn resolve_model_for_agent(&self, agent_id: Option<&str>) -> Option<String> {
+        if let Some(aid) = agent_id {
+            if let Some(m) = self
+                .agents
+                .iter()
+                .find(|a| a.id == aid)
+                .and_then(|a| a.model.as_deref())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                return Some(m.to_string());
+            }
+        }
+        self.workspace_default_model
+            .clone()
+            .or_else(|| self.models.first().map(|m| m.id.clone()))
+    }
+
+    pub fn activate_agent(&mut self, rt: &CliRuntime, agent_id: Option<String>) {
+        let (resolved_id, resolved_name) = match agent_id {
+            Some(id) => match self.agents.iter().find(|a| a.id == id) {
+                Some(found) => (Some(found.id.clone()), found.name.clone()),
+                None => (None, "General".to_string()),
+            },
+            None => (None, "General".to_string()),
+        };
+        self.active_agent_id = resolved_id.clone();
+        self.active_agent_name = resolved_name;
+        self.chat_model_override = None;
+        self.active_model = self.resolve_model_for_agent(self.active_agent_id.as_deref());
+        self.refresh_context_window();
+
+        if !self.chat.id.is_empty() && self.chat.agent_id != resolved_id {
+            self.chat.agent_id = resolved_id.clone();
+            let _ = rt.storage.save_chat_summary(&self.chat);
+        }
+        if let Ok(mut settings) = rt.storage.load_settings() {
+            if settings.default_agent_id != resolved_id {
+                settings.default_agent_id = resolved_id;
+                let _ = rt.storage.save_settings(&settings);
+            }
+        }
+    }
+
+    pub fn active_model_index(&self) -> usize {
+        self.active_model
+            .as_deref()
+            .and_then(|id| self.models.iter().position(|m| m.id == id))
+            .unwrap_or(0)
+    }
+
+    pub fn active_agent_picker_index(&self) -> usize {
+        self.active_agent_id
+            .as_deref()
+            .and_then(|id| self.agents.iter().position(|a| a.id == id))
+            .map(|i| i + 2)
+            .unwrap_or(1)
     }
 
     pub fn refresh_context_window(&mut self) {
@@ -621,9 +697,66 @@ impl App {
             .unwrap_or_default();
         if let Ok(hist) = rt.storage.load_chat(chat_id) {
             self.chat = hist.summary;
-            for msg in hist.messages {
+            if let Some(aid) = self.chat.agent_id.clone() {
+                if let Some(found) = self.agents.iter().find(|a| a.id == aid) {
+                    self.active_agent_id = Some(found.id.clone());
+                    self.active_agent_name = found.name.clone();
+                } else {
+                    self.active_agent_id = None;
+                    self.active_agent_name = "General".to_string();
+                }
+            }
+            self.chat_model_override = None;
+            self.active_model = self.resolve_model_for_agent(self.active_agent_id.as_deref());
+            self.refresh_context_window();
+            let ws_root = self.project.path.clone();
+            let mut last_checkpoint_idx: Option<usize> = None;
+            let mut msg_char_counts: Vec<usize> = Vec::with_capacity(hist.messages.len());
+
+            for (idx, msg) in hist.messages.into_iter().enumerate() {
+                let agent_meta = msg
+                    .metadata
+                    .as_ref()
+                    .and_then(|v| {
+                        serde_json::from_value::<ajelix_agent::message::AgentMessage>(v.clone())
+                            .ok()
+                    });
+                let char_len = msg.content.len()
+                    + msg.reasoning.as_deref().map_or(0, str::len)
+                    + agent_meta
+                        .as_ref()
+                        .and_then(|a| a.tool_calls.as_ref())
+                        .map_or(0, |calls| {
+                            calls
+                                .iter()
+                                .map(|c| c.function.name.len() + c.function.arguments.len())
+                                .sum()
+                        });
+                msg_char_counts.push(char_len);
+
+                let is_checkpoint = agent_meta.as_ref().and_then(|a| a.is_checkpoint) == Some(true)
+                    || msg.content.trim_start().starts_with("[CONVERSATION SUMMARY]")
+                    || msg.content.contains("===ARCHIVED_OBSERVATIONS===");
+                if is_checkpoint {
+                    last_checkpoint_idx = Some(idx);
+                    let (archived_count, summary) = parse_checkpoint_display(&msg.content);
+                    let label = if archived_count > 0 {
+                        let noun = if archived_count == 1 { "step" } else { "steps" };
+                        format!("Context compacted · {archived_count} {noun} archived")
+                    } else {
+                        "Context compacted".to_string()
+                    };
+                    self.items.push(TranscriptItem::Checkpoint { label, summary });
+                    continue;
+                }
+
                 if msg.role == "user" {
-                    if msg.content.starts_with("[Subagent ")
+                    let is_job_notice = agent_meta
+                        .as_ref()
+                        .and_then(|a| a.name.as_deref())
+                        .is_some_and(|n| n == "JobNotice");
+                    if is_job_notice
+                        || msg.content.starts_with("[Subagent ")
                         || msg.content.starts_with("[Job ")
                         || msg.content.starts_with("[Background ")
                     {
@@ -640,11 +773,66 @@ impl App {
                         self.items.push(TranscriptItem::User { text: msg.content });
                     }
                 } else if msg.role == "assistant" {
-                    self.items.push(TranscriptItem::Assistant {
-                        reasoning: msg.reasoning.unwrap_or_default(),
-                        content: msg.content,
-                    });
+                    let reasoning = msg
+                        .reasoning
+                        .or_else(|| {
+                            agent_meta
+                                .as_ref()
+                                .and_then(|a| a.reasoning.clone().or_else(|| a.reasoning_content.clone()))
+                        })
+                        .unwrap_or_default();
+                    let tool_calls = agent_meta
+                        .and_then(|a| a.tool_calls)
+                        .unwrap_or_default();
+                    if !msg.content.trim().is_empty() || (!reasoning.is_empty() && tool_calls.is_empty()) {
+                        self.items.push(TranscriptItem::Assistant {
+                            reasoning,
+                            content: msg.content,
+                        });
+                    }
+                    for call in tool_calls {
+                        let parsed_args = serde_json::from_str::<Value>(&call.function.arguments).ok();
+                        let summary =
+                            summarize_tool_args(&call.function.name, parsed_args.as_ref(), &ws_root);
+                        self.items.push(TranscriptItem::Tool {
+                            call_id: call.id,
+                            name: call.function.name,
+                            summary,
+                            output: String::new(),
+                            added: None,
+                            removed: None,
+                            started_at: Instant::now(),
+                            duration_ms: None,
+                            running: false,
+                            is_error: false,
+                        });
+                    }
+                } else if msg.role == "tool" {
+                    let call_id = agent_meta
+                        .and_then(|a| a.tool_call_id)
+                        .unwrap_or_default();
+                    let trimmed = msg.content.trim_start();
+                    let is_err = trimmed.starts_with("Tool execution was interrupted")
+                        || trimmed.starts_with("Subagent execution was interrupted")
+                        || trimmed.starts_with("Blocked by PreToolUse hook:");
+                    if !call_id.is_empty() {
+                        if let Some(TranscriptItem::Tool {
+                            output, is_error, ..
+                        }) = self.items.iter_mut().rev().find(|it| {
+                            matches!(it, TranscriptItem::Tool { call_id: id, .. } if *id == call_id)
+                        }) {
+                            *output = msg.content;
+                            *is_error = is_err;
+                        }
+                    }
                 }
+            }
+
+            let start_idx = last_checkpoint_idx.unwrap_or(0);
+            let active_chars: usize = msg_char_counts[start_idx..].iter().sum();
+            if active_chars > 0 {
+                // Include ~1,200 baseline system+schema tokens when active messages exist
+                self.context_tokens = ((active_chars / 4) as u64).saturating_add(1_200);
             }
         }
         self.scroll_from_bottom = 0;
@@ -930,9 +1118,9 @@ impl App {
                                 self.context_tokens = after;
                                 let (line, notice) =
                                     format_compaction_summary(0, before, after, elapsed);
-                                self.items.push(TranscriptItem::System {
-                                    text: line,
-                                    is_error: false,
+                                self.items.push(TranscriptItem::Checkpoint {
+                                    label: line.trim_end_matches('.').to_string(),
+                                    summary: String::new(),
                                 });
                                 self.set_notice(notice);
                             }
@@ -997,12 +1185,28 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     let daemon_service_active = crate::service::query_status().active;
 
     let settings = rt.storage.load_settings().unwrap_or_default();
-    let active_model = opts
-        .model
-        .or(settings.default_model.clone())
+    let (active_agent_id, active_agent_name) = resolve_initial_agent(
+        &agents,
+        opts.agent
+            .as_deref()
+            .or(settings.default_agent_id.as_deref()),
+    );
+    let workspace_default_model = settings
+        .default_model
+        .clone()
         .or_else(|| models.first().map(|m| m.id.clone()));
-
-    let (active_agent_id, active_agent_name) = resolve_initial_agent(&agents, opts.agent.as_deref());
+    let cli_model_override = opts.model.clone();
+    let initial_agent_model = active_agent_id
+        .as_deref()
+        .and_then(|aid| agents.iter().find(|a| a.id == aid))
+        .and_then(|a| a.model.as_deref())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
+    let active_model = cli_model_override
+        .clone()
+        .or(initial_agent_model)
+        .or_else(|| workspace_default_model.clone());
 
     let chat = if let Some(id) = opts.chat_id {
         rt.storage.find_chat(&id).unwrap_or_else(|_| {
@@ -1042,6 +1246,8 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         daemon_service_active,
         recent_chats,
         workspace_files,
+        workspace_default_model,
+        chat_model_override: cli_model_override.clone(),
         active_model,
         active_agent_id,
         active_agent_name,
@@ -1094,6 +1300,11 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     if !app.chat.id.is_empty() {
         let id = app.chat.id.clone();
         app.load_chat_history(&rt, &id);
+        if let Some(m) = cli_model_override {
+            app.chat_model_override = Some(m.clone());
+            app.active_model = Some(m);
+            app.refresh_context_window();
+        }
     }
 
     let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
@@ -1280,8 +1491,13 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
                             app.account_label = acc.email.or(acc.name).unwrap_or(acc.subject);
                             app.billing_badge = rt.billing_label().await.unwrap_or_default();
                             app.models = rt.models().await;
+                            if app.workspace_default_model.is_none() {
+                                app.workspace_default_model =
+                                    app.models.first().map(|m| m.id.clone());
+                            }
                             if app.active_model.is_none() {
-                                app.active_model = app.models.first().map(|m| m.id.clone());
+                                app.active_model =
+                                    app.resolve_model_for_agent(app.active_agent_id.as_deref());
                             }
                             app.refresh_context_window();
                             app.items.push(TranscriptItem::System {
@@ -1361,9 +1577,9 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
                                 out.after_tokens,
                                 elapsed,
                             );
-                            app.items.push(TranscriptItem::System {
-                                text: line,
-                                is_error: false,
+                            app.items.push(TranscriptItem::Checkpoint {
+                                label: line.trim_end_matches('.').to_string(),
+                                summary: String::new(),
                             });
                             app.set_notice(notice);
                         } else {
@@ -1461,6 +1677,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     res
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 fn windows_pasteable_char(k: &KeyEvent) -> Option<char> {
     if k.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
@@ -1475,6 +1692,7 @@ fn windows_pasteable_char(k: &KeyEvent) -> Option<char> {
     }
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 fn coalesce_windows_key_burst(burst: Vec<(KeyEvent, char)>) -> Vec<Event> {
     let has_newline = burst.iter().any(|(_, ch)| *ch == '\n');
     if (burst.len() >= 2 && has_newline) || burst.len() >= 6 {
@@ -1861,7 +2079,9 @@ async fn handle_key(
                 if app.models.is_empty() {
                     app.models = rt.models().await;
                 }
-                app.overlay = Overlay::ModelPicker { selected: 0 };
+                app.overlay = Overlay::ModelPicker {
+                    selected: app.active_model_index(),
+                };
                 return;
             }
             KeyCode::Char('r') => {
@@ -2138,6 +2358,7 @@ async fn handle_key(
                 }
                 KeyCode::Enter => {
                     if let Some(m) = app.models.get(selected) {
+                        app.chat_model_override = Some(m.id.clone());
                         app.active_model = Some(m.id.clone());
                         app.refresh_context_window();
                         app.set_notice(format!("Model → {}", app.active_model_label()));
@@ -2223,11 +2444,12 @@ async fn handle_key(
                     if selected >= 2 {
                         if let Some(a) = app.agents.get(selected - 2).cloned() {
                             if rt.products.delete_agent(&a.id).is_ok() {
-                                if app.active_agent_id.as_deref() == Some(a.id.as_str()) {
-                                    app.active_agent_id = None;
-                                    app.active_agent_name = "General".to_string();
-                                }
+                                let was_active =
+                                    app.active_agent_id.as_deref() == Some(a.id.as_str());
                                 app.agents = rt.agents();
+                                if was_active {
+                                    app.activate_agent(rt, None);
+                                }
                                 let next_sel = selected.min(app.agents.len() + 1);
                                 app.overlay = Overlay::AgentPicker { selected: next_sel };
                                 app.set_notice(format!("Deleted agent {}", a.name));
@@ -2249,14 +2471,19 @@ async fn handle_key(
                             instructions: String::new(),
                         };
                     } else if selected == 1 {
-                        app.active_agent_id = None;
-                        app.active_agent_name = "General".to_string();
-                        app.set_notice("Agent → General");
+                        app.activate_agent(rt, None);
+                        app.set_notice(format!(
+                            "Agent → General · {}",
+                            app.active_model_label()
+                        ));
                         app.overlay = Overlay::None;
-                    } else if let Some(a) = app.agents.get(selected - 2) {
-                        app.active_agent_id = Some(a.id.clone());
-                        app.active_agent_name = a.name.clone();
-                        app.set_notice(format!("Agent → {}", app.active_agent_name));
+                    } else if let Some(a) = app.agents.get(selected - 2).cloned() {
+                        app.activate_agent(rt, Some(a.id));
+                        app.set_notice(format!(
+                            "Agent → {} · {}",
+                            app.active_agent_name,
+                            app.active_model_label()
+                        ));
                         app.overlay = Overlay::None;
                     }
                 }
@@ -2412,11 +2639,14 @@ async fn handle_key(
                         match rt.products.save_agent(def) {
                             Ok(saved) => {
                                 app.agents = rt.agents();
-                                app.active_agent_id = Some(saved.id.clone());
-                                app.active_agent_name = saved.name.clone();
-                                app.set_notice(format!("Saved & activated agent {}", saved.name));
+                                app.activate_agent(rt, Some(saved.id));
+                                app.set_notice(format!(
+                                    "Saved & activated {} · {}",
+                                    app.active_agent_name,
+                                    app.active_model_label()
+                                ));
                                 app.overlay = Overlay::AgentPicker {
-                                    selected: app.agents.len() + 1,
+                                    selected: app.active_agent_picker_index(),
                                 };
                                 return;
                             }
@@ -2481,8 +2711,12 @@ async fn handle_key(
                     let mut settings = rt.storage.load_settings().unwrap_or_default();
                     if let Some(m) = app.models.get(model_idx) {
                         settings.default_model = Some(m.id.clone());
-                        app.active_model = Some(m.id.clone());
-                        app.refresh_context_window();
+                        app.workspace_default_model = Some(m.id.clone());
+                        if app.chat_model_override.is_none() {
+                            app.active_model =
+                                app.resolve_model_for_agent(app.active_agent_id.as_deref());
+                            app.refresh_context_window();
+                        }
                     }
                     settings.auto_compaction_percent = Some(auto_compact_pct);
                     settings.git_co_author = Some(git_co_author);
@@ -4208,6 +4442,98 @@ fn format_compaction_summary(
     }
 }
 
+/// Strips the machine `===ARCHIVED_OBSERVATIONS===` UUID index and noisy raw
+/// deterministic tool dumps from a persisted compaction checkpoint, returning
+/// `(archived_observation_count, clean_optional_human_summary)`.
+fn parse_checkpoint_display(raw: &str) -> (usize, String) {
+    let (human_part, archive_part) = match raw.split_once("===ARCHIVED_OBSERVATIONS===") {
+        Some((h, a)) => (h, Some(a)),
+        None => (raw, None),
+    };
+    let archived_count = archive_part
+        .map(|a| {
+            a.lines()
+                .filter(|l| l.trim_start().starts_with("- id="))
+                .count()
+        })
+        .unwrap_or(0);
+
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    let mut current_title: Option<String> = None;
+    let mut current_key = String::new();
+    let mut current_lines: Vec<String> = Vec::new();
+
+    let flush_section = |title: &mut Option<String>,
+                         lines: &mut Vec<String>,
+                         out: &mut Vec<(String, Vec<String>)>| {
+        if let Some(t) = title.take() {
+            if !lines.is_empty() {
+                out.push((t, std::mem::take(lines)));
+            } else {
+                lines.clear();
+            }
+        } else if !lines.is_empty() {
+            out.push(("Summary".to_string(), std::mem::take(lines)));
+        }
+    };
+
+    for line in human_part.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "[None]" || trimmed.eq_ignore_ascii_case("[CONVERSATION SUMMARY]") {
+            continue;
+        }
+        if let Some(inner) = trimmed
+            .strip_prefix("===")
+            .and_then(|s| s.strip_suffix("==="))
+            .filter(|s| !s.is_empty())
+        {
+            flush_section(&mut current_title, &mut current_lines, &mut sections);
+            current_key = inner.to_ascii_uppercase();
+            let pretty = match current_key.as_str() {
+                "SESSION_INTENT" => "Intent",
+                "CURRENT_STATE" => "State",
+                "FILES_MODIFIED" => "Modified",
+                "FILES_EXAMINED" => "Examined",
+                "KEY_DECISIONS" => "Decisions",
+                "PENDING_TASKS" => "Next",
+                "ERRORS_RESOLVED" => "Resolved",
+                "TECHNICAL_DETAILS" => "Notes",
+                _ => inner,
+            };
+            current_title = Some(pretty.to_string());
+            continue;
+        }
+        // Skip deterministic ARC raw tool-call echo lines (`- bash: ...`, `- read_file: ...`)
+        // inside TECHNICAL_DETAILS so expanding never dumps raw command walls.
+        if current_key == "TECHNICAL_DETAILS" {
+            let item = trimmed.trim_start_matches("- ").trim_start_matches("* ");
+            if ["bash:", "read_file:", "write_file:", "edit_file:", "apply_patch:", "grep:", "glob:"]
+                .iter()
+                .any(|p| item.starts_with(p))
+            {
+                continue;
+            }
+        }
+        current_lines.push(
+            trimmed
+                .trim_start_matches("- ")
+                .trim_start_matches("* ")
+                .to_string(),
+        );
+    }
+    flush_section(&mut current_title, &mut current_lines, &mut sections);
+
+    let mut formatted = Vec::new();
+    for (title, items) in sections {
+        if items.len() == 1 {
+            formatted.push(format!("{title}: {}", items[0]));
+        } else {
+            formatted.push(format!("{title}: {}", items.join(" · ")));
+        }
+    }
+    (archived_count, formatted.join("\n"))
+}
+
 async fn dispatch_user_prompt(
     rt: &CliRuntime,
     app: &mut App,
@@ -4288,17 +4614,22 @@ async fn execute_slash_command(
             if app.models.is_empty() {
                 app.models = rt.models().await;
             }
-            app.overlay = Overlay::ModelPicker { selected: 0 };
+            app.overlay = Overlay::ModelPicker {
+                selected: app.active_model_index(),
+            };
         }
         "/agent" | "/agents" => {
             app.agents = rt.agents();
-            app.overlay = Overlay::AgentPicker { selected: 1 };
+            app.overlay = Overlay::AgentPicker {
+                selected: app.active_agent_picker_index(),
+            };
         }
         "/settings" | "/config" => {
             let settings = rt.storage.load_settings().unwrap_or_default();
             let model_idx = app
-                .active_model
+                .workspace_default_model
                 .as_deref()
+                .or(app.active_model.as_deref())
                 .and_then(|id| app.models.iter().position(|m| m.id == id))
                 .unwrap_or(0);
             let effort_idx = REASONING_EFFORTS
@@ -4619,6 +4950,9 @@ async fn execute_slash_command(
                 .create_chat(&app.project.id, app.active_agent_id.clone())
             {
                 app.chat = new_chat;
+                app.chat_model_override = None;
+                app.active_model = app.resolve_model_for_agent(app.active_agent_id.as_deref());
+                app.refresh_context_window();
                 app.items.clear();
                 app.pending_content.clear();
                 app.todos.clear();
@@ -5586,5 +5920,33 @@ mod tests {
             "Compacted 24 messages · 68.4k → 11.2k tokens (-84%) in 3.6s."
         );
         assert_eq!(notice, "Compacted 68.4k → 11.2k (-84%)");
+    }
+
+    #[test]
+    fn parses_reloaded_checkpoint_without_leaking_archived_observations_or_bash_dumps() {
+        let raw = "[CONVERSATION SUMMARY]\n\
+===SESSION_INTENT===\n\
+Benchmark Prelude 9B KV cache accuracy\n\
+===CURRENT_STATE===\n\
+FP8 container running on :8019\n\
+===FILES_EXAMINED===\n\
+[None]\n\
+===TECHNICAL_DETAILS===\n\
+- bash: for i in $(seq 1 40); do curl http://127.0.0.1:8019; done\n\
+- bash: docker logs prelude-ab-fp8 2>&1\n\
+- Scaling factor verified at 1.0\n\
+\n\
+===ARCHIVED_OBSERVATIONS===\n\
+- id=769da289-ef6a-471e-b812-198abd1109dd tool=bash bytes=46 target=\"cd /data\"\n\
+- id=f4a17e78-bd51-4ab3-acab-bd1c38b3dac7 tool=bash bytes=5717 target=\"git diff\"\n";
+
+        let (count, summary) = parse_checkpoint_display(raw);
+        assert_eq!(count, 2);
+        assert!(!summary.contains("ARCHIVED_OBSERVATIONS"));
+        assert!(!summary.contains("769da289"));
+        assert!(!summary.contains("bash: for i in"));
+        assert!(summary.contains("Intent: Benchmark Prelude 9B KV cache accuracy"));
+        assert!(summary.contains("State: FP8 container running on :8019"));
+        assert!(summary.contains("Notes: Scaling factor verified at 1.0"));
     }
 }
