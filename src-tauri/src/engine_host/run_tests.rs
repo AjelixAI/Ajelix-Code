@@ -80,6 +80,11 @@ use super::tools::*;
             sanitize_topic("\n\nFix Tokio Panic\n\nHere is why I chose that.").as_deref(),
             Some("Fix Tokio Panic")
         );
+        assert_eq!(
+            sanitize_topic("<think>\nUser wants to benchmark Prelude 9B.\n</think>\nPrelude KV Cache Benchmark").as_deref(),
+            Some("Prelude KV Cache Benchmark")
+        );
+        assert_eq!(sanitize_topic("<think>truncated thought without close"), None);
     }
 
     /// These are the failure modes worth rejecting outright.

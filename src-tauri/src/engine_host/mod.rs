@@ -1737,9 +1737,28 @@ modify files or run mutating commands.\n",
         // supervisor starts a new turn instead.
         *control.async_results.lock().await = Some(async_results);
         let mut first_message = first_message;
+        let seed_prompt = first_message.text();
         first_message.content = first_message.content.map(|content| {
             crate::image_attachments::hydrate_images(&self.workspace, &chat.project_id, content)
         });
+        // Start naming the session immediately in parallel with the first substantive
+        // user prompt so long multi-minute runs don't stay stuck on "New chat".
+        if chat.parent_chat_id.is_none() && is_placeholder_topic(&chat.topic) {
+            let host = self.clone();
+            let (cid, mdl, acc) = (
+                chat.id.clone(),
+                topic_model.clone(),
+                topic_account.clone(),
+            );
+            let seed = Some(seed_prompt);
+            #[cfg(feature = "desktop")]
+            let app_opt = sink.app.clone();
+            #[cfg(not(feature = "desktop"))]
+            let app_opt: Option<()> = None;
+            tokio::spawn(async move {
+                host.generate_topic(app_opt, cid, mdl, acc, seed).await;
+            });
+        }
         let cancellation = control.cancellation.lock().await.clone();
         let updates = agent.run_streaming_from_store(first_message, context, cancellation.clone());
         let outcome = match forward_updates(&sink, updates, &definition.name).await {
@@ -1795,6 +1814,7 @@ modify files or run mutating commands.\n",
         } else {
             outcome
         };
+        #[cfg_attr(not(feature = "desktop"), allow(unused_variables))]
         let completed = outcome == RunState::Completed;
         sink.finish(outcome).await;
         self.finish_run(&run_id, &chat.id).await;
@@ -1811,9 +1831,9 @@ modify files or run mutating commands.\n",
                 );
             }
         }
-        // Name the chat AFTER the run is fully over, detached: works identically
-        // in Desktop and CLI/TUI so sessions never stay stuck on "New chat".
-        if completed {
+        // Fallback post-run topic check in case the start-of-run request raced or
+        // the chat only gained a substantive prompt via mid-run steering.
+        if matches!(outcome, RunState::Completed | RunState::Cancelled) {
             let host = self.clone();
             let (chat_id, model) = (chat.id.clone(), topic_model.clone());
             #[cfg(feature = "desktop")]
@@ -1821,7 +1841,7 @@ modify files or run mutating commands.\n",
             #[cfg(not(feature = "desktop"))]
             let app_opt: Option<()> = None;
             tokio::spawn(async move {
-                host.generate_topic(app_opt, chat_id, model, topic_account)
+                host.generate_topic(app_opt, chat_id, model, topic_account, None)
                     .await;
             });
         }
@@ -1835,6 +1855,7 @@ modify files or run mutating commands.\n",
         chat_id: String,
         model: String,
         account: Account,
+        seed_prompt: Option<String>,
     ) {
         let Ok(chat) = self.storage.find_chat(&chat_id) else {
             return;
@@ -1843,23 +1864,33 @@ modify files or run mutating commands.\n",
         if chat.parent_chat_id.is_some() || !is_placeholder_topic(&chat.topic) {
             return;
         }
-        let Ok(history) = self.storage.load_chat(&chat_id) else {
-            return;
+        let is_substantive_user_prompt = |text: &str| -> bool {
+            let t = text.trim();
+            t.chars().count() >= ajelix_agent::defaults::topic_generation::MIN_CONTENT_LENGTH
+                && !t.starts_with("[Subagent ")
+                && !t.starts_with("[Job ")
+                && !t.starts_with("[Background ")
         };
-        let Some(first_user) = history
-            .messages
-            .iter()
-            .find(|message| message.role == "user")
-            .map(|message| message.content.clone())
-            .filter(|text| !text.trim().is_empty())
+        let history_candidate = self.storage.load_chat(&chat_id).ok().and_then(|history| {
+            history
+                .messages
+                .into_iter()
+                .filter(|m| {
+                    m.role == "user"
+                        && m.metadata
+                            .as_ref()
+                            .and_then(|v| v.get("ToolName").or_else(|| v.get("name")))
+                            .and_then(Value::as_str)
+                            != Some("JobNotice")
+                })
+                .map(|m| m.content)
+                .find(|text| is_substantive_user_prompt(text))
+        });
+        let Some(first_user) = history_candidate
+            .or_else(|| seed_prompt.filter(|text| is_substantive_user_prompt(text)))
         else {
             return;
         };
-        if first_user.trim().chars().count()
-            < ajelix_agent::defaults::topic_generation::MIN_CONTENT_LENGTH
-        {
-            return;
-        }
         let Ok((provider, _)) = crate::provider_config::resolve_provider_settings(
             &self.storage,
             &self.auth,
@@ -1869,11 +1900,16 @@ modify files or run mutating commands.\n",
         else {
             return;
         };
+        let upstream_model = if provider.model.trim().is_empty() {
+            model
+        } else {
+            provider.model.clone()
+        };
         let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
-        let body = json!({
-            "model": model,
-            // A reasoning model spends the budget on its reasoning block first;
-            // too small a cap returns empty content.
+        let mut body = json!({
+            "model": upstream_model,
+            // A reasoning model spends budget on its reasoning block first;
+            // keep ample headroom when thinking cannot be disabled.
             "max_tokens": 1024,
             "temperature": 0,
             "messages": [
@@ -1881,8 +1917,16 @@ modify files or run mutating commands.\n",
                 {"role": "user", "content": first_user.chars().take(2000).collect::<String>()},
             ],
         });
+        if supports_vllm_chat_template_kwargs(&provider.base_url) {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "chat_template_kwargs".into(),
+                    json!({ "enable_thinking": false }),
+                );
+            }
+        }
         let Ok(client) = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(15))
             .build()
         else {
             return;
@@ -2406,8 +2450,24 @@ fn is_placeholder_topic(topic: &str) -> bool {
 /// "Title:" prefix, a code fence, or a whole sentence. Rejecting those and
 /// keeping the sidebar's default is better than writing garbage into it — the
 /// user can always rename, but they cannot un-see a nonsense title.
+fn strip_inline_think_blocks(raw: &str) -> String {
+    let mut rest = raw;
+    let mut out = String::with_capacity(raw.len());
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        match after.find("</think>") {
+            Some(end) => rest = &after[end + "</think>".len()..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn sanitize_topic(raw: &str) -> Option<String> {
-    let mut text = raw.trim();
+    let cleaned = strip_inline_think_blocks(raw);
+    let mut text = cleaned.trim();
     // Take the first non-empty line: a model that narrates puts the title first.
     text = text.lines().find(|line| !line.trim().is_empty())?.trim();
     for prefix in ["Title:", "title:", "**Title:**", "**"] {

@@ -150,6 +150,11 @@ pub enum Overlay {
         expand_reasoning: bool,
     },
     ResumePicker { selected: usize, query: String },
+    RenameChat {
+        chat_id: String,
+        title: String,
+        return_to_resume: Option<(usize, String)>,
+    },
     ProviderManager { selected: usize },
     ProviderAdd {
         preset_idx: usize,
@@ -281,6 +286,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/update", "Update CLI"),
     ("/mode", "Code / Plan"),
     ("/compact", "Summarize context"),
+    ("/rename", "Rename conversation"),
     ("/new", "New conversation"),
     ("/resume", "Recent conversations"),
     ("/tools", "Toggle tool output"),
@@ -343,6 +349,7 @@ pub struct App {
     pub compact_before_tokens: u64,
     pub compact_tx:
         Option<mpsc::UnboundedSender<std::result::Result<CompactChatOutcome, String>>>,
+    pub topic_tx: Option<mpsc::UnboundedSender<ChatSummary>>,
     pub turn_tool_count: usize,
     pub turn_added: u64,
     pub turn_removed: u64,
@@ -1271,6 +1278,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         compact_started_at: None,
         compact_before_tokens: 0,
         compact_tx: None,
+        topic_tx: None,
         turn_tool_count: 0,
         turn_added: 0,
         turn_removed: 0,
@@ -1369,6 +1377,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     let (update_tx, mut update_rx) = mpsc::unbounded_channel::<String>();
     let (billing_tx, mut billing_rx) = mpsc::unbounded_channel::<String>();
     let (topic_tx, mut topic_rx) = mpsc::unbounded_channel::<ChatSummary>();
+    app.topic_tx = Some(topic_tx.clone());
     tokio::spawn(async move {
         if let Some(ver) = crate::updater::check_latest_cli_version().await {
             let _ = update_tx.send(ver);
@@ -1935,6 +1944,9 @@ async fn handle_term_event(
                 Overlay::WorktreeCreate { name } => {
                     name.push_str(&cleaned);
                 }
+                Overlay::RenameChat { title, .. } => {
+                    title.push_str(&cleaned);
+                }
                 Overlay::ResumePicker { selected, query } => {
                     query.push_str(&cleaned);
                     app.recent_chats = rt.search_chats(&app.project.id, query);
@@ -2084,7 +2096,7 @@ async fn handle_key(
                 };
                 return;
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('r') if !matches!(app.overlay, Overlay::ResumePicker { .. }) => {
                 app.recent_chats = rt.recent_chats(&app.project.id);
                 app.overlay = Overlay::ResumePicker {
                     selected: 0,
@@ -4092,6 +4104,64 @@ async fn handle_key(
             }
             return;
         }
+        Overlay::RenameChat {
+            chat_id,
+            mut title,
+            return_to_resume,
+        } => {
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = match return_to_resume {
+                        Some((sel, q)) => Overlay::ResumePicker {
+                            selected: sel,
+                            query: q,
+                        },
+                        None => Overlay::None,
+                    };
+                    return;
+                }
+                KeyCode::Backspace => {
+                    title.pop();
+                }
+                KeyCode::Char('u') if is_ctrl_only => {
+                    title.clear();
+                }
+                KeyCode::Char(c) if !is_ctrl_only => {
+                    title.push(c);
+                }
+                KeyCode::Enter => {
+                    let trimmed = title.trim().to_string();
+                    if trimmed.is_empty() {
+                        app.set_notice("Title cannot be empty");
+                    } else {
+                        match rename_chat_topic(rt, app, &chat_id, &trimmed) {
+                            Ok(()) => {
+                                app.set_notice(format!("Renamed → {trimmed}"));
+                                app.overlay = match return_to_resume {
+                                    Some((sel, q)) => {
+                                        app.recent_chats = rt.search_chats(&app.project.id, &q);
+                                        Overlay::ResumePicker {
+                                            selected: sel.min(app.recent_chats.len().saturating_sub(1)),
+                                            query: q,
+                                        }
+                                    }
+                                    None => Overlay::None,
+                                };
+                                return;
+                            }
+                            Err(e) => app.set_notice(format!("Rename failed: {e}")),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.overlay = Overlay::RenameChat {
+                chat_id,
+                title,
+                return_to_resume,
+            };
+            return;
+        }
         Overlay::ResumePicker {
             mut selected,
             mut query,
@@ -4108,6 +4178,59 @@ async fn handle_key(
                 KeyCode::Down => {
                     if count > 0 {
                         selected = (selected + 1).min(count - 1);
+                    }
+                }
+                KeyCode::F(2) => {
+                    if let Some(c) = app.recent_chats.get(selected) {
+                        let prefill = if is_default_chat_topic(&c.topic) {
+                            String::new()
+                        } else {
+                            c.topic.clone()
+                        };
+                        app.overlay = Overlay::RenameChat {
+                            chat_id: c.id.clone(),
+                            title: prefill,
+                            return_to_resume: Some((selected, query)),
+                        };
+                        return;
+                    }
+                }
+                KeyCode::Char('r') | KeyCode::Char('e') if is_ctrl_only => {
+                    if let Some(c) = app.recent_chats.get(selected) {
+                        let prefill = if is_default_chat_topic(&c.topic) {
+                            String::new()
+                        } else {
+                            c.topic.clone()
+                        };
+                        app.overlay = Overlay::RenameChat {
+                            chat_id: c.id.clone(),
+                            title: prefill,
+                            return_to_resume: Some((selected, query)),
+                        };
+                        return;
+                    }
+                }
+                KeyCode::Delete => {
+                    if let Some(c) = app.recent_chats.get(selected).cloned() {
+                        if app.is_running && c.id == app.chat.id {
+                            app.set_notice("Stop active run first");
+                        } else if rt.storage.delete_chat(&c.id).is_ok() {
+                            if c.id == app.chat.id {
+                                if let Ok(fresh) = rt
+                                    .storage
+                                    .create_chat(&app.project.id, app.active_agent_id.clone())
+                                {
+                                    app.chat = fresh;
+                                    app.items.clear();
+                                    app.pending_content.clear();
+                                    app.todos.clear();
+                                    app.context_tokens = 0;
+                                }
+                            }
+                            app.recent_chats = rt.search_chats(&app.project.id, &query);
+                            selected = selected.min(app.recent_chats.len().saturating_sub(1));
+                            app.set_notice(format!("Deleted {}", c.topic));
+                        }
                     }
                 }
                 KeyCode::Backspace => {
@@ -4598,7 +4721,60 @@ async fn dispatch_user_prompt(
             text: format!("Failed to send: {e}"),
             is_error: true,
         });
+    } else if is_default_chat_topic(&app.chat.topic) {
+        if let Some(t_tx) = app.topic_tx.clone() {
+            let storage = rt.storage.clone();
+            let cid = app.chat.id.clone();
+            tokio::spawn(async move {
+                for wait_ms in [1000u64, 1800, 2800, 4500, 6000] {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    if let Ok(updated) = storage.find_chat(&cid) {
+                        if !is_default_chat_topic(&updated.topic) {
+                            let _ = t_tx.send(updated);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
     }
+}
+
+fn is_default_chat_topic(topic: &str) -> bool {
+    matches!(
+        topic.trim(),
+        "" | "New chat" | "New session" | "New conversation" | "Chat" | "Untitled"
+    )
+}
+
+fn rename_chat_topic(
+    rt: &CliRuntime,
+    app: &mut App,
+    chat_id: &str,
+    new_topic: &str,
+) -> std::result::Result<(), String> {
+    let clean = new_topic.trim();
+    if clean.is_empty() {
+        return Err("Title cannot be empty".to_string());
+    }
+    let mut summary = if app.chat.id == chat_id {
+        app.chat.clone()
+    } else {
+        rt.storage.find_chat(chat_id).map_err(|e| e.to_string())?
+    };
+    summary.topic = clean.to_string();
+    rt.storage
+        .save_chat_summary(&summary)
+        .map_err(|e| e.to_string())?;
+    if app.chat.id == chat_id {
+        app.chat = summary;
+    }
+    for item in &mut app.recent_chats {
+        if item.id == chat_id {
+            item.topic = clean.to_string();
+        }
+    }
+    Ok(())
 }
 
 async fn execute_slash_command(
@@ -4939,6 +5115,26 @@ async fn execute_slash_command(
                     .map_err(|e| e.to_string());
                 let _ = tx.send(res);
             });
+        }
+        "/rename" | "/title" => {
+            if !arg.trim().is_empty() {
+                let target = arg.trim();
+                match rename_chat_topic(rt, app, &app.chat.id.clone(), target) {
+                    Ok(()) => app.set_notice(format!("Renamed → {target}")),
+                    Err(e) => app.set_notice(format!("Rename failed: {e}")),
+                }
+            } else {
+                let prefill = if is_default_chat_topic(&app.chat.topic) {
+                    String::new()
+                } else {
+                    app.chat.topic.clone()
+                };
+                app.overlay = Overlay::RenameChat {
+                    chat_id: app.chat.id.clone(),
+                    title: prefill,
+                    return_to_resume: None,
+                };
+            }
         }
         "/new" => {
             if app.is_running || app.is_compacting {

@@ -285,6 +285,11 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 
     let used_left: usize = left_spans.iter().map(Span::width).sum();
     let avail_extra = (cols[0].width as usize).saturating_sub(used_left + 4);
+    let has_named_topic = !app.chat.topic.trim().is_empty()
+        && !matches!(
+            app.chat.topic.trim(),
+            "New chat" | "New session" | "New conversation" | "Chat" | "Untitled"
+        );
     if (app.is_running || app.is_compacting) && avail_extra >= 12 {
         let elapsed = if app.is_compacting {
             app.compact_started_at
@@ -309,8 +314,18 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         } else {
             "Thinking".to_string()
         };
-        let (clipped_phase, _) =
-            clip_str_to_width(&phase_label, avail_extra.saturating_sub(elapsed.len() + 5).max(6));
+        let phase_budget = avail_extra.saturating_sub(elapsed.len() + 9).max(6);
+        let (clipped_phase, phase_w) = clip_str_to_width(&phase_label, phase_budget);
+        let live_cluster_w = 5 + 3 + 1 + phase_w + elapsed.len();
+        let topic_budget = avail_extra.saturating_sub(live_cluster_w + 5);
+        if has_named_topic && topic_budget >= 14 {
+            let (topic_clipped, _) = clip_str_to_width(app.chat.topic.trim(), topic_budget.min(34));
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE).bg(CODE_BG)));
+            left_spans.push(Span::styled(
+                topic_clipped,
+                Style::default().fg(DIM).bg(CODE_BG),
+            ));
+        }
         left_spans.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE).bg(CODE_BG)));
         left_spans.extend(pixel_wave_spans(app.shader_phase, Some(CODE_BG)));
         left_spans.push(Span::styled(" ", Style::default().bg(CODE_BG)));
@@ -318,12 +333,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             left_spans.push(Span::styled(sp.content, sp.style.bg(CODE_BG)));
         }
         left_spans.push(Span::styled(elapsed, Style::default().fg(DIM).bg(CODE_BG)));
-    } else if !app.is_running
-        && !app.is_compacting
-        && avail_extra >= 14
-        && !app.chat.topic.trim().is_empty()
-        && app.chat.topic != "New chat"
-    {
+    } else if !app.is_running && !app.is_compacting && avail_extra >= 14 && has_named_topic {
         let (topic_clipped, _) = clip_str_to_width(app.chat.topic.trim(), avail_extra);
         left_spans.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE).bg(CODE_BG)));
         left_spans.push(Span::styled(
@@ -2584,6 +2594,10 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             draw_device_login_overlay(f, transcript_area, verification_uri, user_code);
             return;
         }
+        Overlay::RenameChat { title, .. } => {
+            draw_rename_chat_overlay(f, transcript_area, title);
+            return;
+        }
         Overlay::ResumePicker { selected, query } => {
             let list: Vec<(String, String)> = app
                 .recent_chats
@@ -2896,6 +2910,52 @@ fn draw_device_login_overlay(
         .border_style(Style::default().fg(BRAND_SOFT))
         .title(Span::styled(
             " Sign in ",
+            Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn draw_rename_chat_overlay(f: &mut Frame, transcript_area: Rect, current_title: &str) {
+    let height = 5u16.min(transcript_area.height);
+    let width = transcript_area.width.min(64);
+    let rect = Rect {
+        x: transcript_area.x.saturating_add(1),
+        y: transcript_area
+            .y
+            .saturating_add(transcript_area.height.saturating_sub(height)),
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+
+    let max_vis = width.saturating_sub(16) as usize;
+    let count = current_title.chars().count();
+    let display = if count > max_vis && max_vis > 4 {
+        let tail: String = current_title.chars().skip(count - (max_vis - 1)).collect();
+        format!("…{tail}")
+    } else {
+        current_title.to_string()
+    };
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" › ", Style::default().fg(BRAND_SOFT)),
+            Span::styled("Title    ", Style::default().fg(MUTED)),
+            Span::styled(
+                format!(" {display} "),
+                Style::default().fg(Color::White).bg(BRAND),
+            ),
+        ]),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(Style::default().bg(CODE_BG))
+        .border_style(Style::default().fg(BRAND_SOFT))
+        .title(Span::styled(
+            " Rename Conversation ",
             Style::default().fg(BRAND_SOFT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(Paragraph::new(lines).block(block), rect);
