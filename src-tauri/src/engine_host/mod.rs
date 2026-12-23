@@ -793,7 +793,9 @@ impl EngineHost {
             Some(queue) => queue.push(content),
             None => return Err(error("this run was started without a steering queue")),
         }
-        handle.control.steering.request();
+        // Clear any pending `SteeringStop` pause flag so `AgentLoop` drains the
+        // queued steering message and continues executing rather than stopping.
+        handle.control.steering.clear();
         Ok(())
     }
 

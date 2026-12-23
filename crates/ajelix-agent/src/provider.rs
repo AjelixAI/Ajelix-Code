@@ -242,7 +242,9 @@ impl OpenAiCompatibleProvider {
         let replay_reasoning = model_l.contains("deepseek-reasoner")
             || model_l.contains("deepseek-r1")
             || model_l.contains("qwen3")
-            || model_l.contains("qwq");
+            || model_l.contains("qwq")
+            || model_l.contains("prelude")
+            || model_l.contains("ajelix-amber");
         let last_user_idx = messages
             .iter()
             .rposition(|m| m.role == "user")

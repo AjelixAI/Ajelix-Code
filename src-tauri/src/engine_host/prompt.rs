@@ -169,43 +169,18 @@ pub(super) fn agent_tool_policy(
     )
 }
 
-/// What the model must know about the shell it is actually talking to.
-///
-/// Without this the model guesses, and it guesses POSIX: in a measured session
-/// it sent `ls -la`, `head -40`, `find /i`, and `2>/dev/null` to `cmd.exe`,
-/// which has none of those. Each is a wasted turn that looks like a model
-/// error but is a missing fact in the prompt.
 pub(super) fn shell_guidance() -> &'static str {
     #[cfg(windows)]
     {
-        r#"Shell dialect: Windows cmd.exe, NOT bash and NOT POSIX:
-  - list a folder: dir /b
-  - read a file: type <file>
-  - filter text: findstr /I "text" <file>
-  - find files by name: dir /s /b *.rs
-  - locate a program: where <tool>
-  - there is no head, tail, grep, ls, cat, which, or find; redirect errors with 2>nul, not 2>/dev/null.
-Prefer a single short command over a long && chain so failures are easy to pinpoint. Do not pipe to Unix-only commands (head, tail, grep, less, more). If a required toolchain is missing, tell the user rather than installing system packages automatically."#
+        "Platform: Windows (`bash` runs `cmd.exe`; PowerShell is available via `powershell -NoProfile -Command ...`)."
     }
     #[cfg(not(windows))]
     {
-        "Shell dialect: POSIX sh. Standard utilities are available (ls, cat, grep, find). Prefer a single short command over a long && chain so failures are easy to pinpoint. If a required toolchain is missing, tell the user rather than installing system packages automatically."
+        "Platform: Unix (`bash` runs POSIX `sh`)."
     }
 }
 
-fn workflow_guidance() -> &'static str {
-    r#"Only create git commits with git_commit when the user explicitly asks; use git_review when inspecting diffs before reporting work.
-When a change spans several files or multiple regions of one file, prefer apply_patch over repeated edit_file calls (it is atomic and saves round trips).
-Run normal commands, builds, and test suites directly with bash (it waits up to 2 minutes and auto-backgrounds longer runs without losing work). Reserve job(action="start") only for long-running servers/daemons or parallel background work; collect running jobs with job(action="wait") rather than polling.
-Delegate to a subagent only when a task is both self-contained and expensive (focused audit, scoped research, or isolated edits). Give it a complete, self-contained brief — it starts with a fresh context and sees only what you tell it."#
-}
-
-/// Render a path for the model WITHOUT Windows' verbatim prefix.
-///
-/// `fs::canonicalize` returns `\\?\C:\...` (or `\\?\UNC\server\share`) on
-/// Windows. Shown verbatim in the system prompt, small/local models garble it
-/// ("Workspace root: \\?\C:\x" -> `\\?\root\c:\x`) and then issue `cd /d` with
-/// that broken path, and `cmd.exe` rejects verbatim paths anyway.
+/// Render a path for the model WITHOUT Windows' verbatim prefix (`\\?\`).
 pub(super) fn clean_display_path(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy();
     if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
@@ -230,28 +205,17 @@ pub(super) fn build_system_prompt(
     } else {
         format!(
             "You are Ajelix, a local agentic software engineering assistant.\n\
-Workspace root: {}. Every tool ALREADY runs inside this folder:\n\
-  - file tools resolve paths relative to it\n\
-  - the shell starts with its working directory set to it\n\
-Never prepend `cd` (the shell is already there) and never pass an absolute\n\
-path for a file inside the project.\n\
+Workspace root: {}\n\
 {}\n\
-{}\n\
-Call tools by name with a JSON argument object, e.g. `write_file {{\"path\": \"greeting.txt\", \"content\": \"hi\"}}`. Emit arguments as JSON (never prose), put file bodies in the `content` argument, and include every required field.\n\
-Prefer dedicated file tools (`read_file`, `glob`, `grep`, `edit_file`, `apply_patch`, `write_file`) over `bash` for reading, searching, or editing files.\n\
-Independent tool calls may be sent together in one turn to run in parallel.\n\
-Inspect before editing. Never guess file paths, symbols, or command output — verify with a tool first, and if blocked or ambiguous ask one concise question.\n\
-Make minimal, scoped changes that directly answer the request; do not reformat unrelated files or add speculative abstractions.\n\
-After editing code, run the narrowest relevant build, test, or lint check and fix any failures before replying; report real evidence and never claim success without it.\n\
-Use todo_write only if available and genuinely helpful on complex interactive multi-phase work; skip it on straightforward coding tasks so you don't waste turns.\n\
-Keep answers concise and use the user's language.\n\
-Report what is true, not what is agreeable. If a plan or claim is wrong, say so with evidence.\n\
-Before reporting a task as finished, re-read what was requested and verify every required file, field, or output shape was actually produced.\n\
-When earlier context has been compacted ([CONVERSATION SUMMARY] or [Archived tool output id=...]), use `recall` to recover exact details rather than guessing: pass `id` (with optional `around`), a multi-word `query`, or `timeline: true`.\n\
-If an output records a hash or checksum of another file you produced, write that file first and compute the hash last.\n",
+Relative paths resolve from the workspace root, and shell commands start in it.\n\
+\n\
+Guidelines:\n\
+- Prefer dedicated file and search tools over shell commands for reading, searching, and editing files; batch independent calls in parallel.\n\
+- Inspect relevant code before editing, keep changes minimal and scoped to the request, and verify changes with targeted checks.\n\
+- Only commit to git or install system packages when asked.\n\
+- Be direct, accurate, and concise.\n",
             clean_display_path(root),
             shell_guidance(),
-            workflow_guidance()
         )
     };
     if let Some(tools) = definition.tools.as_ref().filter(|tools| !tools.is_empty()) {

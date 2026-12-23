@@ -71,16 +71,15 @@ impl AgentTool for FsTool {
     }
     fn description(&self) -> &str {
         match self.kind {
-            FsKind::Read => "Read a workspace file. For UTF-8 text files, returns text (optionally sliced via offset/limit). For images (.png, .jpg, .jpeg, .webp, .gif), attaches the image directly into your visual context so you can inspect screenshots, UI layouts, and designs visually. For PDFs (.pdf), extracts text per page for digital PDFs or automatically renders scanned/image-only pages as PNG images into your visual context — pass `pages` (e.g. \"1-5\" or \"1,3,7\") to choose pages, or `visual: true` to inspect charts, forms, and layouts visually. Read before editing: an edit must reproduce the file's exact bytes. Project-relative paths stay inside the project; an absolute path outside it needs a granted directory (ask the user).",
-            // Measured: because no description said so, the model built a Go
-            // file by chaining `echo` into a new subdirectory — 400 characters
-            // of shell that broke on the first redirect — instead of calling
-            // this tool. Parent directories are created automatically.
-            FsKind::Write => "Create or replace a UTF-8 text file. Parent directories are created automatically, so no mkdir is needed. Project-relative paths stay inside the project; an absolute path outside it needs a granted directory with WRITE access.",
-            FsKind::Edit => "Replace one exact text occurrence in a workspace file. oldText must match the file byte for byte, including tabs and line endings, and must occur exactly once — include surrounding lines to disambiguate. To create a file or rewrite most of it, use write_file instead.",
-            FsKind::Glob => "Find files in the project by glob pattern, e.g. *.rs or src/**/*.ts.",
-            FsKind::Grep => "Search the CONTENTS of project files using regex (or literal fallback), with optional case-insensitive matching and file glob filter.",
-            FsKind::Bash => "Run a shell command in the workspace and return real stdout/stderr.",
+            FsKind::Read => "Read a workspace file (UTF-8 text with optional offset/limit, images as visual attachments, or PDFs via pages/visual).",
+            FsKind::Write => "Create or overwrite a UTF-8 text file (parent directories are created automatically).",
+            FsKind::Edit => "Replace one exact occurrence of oldText with newText in a workspace file.",
+            FsKind::Glob => "Find workspace files matching a glob pattern (e.g. **/*.rs).",
+            FsKind::Grep => "Search workspace file contents by regex or literal query.",
+            #[cfg(windows)]
+            FsKind::Bash => "Execute a command in Windows cmd.exe in the workspace root (waits up to 2 minutes; longer runs continue in the background).",
+            #[cfg(not(windows))]
+            FsKind::Bash => "Execute a POSIX sh command in the workspace root (waits up to 2 minutes; longer runs continue in the background).",
         }
     }
     fn parameters_schema(&self) -> Value {
@@ -2092,7 +2091,7 @@ impl AgentTool for GitCommitTool {
         "git_commit"
     }
     fn description(&self) -> &str {
-        "Stage every change and commit it, optionally creating and switching to a new branch first. Use this after a coherent unit of work so the change is reviewable and revertable as one diff. The message should say WHY the change was made, not restate which files moved. An empty working tree is reported as an error, not a success."
+        "Stage and commit workspace changes to git (optionally creating a new branch first)."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","properties":{"message":{"type":"string","description":"Commit message. Subject line, then a blank line and any detail."},"branch":{"type":"string","description":"Optional new branch to create and switch to before committing. Refused if it already exists."}},"required":["message"]})
@@ -2139,7 +2138,7 @@ impl AgentTool for GitReviewTool {
         "git_review"
     }
     fn description(&self) -> &str {
-        "Show the change on the current branch relative to a base branch: the commits, the file stat, and the full diff. Use it to check your own work before reporting it done, and to hand the user an exact summary of what changed. Read-only."
+        "Show commits, diffstat, and full diff on the current branch relative to a base branch (read-only)."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","properties":{"base":{"type":"string","description":"Base branch to compare against, e.g. main or master. Defaults to the repository's default branch if omitted."}},"required":[]})
@@ -2208,7 +2207,7 @@ impl AgentTool for SubagentTool {
         "subagent"
     }
     fn description(&self) -> &str {
-        "Delegate ONE self-contained task to a subagent that works in its own fresh context. Use it to keep expensive exploration or parallel audits out of this conversation. The subagent does NOT see this conversation, so the prompt must contain everything it needs: the goal, the relevant paths, the constraints, and exactly what answer you want back. By default (`run_in_background: false`) this waits for the subagent's answer; pass `run_in_background: true` when you have independent work to do yourself while the subagent runs (its full result is delivered automatically when it finishes). Do not delegate work you can do in a call or two, and never delegate a task that needs this conversation's history."
+        "Delegate a self-contained task to a subagent running in its own isolated context. Include all required context and expected deliverables in `prompt`."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","properties":{"description":{"type":"string","description":"Short active-voice description of the delegated task, 3-5 words."},"prompt":{"type":"string","description":"The complete, self-contained task. It does not share this conversation's context, so state the goal, the files or area to look at, the constraints, and the exact form of answer you need."},"name":{"type":"string","description":"Optional short name for this subagent (e.g. 'schema-audit'). Used as the child chat's label."},"run_in_background":{"type":"boolean","description":"Optional (default false). Set true to launch the subagent asynchronously and return immediately so you can keep working in parallel while it runs; its full result will be delivered automatically when it finishes. Leave false when you need the answer before your next step."},"isolation":{"type":"string","enum":["shared","worktree"],"description":"Optional workspace mode. Omit or 'shared' for read-only exploration; pass 'worktree' to run the subagent in an isolated git worktree so parallel edits cannot collide with the main working tree."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional. Seconds to wait before this call is abandoned. Use it when the work is legitimately slow (a build, a test suite, a child finishing)."},"max_turns":{"type":"integer","minimum":1,"description":"Optional hard cap on the child's turns. Omit for no cap: a child is bounded by its timeout and by stuck-loop detection, not by length. Do not set this unless an external budget requires it."}},"required":["description","prompt"]})

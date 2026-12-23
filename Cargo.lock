@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "ajelix-cli"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "ajelix-agent",
  "ajelix-code",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "ajelix-code"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "ajelix-agent",
  "async-trait",

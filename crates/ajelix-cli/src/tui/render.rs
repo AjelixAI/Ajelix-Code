@@ -285,16 +285,24 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 
     let used_left: usize = left_spans.iter().map(Span::width).sum();
     let avail_extra = (cols[0].width as usize).saturating_sub(used_left + 4);
-    if app.is_running && avail_extra >= 12 {
-        let elapsed = app
-            .run_started_at
-            .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f32()))
-            .unwrap_or_default();
+    if (app.is_running || app.is_compacting) && avail_extra >= 12 {
+        let elapsed = if app.is_compacting {
+            app.compact_started_at
+                .or(app.run_started_at)
+                .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f32()))
+                .unwrap_or_default()
+        } else {
+            app.run_started_at
+                .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f32()))
+                .unwrap_or_default()
+        };
         let active_tool = app.items.iter().rev().find_map(|it| match it {
             TranscriptItem::Tool { name, running: true, .. } => Some(compact_tool_name(name)),
             _ => None,
         });
-        let phase_label = if let Some(t) = active_tool {
+        let phase_label = if app.is_compacting {
+            "Compacting context".to_string()
+        } else if let Some(t) = active_tool {
             format!("Running {t}")
         } else if !app.pending_content.is_empty() {
             "Writing".to_string()
@@ -311,6 +319,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         }
         left_spans.push(Span::styled(elapsed, Style::default().fg(DIM).bg(CODE_BG)));
     } else if !app.is_running
+        && !app.is_compacting
         && avail_extra >= 14
         && !app.chat.topic.trim().is_empty()
         && app.chat.topic != "New chat"
@@ -365,7 +374,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(gradient_rule_line(
             area.width as usize,
             app.shader_phase,
-            app.is_running,
+            app.is_running || app.is_compacting,
         )),
         rule_area,
     );
@@ -376,7 +385,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         height: area.height.saturating_sub(1),
     };
 
-    if app.items.is_empty() {
+    if app.items.is_empty() && !app.is_compacting {
         app.last_max_scroll.set(0);
         draw_welcome(f, app, inner);
         return;
@@ -673,16 +682,34 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    if app.is_running && app.pending_approval.is_none() && app.pending_question.is_none() {
-        let elapsed = app
-            .run_started_at
-            .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f32()))
-            .unwrap_or_default();
+    if (app.is_running || app.is_compacting)
+        && app.pending_approval.is_none()
+        && app.pending_question.is_none()
+    {
+        let elapsed = if app.is_compacting {
+            app.compact_started_at
+                .or(app.run_started_at)
+                .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f32()))
+                .unwrap_or_default()
+        } else {
+            app.run_started_at
+                .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f32()))
+                .unwrap_or_default()
+        };
         let active_tool = app.items.iter().rev().find_map(|it| match it {
             TranscriptItem::Tool { name, running: true, .. } => Some(compact_tool_name(name)),
             _ => None,
         });
-        let phase = if let Some(tool) = active_tool {
+        let phase = if app.is_compacting {
+            if app.compact_before_tokens > 0 {
+                format!(
+                    "Compacting context ({} tokens)",
+                    super::format_token_count(app.compact_before_tokens)
+                )
+            } else {
+                "Compacting context".to_string()
+            }
+        } else if let Some(tool) = active_tool {
             format!("Running {tool}")
         } else if !app.pending_content.is_empty() {
             "Writing".to_string()
@@ -1944,7 +1971,7 @@ fn draw_approval(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
-    let border_color = if app.is_running {
+    let border_color = if app.is_running || app.is_compacting {
         breathing_border_color(app.shader_phase)
     } else if app.mode == "plan" {
         WARN
@@ -1995,7 +2022,11 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Length(3), Constraint::Min(1)])
         .split(inner);
 
-    let chevron_color = if app.is_running { MUTED } else { BRAND_SOFT };
+    let chevron_color = if app.is_running || app.is_compacting {
+        MUTED
+    } else {
+        BRAND_SOFT
+    };
     f.render_widget(
         Paragraph::new(Span::styled(
             " › ",
@@ -2018,7 +2049,9 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
     let scroll_y = cursor_row.saturating_sub(visible_h.saturating_sub(1));
 
     if app.input.is_empty() {
-        let placeholder = if app.is_running {
+        let placeholder = if app.is_compacting && !app.is_running {
+            "Compacting context…"
+        } else if app.is_running {
             "Add a follow-up…"
         } else {
             "Ask anything…"

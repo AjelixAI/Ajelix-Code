@@ -144,7 +144,15 @@ impl AgentLoop {
                 }
 
                 if state.iteration > 0 {
-                    if context
+                    let early_steered = context.drain_steering();
+                    if !early_steered.is_empty() {
+                        if let Some(stop) = &context.steering {
+                            stop.clear();
+                        }
+                        for steering in early_steered {
+                            message_list.push(AgentMessage::user(steering));
+                        }
+                    } else if context
                         .steering
                         .as_ref()
                         .is_some_and(|stop| stop.is_requested())
@@ -164,9 +172,17 @@ impl AgentLoop {
                             defaults::memory::COMPACTION_TRIGGER_MIN_PERCENT,
                             defaults::memory::COMPACTION_TRIGGER_MAX_PERCENT,
                         );
-                        let approx_tokens = estimate_messages_tokens(&message_list);
-                        if approx_tokens > (context.max_context_tokens * trigger_pct) / 100 {
-                            if compact_mid_loop_checkpoint(
+                        let approx_tokens = estimate_messages_tokens(&message_list) as u64;
+                        if approx_tokens as usize > (context.max_context_tokens * trigger_pct) / 100 {
+                            yield AgentResponseUpdate::checkpoint_phase(
+                                &agent_id,
+                                "start",
+                                "Compacting context…",
+                                approx_tokens,
+                                None,
+                                None,
+                            );
+                            let did_compact = if compact_mid_loop_checkpoint(
                                 &mut message_list,
                                 this.provider.as_ref(),
                                 &context,
@@ -175,9 +191,22 @@ impl AgentLoop {
                             .await
                             {
                                 last_compacted_iteration = Some(state.iteration);
+                                true
                             } else if prune_messages_for_overflow(&mut message_list, 0) {
                                 last_compacted_iteration = Some(state.iteration);
-                            }
+                                true
+                            } else {
+                                false
+                            };
+                            let after_tokens = estimate_messages_tokens(&message_list) as u64;
+                            yield AgentResponseUpdate::checkpoint_phase(
+                                &agent_id,
+                                "done",
+                                "Context compacted.",
+                                approx_tokens,
+                                Some(after_tokens),
+                                Some(did_compact),
+                            );
                         }
                     }
                     state.reset();
@@ -348,6 +377,21 @@ impl AgentLoop {
                 }
 
                 state.finalize_tool_calls();
+                let truncated_check = matches!(
+                    state.finish_reason.as_deref(),
+                    Some("length" | "max_tokens")
+                );
+                if state.tool_calls.is_empty()
+                    && !truncated_check
+                    && state.content.contains("</tool_call>")
+                {
+                    if let Some((cleaned_content, recovered)) =
+                        recover_inline_xml_tool_calls(&state.content, &this.tools)
+                    {
+                        state.content = cleaned_content;
+                        state.tool_calls = recovered;
+                    }
+                }
                 let iter_prompt_tokens = state.iteration_prompt_tokens;
                 let iter_completion_tokens = state.iteration_completion_tokens;
                 let iter_cached_tokens = state.iteration_cached_tokens;
@@ -579,8 +623,17 @@ impl AgentLoop {
                                     state.consecutive_error_turns = 0;
                                 }
                             }
+                            // STEERING: a message queued for THIS run is appended
+                            // to the live conversation as a user turn, clearing any
+                            // `SteeringStop` flag so the loop continues and answers it.
+                            let steered = context.drain_steering();
+                            if !steered.is_empty() {
+                                if let Some(stop) = &context.steering {
+                                    stop.clear();
+                                }
+                            }
                             yield AgentResponseUpdate::tool_calls_end(&agent_id, None);
-                            yield AgentResponseUpdate::turn_complete_with_usage(
+                            let mut turn_update = AgentResponseUpdate::turn_complete_with_usage(
                                 &agent_id,
                                 state.iteration,
                                 iter_prompt_tokens,
@@ -588,13 +641,14 @@ impl AgentLoop {
                                 iter_cached_tokens,
                                 iter_cost,
                             );
-
-                            // STEERING: a message queued for THIS run is appended
-                            // to the live conversation as a user turn, which is
-                            // the only place the model will actually read and
-                            // answer it. Appending to the caller's collected
-                            // output would look like the child had spoken.
-                            for steering in context.drain_steering() {
+                            if !steered.is_empty() {
+                                turn_update
+                                    .metadata
+                                    .get_or_insert_with(Metadata::new)
+                                    .insert("steeredMessages".into(), serde_json::json!(steered));
+                            }
+                            yield turn_update;
+                            for steering in steered {
                                 message_list.push(AgentMessage::user(steering));
                             }
 
@@ -632,16 +686,76 @@ impl AgentLoop {
                         }
                     }
                 } else if !state.content.is_empty() {
-                    state.status = LoopStatus::Completed;
-                } else if !state.reasoning.is_empty() {
-                    reasoning_only_turns += 1;
-                    if reasoning_only_turns >= MAX_REASONING_ONLY_TURNS {
-                        state.status = LoopStatus::Completed;
-                    } else {
-                        message_list.push(AgentMessage::user(
-                            "[System: You produced internal reasoning without a tool call or visible reply. Emit your next tool call or final answer now.]",
-                        ));
+                    let steered = context.drain_steering();
+                    if !steered.is_empty() {
+                        if let Some(stop) = &context.steering {
+                            stop.clear();
+                        }
+                        let mut assistant = AgentMessage::assistant(state.content.clone());
+                        if !state.reasoning.is_empty() {
+                            assistant.reasoning = Some(state.reasoning.clone());
+                        }
+                        assistant.model = (!context.model.is_empty()).then(|| context.model.clone());
+                        message_list.push(assistant);
+                        let mut turn_update = AgentResponseUpdate::turn_complete_with_usage(
+                            &agent_id,
+                            state.iteration,
+                            iter_prompt_tokens,
+                            iter_completion_tokens,
+                            iter_cached_tokens,
+                            iter_cost,
+                        );
+                        turn_update
+                            .metadata
+                            .get_or_insert_with(Metadata::new)
+                            .insert("steeredMessages".into(), serde_json::json!(steered));
+                        yield turn_update;
+                        for s in steered {
+                            message_list.push(AgentMessage::user(s));
+                        }
                         state.status = LoopStatus::Continue;
+                    } else {
+                        state.status = LoopStatus::Completed;
+                    }
+                } else if !state.reasoning.is_empty() {
+                    let steered = context.drain_steering();
+                    if !steered.is_empty() {
+                        if let Some(stop) = &context.steering {
+                            stop.clear();
+                        }
+                        let mut assistant = AgentMessage::assistant(String::new());
+                        assistant.content = None;
+                        assistant.reasoning = Some(state.reasoning.clone());
+                        assistant.model = (!context.model.is_empty()).then(|| context.model.clone());
+                        message_list.push(assistant);
+                        let mut turn_update = AgentResponseUpdate::turn_complete_with_usage(
+                            &agent_id,
+                            state.iteration,
+                            iter_prompt_tokens,
+                            iter_completion_tokens,
+                            iter_cached_tokens,
+                            iter_cost,
+                        );
+                        turn_update
+                            .metadata
+                            .get_or_insert_with(Metadata::new)
+                            .insert("steeredMessages".into(), serde_json::json!(steered));
+                        yield turn_update;
+                        for s in steered {
+                            message_list.push(AgentMessage::user(s));
+                        }
+                        reasoning_only_turns = 0;
+                        state.status = LoopStatus::Continue;
+                    } else {
+                        reasoning_only_turns += 1;
+                        if reasoning_only_turns >= MAX_REASONING_ONLY_TURNS {
+                            state.status = LoopStatus::Completed;
+                        } else {
+                            message_list.push(AgentMessage::user(
+                                "[System: You produced internal reasoning without a tool call or visible reply. Emit your next tool call or final answer now.]",
+                            ));
+                            state.status = LoopStatus::Continue;
+                        }
                     }
                 } else {
                     state.empty_response_count += 1;
@@ -1571,4 +1685,207 @@ mod resilience_recovery_tests {
             "expected pre-break warning on strike 2, got: {second_tool_msg}"
         );
     }
+
+    #[test]
+    fn recovers_tagged_and_headless_qwen_xml_tool_calls_only_for_registered_tools() {
+        use crate::tools::{AgentTool, ToolExecutionContext, ToolResult};
+        use async_trait::async_trait;
+        use serde_json::{json, Value};
+
+        struct DummyGlob;
+        #[async_trait]
+        impl AgentTool for DummyGlob {
+            fn name(&self) -> &str {
+                "glob"
+            }
+            fn description(&self) -> &str {
+                "glob files"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({"type": "object"})
+            }
+            async fn execute(
+                &self,
+                _args: Value,
+                _ctx: ToolExecutionContext,
+                _cancel: CancellationToken,
+            ) -> crate::Result<ToolResult> {
+                Ok(ToolResult::success("ok"))
+            }
+        }
+
+        let reg = ToolRegistry::new();
+        reg.register(Arc::new(DummyGlob));
+
+        // Exact headless payload emitted by Qwen3/Prelude-9B when `<tool_call>` opening tag is omitted:
+        let raw = "\n{\"name\": \"glob\", \"arguments\": {\"pattern\": \"**\"}}\n</tool_call>";
+        let (cleaned, calls) =
+            recover_inline_xml_tool_calls(raw, &reg).expect("should recover registered glob call");
+        assert_eq!(cleaned, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "glob");
+        assert_eq!(calls[0].function.arguments, "{\"pattern\":\"**\"}");
+
+        // Full `<tool_call>...</tool_call>` with leading prose preserved:
+        let raw2 = "Checking files:\n<tool_call>\n{\"name\": \"glob\", \"arguments\": {\"pattern\": \"src/**/*.rs\"}}\n</tool_call>";
+        let (cleaned2, calls2) =
+            recover_inline_xml_tool_calls(raw2, &reg).expect("should recover tagged glob call");
+        assert_eq!(cleaned2, "Checking files:");
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].function.name, "glob");
+
+        // Unregistered tool name must NOT be fabricated:
+        let raw_bad = "{\"name\": \"not_a_tool\", \"arguments\": {}}\n</tool_call>";
+        assert!(recover_inline_xml_tool_calls(raw_bad, &reg).is_none());
+    }
+
+    #[tokio::test]
+    async fn steering_mid_run_delivers_followup_and_continues_instead_of_stopping() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let call_1 = AgentToolCall::new("c1", 0, "missing_tool", "{\"step\":1}");
+        let provider = Arc::new(ScriptedProvider {
+            turns: Mutex::new(vec![
+                Ok(vec![ProviderResponseChunk {
+                    tool_calls: Some(vec![call_1]),
+                    finish_reason: Some("tool_calls".into()),
+                    ..ProviderResponseChunk::default()
+                }]),
+                Ok(vec![ProviderResponseChunk {
+                    content: Some("Pivoted to steered instruction.".into()),
+                    finish_reason: Some("stop".into()),
+                    ..ProviderResponseChunk::default()
+                }]),
+            ]),
+            seen_messages: seen.clone(),
+        });
+
+        let registry = ToolRegistry::new();
+        let executor = Arc::new(ToolExecutor::new(registry.clone()));
+        let agent_loop = AgentLoop::new(provider, registry, executor);
+
+        let stop_flag = Arc::new(crate::steering::SteeringStop::new());
+        // Even if SteeringStop was raised while the user began typing, a queued
+        // SteeringQueue message must clear the stop flag and continue the run!
+        stop_flag.request();
+        let queue = crate::injection::SteeringQueue::new();
+        queue.push("Actually inspect auth.rs instead");
+
+        let mut ctx = AgentRunContext {
+            model: "test-model".into(),
+            steering: Some(stop_flag.clone()),
+            ..AgentRunContext::default()
+        };
+        ctx.state
+            .set(crate::injection::STEERING_QUEUE_KEY, queue.clone());
+
+        let resp = agent_loop
+            .execute(
+                vec![AgentMessage::user("start task")],
+                ctx,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(resp.content, "Pivoted to steered instruction.");
+        assert!(!stop_flag.is_requested(), "SteeringStop must be cleared when steering is delivered");
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "must execute second turn for steered prompt");
+        assert!(
+            recorded[1].iter().any(|m| m.role == "user" && m.text() == "Actually inspect auth.rs instead"),
+            "second LLM call must include the steered user message"
+        );
+        assert!(
+            resp.messages.iter().any(|m| m.role == "user" && m.text() == "Actually inspect auth.rs instead"),
+            "RunCollector must retain the steered user message for persistence"
+        );
+    }
+}
+
+/// Recovers `<tool_call>{...}</tool_call>` (or Qwen3/Hermes headless `{...}\n</tool_call>`
+/// where the opening `<tool_call>` tag was swallowed after `</think>`) when the upstream
+/// SSE parser delivered the block as plain `content` instead of `tool_calls`.
+/// Only accepts calls whose `name` is registered in `tools`.
+fn recover_inline_xml_tool_calls(
+    content: &str,
+    tools: &ToolRegistry,
+) -> Option<(String, Vec<AgentToolCall>)> {
+    const CLOSE: &str = "</tool_call>";
+    const OPEN: &str = "<tool_call>";
+
+    let mut remaining = content.to_owned();
+    let mut recovered = Vec::new();
+    let mut search_from = 0usize;
+
+    while let Some(rel_close) = remaining[search_from..].find(CLOSE) {
+        let close_idx = search_from + rel_close;
+        let close_end = close_idx + CLOSE.len();
+        let before = &remaining[..close_idx];
+
+        let candidate_range = if let Some(open_idx) = before.rfind(OPEN) {
+            let json_slice = before[open_idx + OPEN.len()..].trim();
+            parse_recovered_tool_json(json_slice, tools).map(|(name, args)| (open_idx, close_end, name, args))
+        } else {
+            find_trailing_json_object(before)
+                .and_then(|(json_start, json_slice)| {
+                    parse_recovered_tool_json(json_slice, tools)
+                        .map(|(name, args)| (json_start, close_end, name, args))
+                })
+        };
+
+        if let Some((start_idx, end_idx, name, args)) = candidate_range {
+            let idx = recovered.len();
+            let id = format!("recovered-tool-{}-{idx}", uuid::Uuid::new_v4().simple());
+            recovered.push(AgentToolCall::new(id, idx, name, args));
+            remaining.replace_range(start_idx..end_idx, "");
+            search_from = start_idx.min(remaining.len());
+        } else {
+            search_from = close_end;
+        }
+    }
+
+    if recovered.is_empty() {
+        None
+    } else {
+        Some((remaining.trim().to_owned(), recovered))
+    }
+}
+
+fn find_trailing_json_object(before_close: &str) -> Option<(usize, &str)> {
+    let trimmed = before_close.trim_end();
+    if !trimmed.ends_with('}') {
+        return None;
+    }
+    let end = trimmed.len();
+    for (idx, ch) in trimmed.char_indices().rev() {
+        if ch == '{' {
+            let candidate = &trimmed[idx..end];
+            if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
+                return Some((idx, candidate));
+            }
+        }
+    }
+    None
+}
+
+fn parse_recovered_tool_json(raw: &str, tools: &ToolRegistry) -> Option<(String, String)> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = val.as_object()?;
+    let name = obj.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let tool = tools.try_get(name)?;
+    let args_str = match obj.get("arguments") {
+        None | Some(serde_json::Value::Null) => "{}".to_owned(),
+        Some(serde_json::Value::Object(map)) => serde_json::to_string(map).ok()?,
+        Some(serde_json::Value::String(s)) => {
+            let parsed: serde_json::Value = serde_json::from_str(s).ok()?;
+            if !parsed.is_object() {
+                return None;
+            }
+            serde_json::to_string(&parsed).ok()?
+        }
+        _ => return None,
+    };
+    Some((tool.name().to_owned(), args_str))
 }

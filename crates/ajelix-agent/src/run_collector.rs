@@ -105,7 +105,42 @@ impl RunCollector {
                     });
                 }
             }
-            UpdateType::TurnComplete => self.flush_turn(None),
+            UpdateType::TurnComplete => {
+                let steered: Vec<String> = update
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("steeredMessages"))
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if self.pending_calls.is_empty() && !steered.is_empty() {
+                    if !self.current_content.is_empty() || !self.current_reasoning.is_empty() {
+                        let mut assistant = AgentMessage::assistant(self.current_content.clone());
+                        if self.current_content.is_empty() {
+                            assistant.content = None;
+                        }
+                        assistant.reasoning = (!self.current_reasoning.is_empty())
+                            .then(|| self.current_reasoning.clone());
+                        assistant.model = nonempty(&self.model);
+                        self.messages.push(assistant);
+                    }
+                    self.current_content.clear();
+                    self.current_reasoning.clear();
+                } else {
+                    self.flush_turn(None);
+                }
+                if !steered.is_empty() {
+                    self.fallback_content.clear();
+                    self.fallback_reasoning.clear();
+                    for text in steered {
+                        self.messages.push(AgentMessage::user(text));
+                    }
+                }
+            }
             UpdateType::MessageComplete => {
                 self.message_complete = Some((update.content.clone(), update.reasoning.clone()));
             }

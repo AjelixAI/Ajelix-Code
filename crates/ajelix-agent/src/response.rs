@@ -320,6 +320,30 @@ impl AgentResponseUpdate {
         )]));
         update
     }
+
+    pub fn checkpoint_phase(
+        id: &str,
+        phase: &str,
+        content: impl Into<String>,
+        before_tokens: u64,
+        after_tokens: Option<u64>,
+        compacted: Option<bool>,
+    ) -> Self {
+        let mut update = Self::new(id, UpdateType::Checkpoint);
+        update.content = Some(content.into());
+        let mut meta = Metadata::from([
+            ("phase".into(), serde_json::json!(phase)),
+            ("beforeTokens".into(), serde_json::json!(before_tokens)),
+        ]);
+        if let Some(after) = after_tokens {
+            meta.insert("afterTokens".into(), serde_json::json!(after));
+        }
+        if let Some(c) = compacted {
+            meta.insert("compacted".into(), serde_json::json!(c));
+        }
+        update.metadata = Some(meta);
+        update
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

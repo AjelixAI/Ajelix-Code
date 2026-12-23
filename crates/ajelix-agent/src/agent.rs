@@ -157,6 +157,7 @@ impl Agent {
         input: Vec<AgentMessage>,
         mut context: AgentRunContext,
         cancellation: CancellationToken,
+        progress_tx: Option<&mpsc::UnboundedSender<AgentResponseUpdate>>,
     ) -> Result<Vec<AgentMessage>> {
         let mut messages = input;
         if !messages.iter().any(|message| message.role == "system") {
@@ -208,6 +209,16 @@ impl Agent {
         let token_count = self.tokenizer.count_messages(&envelope.messages) as u64;
         if token_count >= compaction_trigger_tokens_at(input_budget, context.auto_compaction_percent) {
             if let Some(compactor) = &self.compactor {
+                if let Some(tx) = progress_tx {
+                    let _ = tx.send(AgentResponseUpdate::checkpoint_phase(
+                        &self.id,
+                        "start",
+                        "Compacting context…",
+                        token_count,
+                        None,
+                        None,
+                    ));
+                }
                 let mut compactable = envelope.messages.clone();
                 let work = compactor.compact_if_needed(
                     &mut compactable,
@@ -216,6 +227,7 @@ impl Agent {
                     &context,
                     cancellation.clone(),
                 );
+                let mut did_compact = false;
                 match tokio::time::timeout(
                     std::time::Duration::from_millis(defaults::memory::COMPACTION_TIMEOUT_MS),
                     work,
@@ -223,9 +235,25 @@ impl Agent {
                 .await
                 {
                     Ok(Ok(result)) if result.was_compacted => {
-                        envelope.messages = result.compacted_messages
+                        envelope.messages = result.compacted_messages;
+                        did_compact = true;
                     }
                     _ => { /* proceed uncompacted and retry next turn */ }
+                }
+                if let Some(tx) = progress_tx {
+                    let after_tokens = if did_compact {
+                        self.tokenizer.count_messages(&envelope.messages) as u64
+                    } else {
+                        token_count
+                    };
+                    let _ = tx.send(AgentResponseUpdate::checkpoint_phase(
+                        &self.id,
+                        "done",
+                        "Context compacted.",
+                        token_count,
+                        Some(after_tokens),
+                        Some(did_compact),
+                    ));
                 }
             }
         }
@@ -339,6 +367,7 @@ impl AgentRunner for Agent {
                                             ctx.messages.clone(),
                                             ctx.run_context.clone(),
                                             token.clone(),
+                                            None,
                                         )
                                         .await?;
                                     let response = this
@@ -408,7 +437,7 @@ impl AgentRunner for Agent {
                                     let sender = sender.clone();
                                     let terminal_sent = terminal_sent.clone();
                                     Box::pin(async move {
-                                        let prepared = this.prepare_messages(ctx.messages.clone(), ctx.run_context.clone(), token.clone()).await?;
+                                        let prepared = this.prepare_messages(ctx.messages.clone(), ctx.run_context.clone(), token.clone(), Some(&sender)).await?;
                                         let mut stream = this.agent_loop.execute_streaming(prepared, ctx.run_context.clone(), token.clone());
                                         while let Some(update) = stream.next().await {
                                             if update.kind == crate::response::UpdateType::LoopComplete {

@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ajelix_desktop_lib::auth::{Account, ModelSummary};
-use ajelix_desktop_lib::engine_host::{EngineStreamEvent, SendMessageRequest, ToolResultRequest};
+use ajelix_desktop_lib::engine_host::{
+    CompactChatOutcome, EngineStreamEvent, SendMessageRequest, ToolResultRequest,
+};
 use ajelix_desktop_lib::error::Result;
 use ajelix_desktop_lib::hooks::{
     is_workspace_hooks_trusted, set_workspace_hooks_trusted, HookRule, HooksConfig,
@@ -19,9 +21,10 @@ use ajelix_desktop_lib::plugins::{CatalogPlugin, InstalledPlugin};
 use ajelix_desktop_lib::provider_config::{ProviderView, UpsertProviderRequest};
 use ajelix_desktop_lib::secrets::{KeyringSecrets, SecretStore};
 use crossterm::cursor::SetCursorStyle;
+#[cfg(unix)]
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode, KeyEvent,
-    KeyEventKind, KeyModifiers, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
@@ -329,6 +332,11 @@ pub struct App {
 
     pub is_running: bool,
     pub run_started_at: Option<Instant>,
+    pub is_compacting: bool,
+    pub compact_started_at: Option<Instant>,
+    pub compact_before_tokens: u64,
+    pub compact_tx:
+        Option<mpsc::UnboundedSender<std::result::Result<CompactChatOutcome, String>>>,
     pub turn_tool_count: usize,
     pub turn_added: u64,
     pub turn_removed: u64,
@@ -887,12 +895,48 @@ impl App {
                         self.set_notice("Network hiccup — retrying stream…");
                     }
                     "checkpoint" => {
-                        self.drain_smooth_stream(true);
-                        self.context_tokens = 0;
-                        self.items.push(TranscriptItem::System {
-                            text: "Context summarized.".to_string(),
-                            is_error: false,
-                        });
+                        let phase = data
+                            .pointer("/metadata/phase")
+                            .and_then(Value::as_str)
+                            .unwrap_or("done");
+                        if phase == "start" {
+                            self.is_compacting = true;
+                            self.compact_started_at = Some(Instant::now());
+                            self.compact_before_tokens = data
+                                .pointer("/metadata/beforeTokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(self.context_tokens);
+                            self.set_notice("Compacting context…");
+                        } else {
+                            let elapsed = self
+                                .compact_started_at
+                                .map(|t| t.elapsed().as_secs_f32());
+                            self.is_compacting = false;
+                            self.compact_started_at = None;
+                            let compacted = data
+                                .pointer("/metadata/compacted")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            let before = data
+                                .pointer("/metadata/beforeTokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(self.compact_before_tokens);
+                            let after = data
+                                .pointer("/metadata/afterTokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            if compacted {
+                                self.drain_smooth_stream(true);
+                                self.context_tokens = after;
+                                let (line, notice) =
+                                    format_compaction_summary(0, before, after, elapsed);
+                                self.items.push(TranscriptItem::System {
+                                    text: line,
+                                    is_error: false,
+                                });
+                                self.set_notice(notice);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -905,6 +949,8 @@ impl App {
                     .unwrap_or(0.0);
                 self.is_running = false;
                 self.run_started_at = None;
+                self.is_compacting = false;
+                self.compact_started_at = None;
                 self.pending_approval = None;
                 self.pending_question = None;
                 if done.state == RunState::Failed {
@@ -1015,6 +1061,10 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         history_idx: None,
         is_running: false,
         run_started_at: None,
+        is_compacting: false,
+        compact_started_at: None,
+        compact_before_tokens: 0,
+        compact_tx: None,
         turn_tool_count: 0,
         turn_added: 0,
         turn_removed: 0,
@@ -1054,28 +1104,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     unix_input::spawn_unix_input_thread(term_tx, input_stop.clone(), input_paused.clone());
 
     #[cfg(not(unix))]
-    {
-        let input_stop_thread = input_stop.clone();
-        let input_paused_thread = input_paused.clone();
-        std::thread::spawn(move || {
-            while !input_stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
-                if input_paused_thread.load(std::sync::atomic::Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(30));
-                    continue;
-                }
-                if crossterm::event::poll(Duration::from_millis(50)).unwrap_or(false) {
-                    if input_paused_thread.load(std::sync::atomic::Ordering::Acquire) {
-                        continue;
-                    }
-                    if let Ok(ev) = crossterm::event::read() {
-                        if term_tx.send(ev).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-    }
+    spawn_windows_input_thread(term_tx, input_stop.clone(), input_paused.clone());
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -1090,17 +1119,30 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     enable_raw_mode()?;
     let hold_flush = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut stdout = AtomicFrameStdout::new(io::stdout(), hold_flush.clone());
-    // Enable Alternate Screen + Bracketed Paste + DEC Alternate Scroll (`?1007h`)
-    // + xterm/MobaXterm `modifyOtherKeys=1` (`>4;1m`) + Kitty/CSI-u (`>1u`) so
-    // `Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`, multiline paste, mouse wheel,
-    // and native mouse text selection all work out-of-the-box locally & over SSH.
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        SetCursorStyle::SteadyBar
-    )?;
-    stdout.write_all(b"\x1b[?1007h\x1b[>4;1m\x1b[>1u")?;
+    #[cfg(unix)]
+    {
+        // Unix / SSH: `UnixInputParser` decodes Bracketed Paste (`?2004h`),
+        // DEC Alternate Scroll (`?1007h`), xterm `modifyOtherKeys=1` (`>4;1m`),
+        // and Kitty `CSI u` (`>1u`) directly from raw TTY bytes.
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            SetCursorStyle::SteadyBar
+        )?;
+        stdout.write_all(b"\x1b[?1007h\x1b[>4;1m\x1b[>1u")?;
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows: `crossterm` reads Win32 `ReadConsoleInputW` (`KEY_EVENT_RECORD`),
+        // which already delivers native `Esc`, `Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`,
+        // and modifiers without ANSI input protocols — whereas enabling `>1u` / `?2004h`
+        // causes Windows Terminal (ConPTY) to inject raw `[27;129u` / `[200~` sequences
+        // as literal typed characters. Reset those modes on startup to heal any polluted
+        // tab, while enabling DEC Alternate Scroll (`?1007h`) for mouse-wheel scrolling.
+        execute!(stdout, EnterAlternateScreen, SetCursorStyle::SteadyBar)?;
+        stdout.write_all(b"\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?1007h")?;
+    }
     stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -1110,6 +1152,9 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     let (engine_tx, mut engine_rx) = mpsc::unbounded_channel::<EngineStreamEvent>();
     let (device_tx, mut device_rx) =
         mpsc::unbounded_channel::<std::result::Result<Account, String>>();
+    let (compact_tx, mut compact_rx) =
+        mpsc::unbounded_channel::<std::result::Result<CompactChatOutcome, String>>();
+    app.compact_tx = Some(compact_tx);
     let (update_tx, mut update_rx) = mpsc::unbounded_channel::<String>();
     let (billing_tx, mut billing_rx) = mpsc::unbounded_channel::<String>();
     let (topic_tx, mut topic_rx) = mpsc::unbounded_channel::<ChatSummary>();
@@ -1131,30 +1176,58 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
             while term_rx.try_recv().is_ok() {}
 
             let _ = disable_raw_mode();
-            let _ = terminal
-                .backend_mut()
-                .write_all(b"\x1b[<u\x1b[>4;0m\x1b[?1007l");
-            let _ = execute!(
-                terminal.backend_mut(),
-                DisableBracketedPaste,
-                SetCursorStyle::DefaultUserShape,
-                LeaveAlternateScreen
-            );
+            #[cfg(unix)]
+            {
+                let _ = terminal
+                    .backend_mut()
+                    .write_all(b"\x1b[<u\x1b[>4;0m\x1b[?1007l");
+                let _ = execute!(
+                    terminal.backend_mut(),
+                    DisableBracketedPaste,
+                    SetCursorStyle::DefaultUserShape,
+                    LeaveAlternateScreen
+                );
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = terminal
+                    .backend_mut()
+                    .write_all(b"\x1b[<u\x1b[>4;0m\x1b[?1007l\x1b[?2004l");
+                let _ = execute!(
+                    terminal.backend_mut(),
+                    SetCursorStyle::DefaultUserShape,
+                    LeaveAlternateScreen
+                );
+            }
             let _ = terminal.show_cursor();
             let _ = terminal.backend_mut().flush();
 
             let edited = edit_in_external_editor(&app.input);
 
             let _ = enable_raw_mode();
-            let _ = execute!(
-                terminal.backend_mut(),
-                EnterAlternateScreen,
-                EnableBracketedPaste,
-                SetCursorStyle::SteadyBar
-            );
-            let _ = terminal
-                .backend_mut()
-                .write_all(b"\x1b[?1007h\x1b[>4;1m\x1b[>1u");
+            #[cfg(unix)]
+            {
+                let _ = execute!(
+                    terminal.backend_mut(),
+                    EnterAlternateScreen,
+                    EnableBracketedPaste,
+                    SetCursorStyle::SteadyBar
+                );
+                let _ = terminal
+                    .backend_mut()
+                    .write_all(b"\x1b[?1007h\x1b[>4;1m\x1b[>1u");
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = execute!(
+                    terminal.backend_mut(),
+                    EnterAlternateScreen,
+                    SetCursorStyle::SteadyBar
+                );
+                let _ = terminal
+                    .backend_mut()
+                    .write_all(b"\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?1007h");
+            }
             let _ = terminal.backend_mut().flush();
             let _ = terminal.clear();
             let _ = terminal.hide_cursor();
@@ -1272,6 +1345,51 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
                     needs_draw = true;
                 }
             }
+            Some(compact_res) = compact_rx.recv() => {
+                let elapsed = app
+                    .compact_started_at
+                    .map(|t| t.elapsed().as_secs_f32());
+                app.is_compacting = false;
+                app.compact_started_at = None;
+                match compact_res {
+                    Ok(out) => {
+                        if out.compacted {
+                            app.context_tokens = out.after_tokens;
+                            let (line, notice) = format_compaction_summary(
+                                out.messages_compacted,
+                                out.before_tokens,
+                                out.after_tokens,
+                                elapsed,
+                            );
+                            app.items.push(TranscriptItem::System {
+                                text: line,
+                                is_error: false,
+                            });
+                            app.set_notice(notice);
+                        } else {
+                            if out.after_tokens > 0 {
+                                app.context_tokens = out.after_tokens;
+                            }
+                            let msg = out
+                                .reason
+                                .unwrap_or_else(|| "Context is already compact.".to_string());
+                            app.items.push(TranscriptItem::System {
+                                text: msg,
+                                is_error: false,
+                            });
+                            app.set_notice("Already compact");
+                        }
+                    }
+                    Err(e) => {
+                        app.items.push(TranscriptItem::System {
+                            text: format!("Compaction failed: {e}"),
+                            is_error: true,
+                        });
+                        app.set_notice("Compaction failed");
+                    }
+                }
+                needs_draw = true;
+            }
             Some(new_ver) = update_rx.recv() => {
                 app.update_available = Some(new_ver);
                 needs_draw = true;
@@ -1280,12 +1398,15 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
                 if app.drain_smooth_stream(false) {
                     needs_draw = true;
                 }
-                if app.is_running && last_spinner_at.elapsed() >= Duration::from_millis(42) {
+                if (app.is_running || app.is_compacting)
+                    && last_spinner_at.elapsed() >= Duration::from_millis(42)
+                {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
                     app.shader_phase = (app.shader_phase + 0.17) % (std::f32::consts::TAU * 8.0);
                     last_spinner_at = Instant::now();
                     needs_draw = true;
                 } else if !app.is_running
+                    && !app.is_compacting
                     && app.items.is_empty()
                     && matches!(app.overlay, Overlay::None)
                     && last_spinner_at.elapsed() >= Duration::from_millis(62)
@@ -1312,18 +1433,128 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     }
 
     disable_raw_mode()?;
-    let _ = terminal
-        .backend_mut()
-        .write_all(b"\x1b[<u\x1b[>4;0m\x1b[?1007l");
-    execute!(
-        terminal.backend_mut(),
-        DisableBracketedPaste,
-        SetCursorStyle::DefaultUserShape,
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    )?;
+    #[cfg(unix)]
+    {
+        let _ = terminal
+            .backend_mut()
+            .write_all(b"\x1b[<u\x1b[>4;0m\x1b[?1007l");
+        execute!(
+            terminal.backend_mut(),
+            DisableBracketedPaste,
+            SetCursorStyle::DefaultUserShape,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = terminal
+            .backend_mut()
+            .write_all(b"\x1b[<u\x1b[>4;0m\x1b[?1007l\x1b[?2004l");
+        execute!(
+            terminal.backend_mut(),
+            SetCursorStyle::DefaultUserShape,
+            LeaveAlternateScreen
+        )?;
+    }
     terminal.show_cursor()?;
     res
+}
+
+fn windows_pasteable_char(k: &KeyEvent) -> Option<char> {
+    if k.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        return None;
+    }
+    match k.code {
+        KeyCode::Char(c) => Some(c),
+        KeyCode::Enter if !k.modifiers.contains(KeyModifiers::SHIFT) => Some('\n'),
+        KeyCode::Tab => Some('\t'),
+        _ => None,
+    }
+}
+
+fn coalesce_windows_key_burst(burst: Vec<(KeyEvent, char)>) -> Vec<Event> {
+    let has_newline = burst.iter().any(|(_, ch)| *ch == '\n');
+    if (burst.len() >= 2 && has_newline) || burst.len() >= 6 {
+        let pasted: String = burst.into_iter().map(|(_, ch)| ch).collect();
+        vec![Event::Paste(pasted)]
+    } else {
+        burst.into_iter().map(|(k, _)| Event::Key(k)).collect()
+    }
+}
+
+#[cfg(not(unix))]
+fn spawn_windows_input_thread(
+    term_tx: mpsc::UnboundedSender<Event>,
+    input_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    input_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        while !input_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if input_paused.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(30));
+                continue;
+            }
+            if !crossterm::event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                continue;
+            }
+            if input_paused.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            let Ok(ev) = crossterm::event::read() else {
+                continue;
+            };
+            if let Event::Key(k) = &ev {
+                if k.kind == KeyEventKind::Release {
+                    continue;
+                }
+            }
+            if let Event::Key(first_k) = ev {
+                if let Some(first_ch) = windows_pasteable_char(&first_k) {
+                    let mut burst = vec![(first_k, first_ch)];
+                    let mut trailing: Option<Event> = None;
+                    while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+                        let Ok(next_ev) = crossterm::event::read() else {
+                            break;
+                        };
+                        match next_ev {
+                            Event::Key(nk) if nk.kind == KeyEventKind::Release => continue,
+                            Event::Key(nk) => {
+                                if let Some(ch) = windows_pasteable_char(&nk) {
+                                    burst.push((nk, ch));
+                                } else {
+                                    trailing = Some(Event::Key(nk));
+                                    break;
+                                }
+                            }
+                            other => {
+                                trailing = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    for out_ev in coalesce_windows_key_burst(burst) {
+                        if term_tx.send(out_ev).is_err() {
+                            return;
+                        }
+                    }
+                    if let Some(t) = trailing {
+                        if term_tx.send(t).is_err() {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                if term_tx.send(Event::Key(first_k)).is_err() {
+                    break;
+                }
+            } else if term_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// Buffers an entire TUI frame (including `CrosstermBackend`'s intermediate
@@ -1513,7 +1744,7 @@ async fn handle_term_event(
             _ => false,
         },
         Event::Key(key) => {
-            if key.kind != KeyEventKind::Press {
+            if key.kind == KeyEventKind::Release {
                 return false;
             }
             handle_key(rt, app, key, engine_tx, device_tx).await;
@@ -3907,11 +4138,11 @@ async fn submit_input(
     if app.is_running {
         match rt.engine.steer_run(&app.chat.id, &text).await {
             Ok(()) => {
-                app.items.push(TranscriptItem::System {
-                    text: format!("› {text}"),
-                    is_error: false,
-                });
-                app.set_notice("Follow-up sent");
+                app.drain_smooth_stream(true);
+                app.history.push(text.clone());
+                app.items.push(TranscriptItem::User { text });
+                app.scroll_from_bottom = 0;
+                app.set_notice("Steered active run");
             }
             Err(e) => {
                 app.set_notice(format!("Failed: {e}"));
@@ -3920,7 +4151,61 @@ async fn submit_input(
         return;
     }
 
+    if app.is_compacting {
+        app.set_notice("Wait for compaction to finish");
+        return;
+    }
+
     dispatch_user_prompt(rt, app, text, engine_tx).await;
+}
+
+pub(crate) fn format_token_count(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        format!("{tokens}")
+    }
+}
+
+fn format_compaction_summary(
+    messages: usize,
+    before: u64,
+    after: u64,
+    elapsed_secs: Option<f32>,
+) -> (String, String) {
+    let prefix = if messages > 0 {
+        let noun = if messages == 1 { "message" } else { "messages" };
+        format!("Compacted {messages} {noun}")
+    } else {
+        "Compacted context".to_string()
+    };
+    let time_part = elapsed_secs
+        .filter(|s| *s >= 0.1)
+        .map(|s| format!(" in {s:.1}s"))
+        .unwrap_or_default();
+    if before > 0 && after > 0 && after < before {
+        let saved_pct = (((before - after) as f64 / before as f64) * 100.0).round() as u64;
+        let b = format_token_count(before);
+        let a = format_token_count(after);
+        (
+            format!("{prefix} · {b} → {a} tokens (-{saved_pct}%){time_part}."),
+            format!("Compacted {b} → {a} (-{saved_pct}%)"),
+        )
+    } else if before > 0 && after > 0 {
+        let b = format_token_count(before);
+        let a = format_token_count(after);
+        (
+            format!("{prefix} · {b} → {a} tokens{time_part}."),
+            "Context compacted".to_string(),
+        )
+    } else {
+        (
+            format!("{prefix}{time_part}."),
+            "Context compacted".to_string(),
+        )
+    }
 }
 
 async fn dispatch_user_prompt(
@@ -4049,8 +4334,8 @@ async fn execute_slash_command(
         "/worktree" | "/worktrees" => {
             let cwd = std::path::PathBuf::from(&app.project.path);
             if !arg.is_empty() {
-                if app.is_running {
-                    app.set_notice("Stop active run first");
+                if app.is_running || app.is_compacting {
+                    app.set_notice("Wait for active operation to finish");
                     return;
                 }
                 match ensure_git_worktree(&cwd, rt.storage.root(), arg) {
@@ -4081,7 +4366,7 @@ async fn execute_slash_command(
             }
         }
         "/commit" => {
-            if app.is_running {
+            if app.is_running || app.is_compacting {
                 app.set_notice("Wait for current turn to finish");
                 return;
             }
@@ -4093,7 +4378,7 @@ async fn execute_slash_command(
             dispatch_user_prompt(rt, app, prompt, engine_tx).await;
         }
         "/review" => {
-            if app.is_running {
+            if app.is_running || app.is_compacting {
                 app.set_notice("Wait for current turn to finish");
                 return;
             }
@@ -4105,7 +4390,7 @@ async fn execute_slash_command(
             dispatch_user_prompt(rt, app, prompt, engine_tx).await;
         }
         "/fork" => {
-            if app.is_running {
+            if app.is_running || app.is_compacting {
                 app.set_notice("Stop active run first");
                 return;
             }
@@ -4179,7 +4464,7 @@ async fn execute_slash_command(
             }
         }
         "/undo" => {
-            if app.is_running {
+            if app.is_running || app.is_compacting {
                 app.set_notice("Stop active run first");
                 return;
             }
@@ -4228,7 +4513,7 @@ async fn execute_slash_command(
             }
         }
         "/init" => {
-            if app.is_running {
+            if app.is_running || app.is_compacting {
                 app.set_notice("Wait for current turn to finish");
                 return;
             }
@@ -4301,29 +4586,34 @@ async fn execute_slash_command(
                 app.set_notice("Stop active run first");
                 return;
             }
-            app.set_notice("Summarizing…");
-            match rt
-                .engine
-                .compact_chat(&app.chat.id, app.active_model.clone())
-                .await
-            {
-                Ok(out) => {
-                    app.context_tokens = 0;
-                    app.items.push(TranscriptItem::System {
-                        text: format!("Summarized {} message(s).", out.messages_compacted),
-                        is_error: false,
-                    });
-                    app.set_notice("Summarized");
-                }
-                Err(e) => {
-                    app.items.push(TranscriptItem::System {
-                        text: format!("Summarize failed: {e}"),
-                        is_error: true,
-                    });
-                }
+            if app.is_compacting {
+                app.set_notice("Compaction already in progress…");
+                return;
             }
+            let Some(tx) = app.compact_tx.clone() else {
+                return;
+            };
+            app.is_compacting = true;
+            app.compact_started_at = Some(Instant::now());
+            app.compact_before_tokens = app.context_tokens;
+            app.scroll_from_bottom = 0;
+            app.set_notice("Compacting context…");
+            let engine = rt.engine.clone();
+            let chat_id = app.chat.id.clone();
+            let model = app.active_model.clone();
+            tokio::spawn(async move {
+                let res = engine
+                    .compact_chat(&chat_id, model)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
         }
         "/new" => {
+            if app.is_running || app.is_compacting {
+                app.set_notice("Wait for active operation to finish");
+                return;
+            }
             if let Ok(new_chat) = rt
                 .storage
                 .create_chat(&app.project.id, app.active_agent_id.clone())
@@ -5242,5 +5532,59 @@ mod tests {
         assert_eq!(find_cursor_row_col(&spans, 5), Some((0, 5)));
         assert_eq!(find_cursor_row_col(&spans, 8), Some((1, 2)));
         assert_eq!(find_cursor_row_col(&spans, 13), Some((2, 0)));
+    }
+
+    #[test]
+    fn windows_key_burst_coalesces_multiline_and_bulk_pastes_without_delaying_single_keys() {
+        let plain = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Single Enter submits as a real Key event (not Paste)
+        let single_enter = vec![(plain(KeyCode::Enter), '\n')];
+        assert_eq!(
+            coalesce_windows_key_burst(single_enter),
+            vec![Event::Key(plain(KeyCode::Enter))]
+        );
+
+        // Shift+Enter is not pasteable (handled directly as newline shortcut)
+        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(windows_pasteable_char(&shift_enter), None);
+
+        // Esc is never pasteable
+        assert_eq!(windows_pasteable_char(&plain(KeyCode::Esc)), None);
+
+        // Multiline paste burst ("a\nb") -> single Event::Paste("a\nb")
+        let multiline = vec![
+            (plain(KeyCode::Char('a')), 'a'),
+            (plain(KeyCode::Enter), '\n'),
+            (plain(KeyCode::Char('b')), 'b'),
+        ];
+        assert_eq!(
+            coalesce_windows_key_burst(multiline),
+            vec![Event::Paste("a\nb".to_string())]
+        );
+
+        // Single-line URL/token paste burst (>= 6 chars queued at 0ms) -> Event::Paste
+        let url: Vec<(KeyEvent, char)> = "https://ajelix.com"
+            .chars()
+            .map(|c| (plain(KeyCode::Char(c)), c))
+            .collect();
+        assert_eq!(
+            coalesce_windows_key_burst(url),
+            vec![Event::Paste("https://ajelix.com".to_string())]
+        );
+    }
+
+    #[test]
+    fn formats_compaction_token_deltas_and_elapsed_time_cleanly() {
+        assert_eq!(format_token_count(850), "850");
+        assert_eq!(format_token_count(68_420), "68.4k");
+        assert_eq!(format_token_count(1_250_000), "1.2M");
+
+        let (line, notice) = format_compaction_summary(24, 68_400, 11_200, Some(3.62));
+        assert_eq!(
+            line,
+            "Compacted 24 messages · 68.4k → 11.2k tokens (-84%) in 3.6s."
+        );
+        assert_eq!(notice, "Compacted 68.4k → 11.2k (-84%)");
     }
 }

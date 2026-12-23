@@ -1141,17 +1141,8 @@ use super::tools::*;
         let guidance = shell_guidance();
         #[cfg(windows)]
         {
-            assert!(guidance.contains("cmd.exe"), "must name the shell");
-            assert!(guidance.contains("dir /b"), "must give the list command");
-            assert!(guidance.contains("findstr"), "must give the text filter");
-            assert!(guidance.contains("2>nul"), "must give the error redirect");
-            // Naming the traps is the point: these are what it actually sent.
-            for wrong in ["ls", "grep", "head", "which"] {
-                assert!(
-                    guidance.contains(wrong),
-                    "must warn about {wrong}, which the model reaches for"
-                );
-            }
+            assert!(guidance.contains("Windows"), "must identify Windows");
+            assert!(guidance.contains("cmd.exe"), "must name cmd.exe");
         }
         #[cfg(not(windows))]
         assert!(guidance.contains("POSIX"), "must name the shell dialect");
@@ -1191,7 +1182,7 @@ use super::tools::*;
     }
 
     #[test]
-    fn the_prompt_carries_the_tool_call_exemplar_and_usage_rules() {
+    fn the_prompt_carries_clean_environment_and_guidelines() {
         let definition = AgentDefinition {
             id: "a".into(), name: "a".into(), description: String::new(),
             instructions: String::new(), model: None, skill_ids: Vec::new(), plugin_ids: Vec::new(),
@@ -1202,26 +1193,14 @@ use super::tools::*;
         };
         let prompt = build_system_prompt(std::path::Path::new("C:/w"), &definition, "");
 
-        // Windows verbatim prefixes (what fs::canonicalize returns) must never
-        // reach the model: it garbles `\\?\C:\x` into `\\?\root\c:\x`.
         assert_eq!(crate::engine_host::prompt::clean_display_path(std::path::Path::new(r"\\?\C:\Users\artur\ws")), r"C:\Users\artur\ws");
         assert_eq!(crate::engine_host::prompt::clean_display_path(std::path::Path::new(r"\\?\UNC\srv\share\ws")), r"\\srv\share\ws");
         assert_eq!(crate::engine_host::prompt::clean_display_path(std::path::Path::new(r"C:\plain")), r"C:\plain");
         let verbatim = build_system_prompt(std::path::Path::new(r"\\?\C:\Users\artur\ws"), &definition, "");
         assert!(!verbatim.contains(r"\\?\"), "system prompt leaked a verbatim path prefix");
-        assert!(verbatim.contains(r"Workspace root: C:\Users\artur\ws."));
-
-        // A concrete correct turn, not a description of one.
-        assert!(prompt.contains("write_file {"), "needs a call exemplar");
-        assert!(prompt.contains("\"path\""), "the exemplar must show JSON arguments");
-        // The executor already runs non-destructive calls concurrently; the model
-        // was never told, so the capability went unused.
-        assert!(prompt.contains("parallel"), "must say calls can be batched");
-        // Todo guidance, so the tool is used for multi-step work.
-        assert!(prompt.contains("three or more distinct steps"));
-        assert!(prompt.contains("todo tool"));
-        // No-sycophancy clause.
-        assert!(prompt.contains("not what is agreeable"));
+        assert!(verbatim.contains("Workspace root: C:\\Users\\artur\\ws\n"));
+        assert!(prompt.contains("parallel"));
+        assert!(!prompt.contains("greeting.txt"));
     }
 
     /// Shell approval is FAIL-CLOSED and only three literal answers count.

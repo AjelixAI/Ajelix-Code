@@ -1,3 +1,4 @@
+#![cfg_attr(not(unix), allow(dead_code))]
 //! High-compatibility Unix / SSH terminal input parser.
 //!
 //! Enables `Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`, and multiline paste across
