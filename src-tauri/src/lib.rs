@@ -97,6 +97,7 @@ pub fn run() {
             preview::serve(&state.workspace, &request)
         })
         .setup(|app| {
+            let _rt_guard = tauri::async_runtime::handle().inner().enter();
             let data_dir = match std::env::var("AJELIX_DATA_DIR") {
                 Ok(dir) if !dir.trim().is_empty() => {
                     let path = std::path::PathBuf::from(dir.trim());

@@ -196,6 +196,27 @@ pub struct EngineHost {
     on_playbooks_changed: Arc<std::sync::OnceLock<Arc<dyn Fn(Option<&str>) + Send + Sync>>>,
 }
 
+/// Spawn a background async task safely whether or not the calling thread has
+/// entered a Tokio runtime (for example, Tauri's synchronous `Builder::setup`
+/// hook runs on the main UI thread before entering Tokio).
+fn spawn_background_task<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        #[cfg(feature = "desktop")]
+        {
+            tauri::async_runtime::spawn(fut);
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            panic!("spawn_background_task requires an active Tokio runtime in headless mode");
+        }
+    }
+}
+
 impl EngineHost {
     pub fn new(
         storage: Arc<Storage>,
@@ -258,7 +279,8 @@ impl EngineHost {
     }
 
     /// Start the background job reaper & completion supervisor (works in both
-    /// Tauri Desktop and native CLI/TUI sessions).
+    /// Tauri Desktop and native CLI/TUI sessions, even when called from a
+    /// synchronous setup thread without an entered Tokio runtime).
     pub fn start_headless_job_supervisor(&self) {
         if self
             .job_supervisor_started
@@ -270,7 +292,7 @@ impl EngineHost {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
         jobs.on_completion(tx);
         let reaper = jobs.clone();
-        tokio::spawn(async move {
+        spawn_background_task(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -279,7 +301,7 @@ impl EngineHost {
             }
         });
         let host = self.clone();
-        tokio::spawn(async move {
+        spawn_background_task(async move {
             while let Some((chat_id, summary)) = rx.recv().await {
                 host.deliver_async_completion(
                     &chat_id,

@@ -1579,3 +1579,24 @@ use super::tools::*;
         );
         assert_eq!(body_high.get("reasoning_effort"), Some(&json!("high")));
     }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn spawn_background_task_works_from_plain_non_tokio_setup_thread() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "setup simulation thread must not have an ambient Tokio runtime"
+            );
+            spawn_background_task(async move {
+                let _ = tx.send(42_u8);
+            });
+        })
+        .join()
+        .expect("non-tokio thread must not panic");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            42_u8
+        );
+    }
