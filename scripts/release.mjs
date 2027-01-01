@@ -121,7 +121,35 @@ ${signed
 
 Windows 10/11 x64 · ${sizeMb} MB · per-user install, no administrator rights needed.`;
 
-const body = notesFile ? readFileSync(notesFile, 'utf8') + `\n\n---\n\n**SHA-256** (\`${artifactName}\`)\n\n\`\`\`\n${hash}\n\`\`\`\n` : defaultNotes;
+function autoReleaseNotes() {
+  try {
+    const prevTag = execFileSync(
+      'git',
+      ['describe', '--tags', '--abbrev=0', `${tag}^`],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    ).trim();
+    const raw = execFileSync(
+      'git',
+      ['log', '--no-merges', '--pretty=format:%s', `${prevTag}..${tag}`],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    ).trim();
+    const bullets = raw
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => `- ${s}`);
+    if (bullets.length > 0) {
+      return `## What's New in AjelixCode ${version}\n\n${bullets.join('\n')}\n\n---\n\n**SHA-256** (\`${artifactName}\`)\n\n\`\`\`\n${hash}\n\`\`\`\n`;
+    }
+  } catch {
+    /* fall back to defaultNotes */
+  }
+  return defaultNotes;
+}
+
+const body = notesFile
+  ? readFileSync(notesFile, 'utf8') + `\n\n---\n\n**SHA-256** (\`${artifactName}\`)\n\n\`\`\`\n${hash}\n\`\`\`\n`
+  : autoReleaseNotes();
 
 const feed = {
   version,
