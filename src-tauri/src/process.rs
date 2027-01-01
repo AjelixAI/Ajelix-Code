@@ -827,13 +827,30 @@ impl ProcessTreeGuard {
         #[cfg(not(windows))]
         {
             if let Some(pgid) = self.pgid {
-                // Best-effort process-group SIGKILL via `/bin/kill` avoids needing
-                // a `libc` dependency on Unix while killing the entire subtree.
-                // `--` is required on Linux procps/util-linux `kill` so `-<pgid>`
-                // is parsed as a negative process-group id, not a flag.
-                let _ = std::process::Command::new("kill")
+                // Kill the entire process group. Try `kill -9 -- -<pgid>` first,
+                // then POSIX `sh -c "kill -9 -<pgid>"` (for util-linux/BusyBox
+                // `kill` builds that reject `--`), then direct PID as last resort.
+                let group_ok = std::process::Command::new("kill")
                     .args(["-9", "--", &format!("-{pgid}")])
-                    .status();
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !group_ok {
+                    let sh_ok = std::process::Command::new("sh")
+                        .args(["-c", &format!("kill -9 -{pgid} 2>/dev/null")])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if !sh_ok {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-9", &pgid.to_string()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
             }
         }
     }

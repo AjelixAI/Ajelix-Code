@@ -567,37 +567,37 @@ impl JobRegistry {
         job.poll();
         if job.status.is_running() {
             if let Some(pid) = job.pid {
-                // Kill the tree: a shell job usually has children, and killing
-                // only the parent leaves an orphaned compiler running.
-                #[cfg(windows)]
-                {
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/PID", &pid.to_string(), "/T", "/F"])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-                #[cfg(not(windows))]
-                {
-                    let pgid = format!("-{pid}");
-                    let group_killed = std::process::Command::new("kill")
-                        .args(["-9", "--", &pgid])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    if !group_killed {
-                        let _ = std::process::Command::new("kill")
-                            .args(["-9", "--", &pid.to_string()])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
-                }
+                kill_process_tree_pid(pid);
             }
             job.status = JobStatus::Killed;
+            job.notified = true;
         }
         Ok(job.status)
+    }
+
+    /// Kill every running background/adopted job belonging to `chat_id` (e.g., when
+    /// the user presses Esc / cancels a run). Marks them `notified = true` so a
+    /// cancelled bash process cannot fire a ghost wake-up turn afterwards.
+    pub fn kill_for_chat(&self, chat_id: &str) -> usize {
+        let Ok(mut jobs) = self.jobs.lock() else {
+            return 0;
+        };
+        let mut killed = 0usize;
+        for job in jobs.iter_mut() {
+            if job.chat_id != chat_id {
+                continue;
+            }
+            job.poll();
+            if job.status.is_running() {
+                if let Some(pid) = job.pid {
+                    kill_process_tree_pid(pid);
+                }
+                job.status = JobStatus::Killed;
+                job.notified = true;
+                killed += 1;
+            }
+        }
+        killed
     }
 
     /// Every log this registry owns, for cleanup at shutdown.
@@ -606,6 +606,45 @@ impl JobRegistry {
             .lock()
             .map(|jobs| jobs.iter().map(|job| job.output.clone()).collect())
             .unwrap_or_default()
+    }
+}
+
+/// Forcefully terminate a background/adopted job and its entire process tree by PID.
+fn kill_process_tree_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let pgid = format!("-{pid}");
+        let killed_pg = std::process::Command::new("kill")
+            .args(["-9", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !killed_pg {
+            // Some util-linux / BusyBox `kill` builds reject `--` before `-PGID`.
+            let _ = std::process::Command::new("sh")
+                .args(["-c", &format!("kill -9 -{pid} 2>/dev/null")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -1017,5 +1056,28 @@ mod tests {
         assert!(!report.settled.contains(&slow));
         assert!(report.jobs.iter().all(|v| v.id == fast), "only the named job is reported");
         let _ = registry.kill(&slow);
+    }
+
+    /// Cancelling a chat kills every running background job for that chat
+    /// without touching other chats' jobs.
+    #[test]
+    fn kill_for_chat_kills_only_target_chats_jobs() {
+        let (registry, _temp) = registry();
+        let a = registry
+            .start_for_chat("chat-A", &idle_command("chat-a"), &std::env::temp_dir())
+            .unwrap();
+        let b = registry
+            .start_for_chat("chat-B", &idle_command("chat-b"), &std::env::temp_dir())
+            .unwrap();
+
+        let killed = registry.kill_for_chat("chat-A");
+        assert_eq!(killed, 1);
+
+        let (_, status_a, _) = registry.output(&a, 0, 128).unwrap();
+        let (_, status_b, _) = registry.output(&b, 0, 128).unwrap();
+        assert_eq!(status_a, JobStatus::Killed);
+        assert_eq!(status_b, JobStatus::Running);
+
+        let _ = registry.kill(&b);
     }
 }

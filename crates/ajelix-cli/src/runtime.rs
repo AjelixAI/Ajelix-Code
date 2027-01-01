@@ -30,7 +30,18 @@ impl CliRuntime {
     pub fn open(data_dir_override: Option<PathBuf>) -> Result<Self> {
         let data_dir = resolve_data_dir(data_dir_override)?;
         let storage = Arc::new(Storage::new(data_dir)?);
-        let _ = storage.reconcile_stale_runs();
+        // Reconcile stale runs & hydrate chat_index off the critical startup
+        // path so `ajelix` renders its first frame immediately.
+        let bg_storage = storage.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = bg_storage.reconcile_stale_runs();
+            });
+        } else {
+            std::thread::spawn(move || {
+                let _ = bg_storage.reconcile_stale_runs();
+            });
+        }
         let products = ProductStore::new(storage.clone());
         let workspace = Arc::new(FileTree::new(storage.clone()));
         let mcp = McpService::new(Arc::new(KeyringSecrets));
@@ -104,6 +115,81 @@ impl CliRuntime {
 
     pub fn recent_chats(&self, project_id: &str) -> Vec<ChatSummary> {
         self.search_chats(project_id, "")
+    }
+
+    /// Map of `project_id -> project.name` for displaying folder labels when
+    /// viewing conversations across all projects in `/resume`.
+    pub fn project_names(&self) -> std::collections::HashMap<String, String> {
+        self.storage
+            .list_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.id, p.name))
+            .collect()
+    }
+
+    /// Instant in-memory filter over either the current project's chats or
+    /// every project's chats on this computer (zero disk I/O).
+    pub fn search_chats_scoped(
+        &self,
+        project_id: &str,
+        query: &str,
+        all_projects: bool,
+    ) -> Vec<ChatSummary> {
+        if !all_projects {
+            return self.search_chats_fast(project_id, query);
+        }
+        let all: Vec<ChatSummary> = self
+            .storage
+            .list_all_chats(None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.parent_chat_id.is_none())
+            .collect();
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return all;
+        }
+        let project_names = self.project_names();
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        all.into_iter()
+            .filter(|c| {
+                let topic = c.topic.to_ascii_lowercase();
+                let updated = c.updated_at.to_ascii_lowercase();
+                let id = c.id.to_ascii_lowercase();
+                let proj = project_names
+                    .get(&c.project_id)
+                    .map(|n| n.to_ascii_lowercase())
+                    .unwrap_or_default();
+                terms.iter().all(|t| {
+                    topic.contains(t)
+                        || updated.contains(t)
+                        || id.contains(t)
+                        || proj.contains(t)
+                })
+            })
+            .collect()
+    }
+
+    /// Instant in-memory filter over the project's indexed chat summaries
+    /// (zero disk I/O — safe to call on every keystroke in `/resume`).
+    pub fn search_chats_fast(&self, project_id: &str, query: &str) -> Vec<ChatSummary> {
+        let all = self.recent_chats(project_id);
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return all;
+        }
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        all.into_iter()
+            .filter(|c| {
+                let topic = c.topic.to_ascii_lowercase();
+                let updated = c.updated_at.to_ascii_lowercase();
+                let id = c.id.to_ascii_lowercase();
+                terms
+                    .iter()
+                    .all(|t| topic.contains(t) || updated.contains(t) || id.contains(t))
+            })
+            .collect()
     }
 
     pub fn search_chats(&self, project_id: &str, query: &str) -> Vec<ChatSummary> {

@@ -785,6 +785,11 @@ impl EngineHost {
     }
 
     pub async fn cancel_run(&self, chat_id: &str) -> Result<()> {
+        // Kill any running foreground-adopted or background bash jobs for this
+        // chat immediately so Esc / cancel never leaves orphaned processes behind.
+        if let Some(jobs) = &self.jobs {
+            jobs.kill_for_chat(chat_id);
+        }
         let handle = self
             .runs
             .lock()
@@ -794,7 +799,12 @@ impl EngineHost {
             .ok_or_else(|| error("no running task for this chat"))?;
         handle.control.steering.clear();
         handle.control.cancellation.lock().await.cancel();
-        self.wait_for_run_removal(chat_id, &handle.run_id).await
+        let res = self.wait_for_run_removal(chat_id, &handle.run_id).await;
+        // Second sweep in case a bash command handed off to `jobs` right as cancel fired.
+        if let Some(jobs) = &self.jobs {
+            jobs.kill_for_chat(chat_id);
+        }
+        res
     }
 
     pub async fn steer_run(&self, chat_id: &str, content: &str) -> Result<()> {

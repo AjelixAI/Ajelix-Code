@@ -465,6 +465,7 @@ impl Storage {
         if !chats_root.exists() {
             return Ok(());
         }
+        let mut scanned: Vec<ChatSummary> = Vec::new();
         for project_entry in fs::read_dir(&chats_root)? {
             let directory = project_entry?.path();
             if !directory.is_dir() {
@@ -484,6 +485,7 @@ impl Storage {
                     .filter(|run| run.state == RunState::Running)
                     .cloned()
                 else {
+                    scanned.push(summary);
                     continue;
                 };
                 // Layer 3 crash recovery: salvage any unpersisted turns, partial
@@ -514,6 +516,16 @@ impl Storage {
                     sequence,
                     state: Some(RunState::Failed),
                 });
+                if let Ok(updated) = self.read_chat_summary(&path) {
+                    scanned.push(updated);
+                }
+            }
+        }
+        // Hydrate the in-memory chat index from the scan we just performed so
+        // `list_chats` / `recent_chats` doesn't re-walk every JSONL file on startup.
+        if let Ok(mut guard) = self.chat_index.write() {
+            if !guard.is_loaded() {
+                guard.hydrate(scanned);
             }
         }
         Ok(())
@@ -701,6 +713,34 @@ impl Storage {
             messages,
             updates,
         })
+    }
+
+    /// Fast path for callers (such as CLI resume) that only need the durable
+    /// `ChatSummary` + `Vec<ChatMessage>` and never inspect streaming `Update`
+    /// replay chunks. Skips `{"kind":"update",...}` lines at the byte level
+    /// without allocating or JSON-parsing them.
+    pub fn load_chat_messages(&self, chat_id: &str) -> Result<(ChatSummary, Vec<ChatMessage>)> {
+        let summary = self.find_chat(chat_id)?;
+        let path = self.chat_path(&summary.project_id, chat_id)?;
+        let bytes = Self::bounded_read(&path, MAX_CHAT_BYTES)?;
+        let mut messages = Vec::new();
+        for (index, raw_line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            let line = raw_line
+                .strip_suffix(b"\r")
+                .unwrap_or(raw_line);
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with(br#"{"kind":"update""#) || line.starts_with(br#"{"kind":"chat""#) {
+                continue;
+            }
+            let record: ChatRecord = serde_json::from_slice(line)
+                .map_err(|e| error(format!("invalid chat history line {}: {e}", index + 1)))?;
+            if let ChatRecord::Message { message } = record {
+                messages.push(message);
+            }
+        }
+        Ok((summary, messages))
     }
 
     pub fn save_chat_summary(&self, summary: &ChatSummary) -> Result<()> {

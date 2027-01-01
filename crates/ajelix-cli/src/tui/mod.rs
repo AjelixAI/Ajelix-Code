@@ -149,11 +149,15 @@ pub enum Overlay {
         expand_tools: bool,
         expand_reasoning: bool,
     },
-    ResumePicker { selected: usize, query: String },
+    ResumePicker {
+        selected: usize,
+        query: String,
+        all_projects: bool,
+    },
     RenameChat {
         chat_id: String,
         title: String,
-        return_to_resume: Option<(usize, String)>,
+        return_to_resume: Option<(usize, String, bool)>,
     },
     ProviderManager { selected: usize },
     ProviderAdd {
@@ -319,6 +323,7 @@ pub struct App {
     pub todos: Vec<TodoItem>,
     pub daemon_service_active: bool,
     pub recent_chats: Vec<ChatSummary>,
+    pub project_names: std::collections::HashMap<String, String>,
     pub workspace_files: Vec<String>,
     pub workspace_default_model: Option<String>,
     pub chat_model_override: Option<String>,
@@ -359,6 +364,8 @@ pub struct App {
     pub expand_reasoning: bool,
     pub scroll_from_bottom: u16,
     pub last_max_scroll: std::cell::Cell<u16>,
+    pub transcript_rev: u64,
+    pub transcript_cache: std::cell::RefCell<render::TranscriptCache>,
     pub status_notice: Option<String>,
     pub status_notice_at: Option<Instant>,
     pub pending_approval: Option<PendingApproval>,
@@ -400,9 +407,26 @@ impl App {
         out
     }
 
+    pub fn ensure_chat_persisted(&mut self, rt: &CliRuntime) -> Result<()> {
+        if !self.chat.id.is_empty() {
+            return Ok(());
+        }
+        let custom_topic = (!is_default_chat_topic(&self.chat.topic))
+            .then(|| self.chat.topic.clone());
+        let mut created = rt
+            .storage
+            .create_chat(&self.project.id, self.active_agent_id.clone())?;
+        if let Some(topic) = custom_topic {
+            created.topic = topic;
+            let _ = rt.storage.save_chat_summary(&created);
+        }
+        self.chat = created;
+        Ok(())
+    }
+
     pub fn switch_workspace(&mut self, rt: &CliRuntime, new_cwd: &std::path::Path) -> Result<()> {
         let project = rt.ensure_project(new_cwd)?;
-        let new_chat = rt.storage.create_chat(&project.id, self.active_agent_id.clone())?;
+        let new_chat = draft_chat_summary(&project.id, self.active_agent_id.clone());
         self.git_branch = detect_git_branch(new_cwd);
         self.workspace_files = list_workspace_files(new_cwd, 2000);
         self.custom_commands = load_custom_commands(new_cwd, rt.storage.root());
@@ -420,6 +444,7 @@ impl App {
         self.todos.clear();
         self.context_tokens = 0;
         self.scroll_from_bottom = 0;
+        self.transcript_rev = self.transcript_rev.wrapping_add(1);
         Ok(())
     }
 
@@ -693,6 +718,7 @@ impl App {
         self.items.clear();
         self.pending_content.clear();
         self.context_tokens = 0;
+        self.transcript_rev = self.transcript_rev.wrapping_add(1);
         let tasks_path = rt
             .storage
             .root()
@@ -702,8 +728,8 @@ impl App {
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<TodoItem>>(&raw).ok())
             .unwrap_or_default();
-        if let Ok(hist) = rt.storage.load_chat(chat_id) {
-            self.chat = hist.summary;
+        if let Ok((summary, messages)) = rt.storage.load_chat_messages(chat_id) {
+            self.chat = summary;
             if let Some(aid) = self.chat.agent_id.clone() {
                 if let Some(found) = self.agents.iter().find(|a| a.id == aid) {
                     self.active_agent_id = Some(found.id.clone());
@@ -718,30 +744,39 @@ impl App {
             self.refresh_context_window();
             let ws_root = self.project.path.clone();
             let mut last_checkpoint_idx: Option<usize> = None;
-            let mut msg_char_counts: Vec<usize> = Vec::with_capacity(hist.messages.len());
+            let mut msg_char_counts: Vec<usize> = Vec::with_capacity(messages.len());
+            let mut tool_idx_by_call_id: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
 
-            for (idx, msg) in hist.messages.into_iter().enumerate() {
-                let agent_meta = msg
-                    .metadata
-                    .as_ref()
-                    .and_then(|v| {
-                        serde_json::from_value::<ajelix_agent::message::AgentMessage>(v.clone())
-                            .ok()
-                    });
+            for (idx, msg) in messages.into_iter().enumerate() {
+                let meta = msg.metadata.as_ref();
+                let tool_calls_val = meta
+                    .and_then(|m| m.get("ToolCalls"))
+                    .and_then(Value::as_array);
+                let tool_calls_chars: usize = tool_calls_val
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|c| {
+                                let f = c.get("function");
+                                f.and_then(|f| f.get("name"))
+                                    .and_then(Value::as_str)
+                                    .map_or(0, str::len)
+                                    + f.and_then(|f| f.get("arguments"))
+                                        .and_then(Value::as_str)
+                                        .map_or(0, str::len)
+                            })
+                            .sum()
+                    })
+                    .unwrap_or(0);
                 let char_len = msg.content.len()
                     + msg.reasoning.as_deref().map_or(0, str::len)
-                    + agent_meta
-                        .as_ref()
-                        .and_then(|a| a.tool_calls.as_ref())
-                        .map_or(0, |calls| {
-                            calls
-                                .iter()
-                                .map(|c| c.function.name.len() + c.function.arguments.len())
-                                .sum()
-                        });
+                    + tool_calls_chars;
                 msg_char_counts.push(char_len);
 
-                let is_checkpoint = agent_meta.as_ref().and_then(|a| a.is_checkpoint) == Some(true)
+                let is_checkpoint = meta
+                    .and_then(|m| m.get("IsCheckpoint"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
                     || msg.content.trim_start().starts_with("[CONVERSATION SUMMARY]")
                     || msg.content.contains("===ARCHIVED_OBSERVATIONS===");
                 if is_checkpoint {
@@ -758,9 +793,9 @@ impl App {
                 }
 
                 if msg.role == "user" {
-                    let is_job_notice = agent_meta
-                        .as_ref()
-                        .and_then(|a| a.name.as_deref())
+                    let is_job_notice = meta
+                        .and_then(|m| m.get("ToolName"))
+                        .and_then(Value::as_str)
                         .is_some_and(|n| n == "JobNotice");
                     if is_job_notice
                         || msg.content.starts_with("[Subagent ")
@@ -783,53 +818,81 @@ impl App {
                     let reasoning = msg
                         .reasoning
                         .or_else(|| {
-                            agent_meta
-                                .as_ref()
-                                .and_then(|a| a.reasoning.clone().or_else(|| a.reasoning_content.clone()))
+                            meta.and_then(|m| {
+                                m.get("Reasoning")
+                                    .or_else(|| m.get("ReasoningContent"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            })
                         })
                         .unwrap_or_default();
-                    let tool_calls = agent_meta
-                        .and_then(|a| a.tool_calls)
-                        .unwrap_or_default();
-                    if !msg.content.trim().is_empty() || (!reasoning.is_empty() && tool_calls.is_empty()) {
+                    let has_tool_calls = tool_calls_val.is_some_and(|a| !a.is_empty());
+                    if !msg.content.trim().is_empty() || (!reasoning.is_empty() && !has_tool_calls) {
                         self.items.push(TranscriptItem::Assistant {
                             reasoning,
                             content: msg.content,
                         });
                     }
-                    for call in tool_calls {
-                        let parsed_args = serde_json::from_str::<Value>(&call.function.arguments).ok();
-                        let summary =
-                            summarize_tool_args(&call.function.name, parsed_args.as_ref(), &ws_root);
-                        self.items.push(TranscriptItem::Tool {
-                            call_id: call.id,
-                            name: call.function.name,
-                            summary,
-                            output: String::new(),
-                            added: None,
-                            removed: None,
-                            started_at: Instant::now(),
-                            duration_ms: None,
-                            running: false,
-                            is_error: false,
-                        });
+                    if let Some(calls) = tool_calls_val {
+                        for call in calls {
+                            let call_id = call
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let func = call.get("function");
+                            let name = func
+                                .and_then(|f| f.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let args_str = func
+                                .and_then(|f| f.get("arguments"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let parsed_args = if args_str.is_empty() {
+                                None
+                            } else {
+                                serde_json::from_str::<Value>(args_str).ok()
+                            };
+                            let summary =
+                                summarize_tool_args(&name, parsed_args.as_ref(), &ws_root);
+                            let item_idx = self.items.len();
+                            if !call_id.is_empty() {
+                                tool_idx_by_call_id.insert(call_id.clone(), item_idx);
+                            }
+                            self.items.push(TranscriptItem::Tool {
+                                call_id,
+                                name,
+                                summary,
+                                output: String::new(),
+                                added: None,
+                                removed: None,
+                                started_at: Instant::now(),
+                                duration_ms: None,
+                                running: false,
+                                is_error: false,
+                            });
+                        }
                     }
                 } else if msg.role == "tool" {
-                    let call_id = agent_meta
-                        .and_then(|a| a.tool_call_id)
+                    let call_id = meta
+                        .and_then(|m| m.get("ToolCallId"))
+                        .and_then(Value::as_str)
                         .unwrap_or_default();
                     let trimmed = msg.content.trim_start();
                     let is_err = trimmed.starts_with("Tool execution was interrupted")
                         || trimmed.starts_with("Subagent execution was interrupted")
                         || trimmed.starts_with("Blocked by PreToolUse hook:");
                     if !call_id.is_empty() {
-                        if let Some(TranscriptItem::Tool {
-                            output, is_error, ..
-                        }) = self.items.iter_mut().rev().find(|it| {
-                            matches!(it, TranscriptItem::Tool { call_id: id, .. } if *id == call_id)
-                        }) {
-                            *output = msg.content;
-                            *is_error = is_err;
+                        if let Some(&item_idx) = tool_idx_by_call_id.get(call_id) {
+                            if let Some(TranscriptItem::Tool {
+                                output, is_error, ..
+                            }) = self.items.get_mut(item_idx)
+                            {
+                                *output = msg.content;
+                                *is_error = is_err;
+                            }
                         }
                     }
                 }
@@ -1054,6 +1117,24 @@ impl App {
                     }
                     "error" => {
                         self.drain_smooth_stream(true);
+                        for it in self.items.iter_mut() {
+                            if let TranscriptItem::Tool {
+                                started_at,
+                                duration_ms,
+                                running,
+                                is_error,
+                                ..
+                            } = it
+                            {
+                                if *running {
+                                    *running = false;
+                                    *is_error = true;
+                                    if duration_ms.is_none() {
+                                        *duration_ms = Some(started_at.elapsed().as_millis() as u64);
+                                    }
+                                }
+                            }
+                        }
                         let msg = data
                             .get("message")
                             .and_then(Value::as_str)
@@ -1066,6 +1147,22 @@ impl App {
                     }
                     "cancelled" => {
                         self.drain_smooth_stream(true);
+                        for it in self.items.iter_mut() {
+                            if let TranscriptItem::Tool {
+                                started_at,
+                                duration_ms,
+                                running,
+                                ..
+                            } = it
+                            {
+                                if *running {
+                                    *running = false;
+                                    if duration_ms.is_none() {
+                                        *duration_ms = Some(started_at.elapsed().as_millis() as u64);
+                                    }
+                                }
+                            }
+                        }
                         self.items.push(TranscriptItem::System {
                             text: "Run stopped.".to_string(),
                             is_error: false,
@@ -1078,6 +1175,7 @@ impl App {
                     }
                     "stream_reset" => {
                         self.pending_content.clear();
+                        self.transcript_rev = self.transcript_rev.wrapping_add(1);
                         if let Some(TranscriptItem::Assistant {
                             reasoning, content, ..
                         }) = self.items.last_mut()
@@ -1165,31 +1263,34 @@ impl App {
     }
 }
 
+enum StartupHydration {
+    Local {
+        git_branch: Option<String>,
+        worktrees: Vec<WorktreeEntry>,
+        daemon_service_active: bool,
+        workspace_files: Vec<String>,
+        recent_chats: Vec<ChatSummary>,
+        project_names: std::collections::HashMap<String, String>,
+    },
+    Remote {
+        auth_status: ajelix_desktop_lib::auth::AuthStatus,
+        billing_badge: String,
+        models: Vec<ModelSummary>,
+    },
+}
+
 pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
     rt.engine.start_headless_job_supervisor();
     let project = rt.ensure_project(&opts.cwd)?;
-    let git_branch = detect_git_branch(&opts.cwd);
-    let auth_status = rt.auth_status().await.unwrap_or_else(|_| {
-        ajelix_desktop_lib::auth::AuthStatus {
-            signed_in: false,
-            account: None,
-        }
-    });
-    let billing_badge = rt.billing_label().await.unwrap_or_default();
-    let models = rt.models().await;
     let agents = rt.agents();
     let providers = rt.list_providers();
     let playbooks = rt.playbooks();
     let skills = rt.products.skills().unwrap_or_default();
     let mcp_servers = rt.products.mcp().unwrap_or_default();
     let plugins = rt.products.plugins().unwrap_or_default();
-    let recent_chats = rt.recent_chats(&project.id);
-    let workspace_files = list_workspace_files(&opts.cwd, 2000);
     let custom_commands = load_custom_commands(&opts.cwd, rt.storage.root());
     let hooks_config = HooksConfig::load_untrusted(&opts.cwd);
     let hooks_trusted = is_workspace_hooks_trusted(Some(rt.storage.root()), &opts.cwd);
-    let worktrees = list_git_worktrees(&opts.cwd);
-    let daemon_service_active = crate::service::query_status().active;
 
     let settings = rt.storage.load_settings().unwrap_or_default();
     let (active_agent_id, active_agent_name) = resolve_initial_agent(
@@ -1198,10 +1299,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
             .as_deref()
             .or(settings.default_agent_id.as_deref()),
     );
-    let workspace_default_model = settings
-        .default_model
-        .clone()
-        .or_else(|| models.first().map(|m| m.id.clone()));
+    let workspace_default_model = settings.default_model.clone();
     let cli_model_override = opts.model.clone();
     let initial_agent_model = active_agent_id
         .as_deref()
@@ -1216,26 +1314,88 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         .or_else(|| workspace_default_model.clone());
 
     let chat = if let Some(id) = opts.chat_id {
-        rt.storage.find_chat(&id).unwrap_or_else(|_| {
-            rt.storage
-                .create_chat(&project.id, active_agent_id.clone())
-                .expect("create chat")
-        })
+        rt.storage
+            .find_chat(&id)
+            .unwrap_or_else(|_| draft_chat_summary(&project.id, active_agent_id.clone()))
     } else {
-        rt.storage.create_chat(&project.id, active_agent_id.clone())?
+        draft_chat_summary(&project.id, active_agent_id.clone())
     };
 
-    let account_label = auth_status
-        .account
-        .as_ref()
-        .and_then(|a| a.email.clone().or_else(|| a.name.clone()))
-        .unwrap_or_default();
+    // Hydrate slow OS subprocesses, 2000-file workspace walk, chat index, and
+    // HTTPS auth/billing/models in the background so frame #1 draws in <50ms.
+    let (hydration_tx, mut hydration_rx) = mpsc::unbounded_channel::<StartupHydration>();
+    {
+        let tx = hydration_tx.clone();
+        let cwd = opts.cwd.clone();
+        let storage = rt.storage.clone();
+        let proj_id = project.id.clone();
+        tokio::task::spawn_blocking(move || {
+            let git_branch = detect_git_branch(&cwd);
+            let worktrees = list_git_worktrees(&cwd);
+            let daemon_service_active = crate::service::query_status().active;
+            let workspace_files = list_workspace_files(&cwd, 2000);
+            let recent_chats = storage
+                .list_chats(&proj_id, None)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| c.parent_chat_id.is_none())
+                .collect();
+            let project_names = storage
+                .list_projects()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| (p.id, p.name))
+                .collect();
+            let _ = tx.send(StartupHydration::Local {
+                git_branch,
+                worktrees,
+                daemon_service_active,
+                workspace_files,
+                recent_chats,
+                project_names,
+            });
+        });
+    }
+    {
+        let tx = hydration_tx.clone();
+        let storage = rt.storage.clone();
+        let auth = rt.auth.clone();
+        tokio::spawn(async move {
+            let (auth_res, billing_opt, models_res) = tokio::join!(
+                ajelix_desktop_lib::provider_config::resolve_auth_status(&storage, &auth),
+                auth.billing_summary(),
+                ajelix_desktop_lib::provider_config::resolve_models_list(&storage, &auth),
+            );
+            let auth_status = auth_res.unwrap_or_else(|_| {
+                ajelix_desktop_lib::auth::AuthStatus {
+                    signed_in: false,
+                    account: None,
+                }
+            });
+            let billing_badge = billing_opt
+                .map(|b| crate::runtime::format_billing_badge(&b))
+                .unwrap_or_default();
+            let models: Vec<ModelSummary> = models_res
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| match m.category.as_deref() {
+                    Some(cat) => cat.eq_ignore_ascii_case("agentic"),
+                    None => true,
+                })
+                .collect();
+            let _ = tx.send(StartupHydration::Remote {
+                auth_status,
+                billing_badge,
+                models,
+            });
+        });
+    }
 
     let mut app = App {
         project,
-        git_branch,
+        git_branch: None,
         chat: chat.clone(),
-        models,
+        models: Vec::new(),
         agents,
         providers,
         playbooks,
@@ -1246,13 +1406,14 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         plugin_catalog: Vec::new(),
         hooks_config,
         hooks_trusted,
-        worktrees,
+        worktrees: Vec::new(),
         custom_commands,
         pending_attachments: Vec::new(),
         todos: Vec::new(),
-        daemon_service_active,
-        recent_chats,
-        workspace_files,
+        daemon_service_active: false,
+        recent_chats: Vec::new(),
+        project_names: std::collections::HashMap::new(),
+        workspace_files: Vec::new(),
         workspace_default_model,
         chat_model_override: cli_model_override.clone(),
         active_model,
@@ -1260,9 +1421,9 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         active_agent_name,
         reasoning_effort: None,
         mode: opts.mode,
-        billing_badge,
-        account_label,
-        signed_in: auth_status.signed_in,
+        billing_badge: String::new(),
+        account_label: String::new(),
+        signed_in: true,
         context_tokens: 0,
         context_window: 200_000,
         update_available: None,
@@ -1288,6 +1449,8 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         expand_reasoning: false,
         scroll_from_bottom: 0,
         last_max_scroll: std::cell::Cell::new(0),
+        transcript_rev: 0,
+        transcript_cache: std::cell::RefCell::new(render::TranscriptCache::default()),
         status_notice: None,
         status_notice_at: None,
         pending_approval: None,
@@ -1296,6 +1459,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
             Overlay::ResumePicker {
                 selected: 0,
                 query: String::new(),
+                all_projects: false,
             }
         } else {
             Overlay::None
@@ -1554,6 +1718,64 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
                                 let _ = b_tx.send(crate::runtime::format_billing_badge(&summary));
                             }
                         });
+                    }
+                }
+                needs_draw = true;
+            }
+            Some(h) = hydration_rx.recv() => {
+                match h {
+                    StartupHydration::Local {
+                        git_branch,
+                        worktrees,
+                        daemon_service_active,
+                        workspace_files,
+                        recent_chats,
+                        project_names,
+                    } => {
+                        app.git_branch = git_branch;
+                        app.worktrees = worktrees;
+                        app.daemon_service_active = daemon_service_active;
+                        app.workspace_files = workspace_files;
+                        app.project_names = project_names;
+                        if let Overlay::ResumePicker {
+                            ref query,
+                            all_projects,
+                            ..
+                        } = app.overlay
+                        {
+                            app.recent_chats = rt.search_chats_scoped(
+                                &app.project.id,
+                                query,
+                                all_projects,
+                            );
+                        } else if app.recent_chats.is_empty() {
+                            app.recent_chats = recent_chats;
+                        }
+                    }
+                    StartupHydration::Remote {
+                        auth_status,
+                        billing_badge,
+                        models,
+                    } => {
+                        app.signed_in = auth_status.signed_in;
+                        app.account_label = auth_status
+                            .account
+                            .as_ref()
+                            .and_then(|a| a.email.clone().or_else(|| a.name.clone()))
+                            .unwrap_or_default();
+                        if !billing_badge.is_empty() {
+                            app.billing_badge = billing_badge;
+                        }
+                        app.models = models;
+                        if app.workspace_default_model.is_none() {
+                            app.workspace_default_model =
+                                app.models.first().map(|m| m.id.clone());
+                        }
+                        if app.active_model.is_none() {
+                            app.active_model =
+                                app.resolve_model_for_agent(app.active_agent_id.as_deref());
+                        }
+                        app.refresh_context_window();
                     }
                 }
                 needs_draw = true;
@@ -1947,9 +2169,14 @@ async fn handle_term_event(
                 Overlay::RenameChat { title, .. } => {
                     title.push_str(&cleaned);
                 }
-                Overlay::ResumePicker { selected, query } => {
+                Overlay::ResumePicker {
+                    selected,
+                    query,
+                    all_projects,
+                } => {
                     query.push_str(&cleaned);
-                    app.recent_chats = rt.search_chats(&app.project.id, query);
+                    app.recent_chats =
+                        rt.search_chats_scoped(&app.project.id, query, *all_projects);
                     *selected = 0;
                 }
                 _ => {
@@ -2042,6 +2269,7 @@ async fn handle_key(
             KeyCode::Char('l') => {
                 app.items.clear();
                 app.scroll_from_bottom = 0;
+                app.transcript_rev = app.transcript_rev.wrapping_add(1);
                 return;
             }
             KeyCode::Char('u') => {
@@ -2101,6 +2329,7 @@ async fn handle_key(
                 app.overlay = Overlay::ResumePicker {
                     selected: 0,
                     query: String::new(),
+                    all_projects: false,
                 };
                 return;
             }
@@ -2109,6 +2338,7 @@ async fn handle_key(
                 app.overlay = Overlay::ResumePicker {
                     selected: 0,
                     query: String::new(),
+                    all_projects: false,
                 };
                 return;
             }
@@ -4112,9 +4342,10 @@ async fn handle_key(
             match key.code {
                 KeyCode::Esc => {
                     app.overlay = match return_to_resume {
-                        Some((sel, q)) => Overlay::ResumePicker {
+                        Some((sel, q, all_projects)) => Overlay::ResumePicker {
                             selected: sel,
                             query: q,
+                            all_projects,
                         },
                         None => Overlay::None,
                     };
@@ -4138,11 +4369,16 @@ async fn handle_key(
                             Ok(()) => {
                                 app.set_notice(format!("Renamed → {trimmed}"));
                                 app.overlay = match return_to_resume {
-                                    Some((sel, q)) => {
-                                        app.recent_chats = rt.search_chats(&app.project.id, &q);
+                                    Some((sel, q, all_projects)) => {
+                                        app.recent_chats = rt.search_chats_scoped(
+                                            &app.project.id,
+                                            &q,
+                                            all_projects,
+                                        );
                                         Overlay::ResumePicker {
                                             selected: sel.min(app.recent_chats.len().saturating_sub(1)),
                                             query: q,
+                                            all_projects,
                                         }
                                     }
                                     None => Overlay::None,
@@ -4165,12 +4401,22 @@ async fn handle_key(
         Overlay::ResumePicker {
             mut selected,
             mut query,
+            mut all_projects,
         } => {
             let count = app.recent_chats.len();
             match key.code {
                 KeyCode::Esc => {
                     app.overlay = Overlay::None;
                     return;
+                }
+                KeyCode::Tab | KeyCode::BackTab => {
+                    all_projects = !all_projects;
+                    if all_projects {
+                        app.project_names = rt.project_names();
+                    }
+                    app.recent_chats =
+                        rt.search_chats_scoped(&app.project.id, &query, all_projects);
+                    selected = 0;
                 }
                 KeyCode::Up => {
                     selected = selected.saturating_sub(1);
@@ -4190,7 +4436,7 @@ async fn handle_key(
                         app.overlay = Overlay::RenameChat {
                             chat_id: c.id.clone(),
                             title: prefill,
-                            return_to_resume: Some((selected, query)),
+                            return_to_resume: Some((selected, query, all_projects)),
                         };
                         return;
                     }
@@ -4205,7 +4451,7 @@ async fn handle_key(
                         app.overlay = Overlay::RenameChat {
                             chat_id: c.id.clone(),
                             title: prefill,
-                            return_to_resume: Some((selected, query)),
+                            return_to_resume: Some((selected, query, all_projects)),
                         };
                         return;
                     }
@@ -4216,18 +4462,18 @@ async fn handle_key(
                             app.set_notice("Stop active run first");
                         } else if rt.storage.delete_chat(&c.id).is_ok() {
                             if c.id == app.chat.id {
-                                if let Ok(fresh) = rt
-                                    .storage
-                                    .create_chat(&app.project.id, app.active_agent_id.clone())
-                                {
-                                    app.chat = fresh;
-                                    app.items.clear();
-                                    app.pending_content.clear();
-                                    app.todos.clear();
-                                    app.context_tokens = 0;
-                                }
+                                app.chat = draft_chat_summary(
+                                    &app.project.id,
+                                    app.active_agent_id.clone(),
+                                );
+                                app.items.clear();
+                                app.pending_content.clear();
+                                app.todos.clear();
+                                app.context_tokens = 0;
+                                app.transcript_rev = app.transcript_rev.wrapping_add(1);
                             }
-                            app.recent_chats = rt.search_chats(&app.project.id, &query);
+                            app.recent_chats =
+                                rt.search_chats_scoped(&app.project.id, &query, all_projects);
                             selected = selected.min(app.recent_chats.len().saturating_sub(1));
                             app.set_notice(format!("Deleted {}", c.topic));
                         }
@@ -4235,16 +4481,34 @@ async fn handle_key(
                 }
                 KeyCode::Backspace => {
                     query.pop();
-                    app.recent_chats = rt.search_chats(&app.project.id, &query);
+                    app.recent_chats =
+                        rt.search_chats_scoped(&app.project.id, &query, all_projects);
                     selected = 0;
                 }
                 KeyCode::Char(c) if !is_ctrl_only => {
                     query.push(c);
-                    app.recent_chats = rt.search_chats(&app.project.id, &query);
+                    app.recent_chats =
+                        rt.search_chats_scoped(&app.project.id, &query, all_projects);
                     selected = 0;
                 }
                 KeyCode::Enter => {
                     if let Some(c) = app.recent_chats.get(selected).cloned() {
+                        if c.project_id != app.project.id {
+                            if let Ok(proj) = rt.storage.get_project(&c.project_id) {
+                                let proj_path = std::path::PathBuf::from(&proj.path);
+                                app.git_branch = detect_git_branch(&proj_path);
+                                app.workspace_files = list_workspace_files(&proj_path, 2000);
+                                app.custom_commands =
+                                    load_custom_commands(&proj_path, rt.storage.root());
+                                app.hooks_config = HooksConfig::load_untrusted(&proj_path);
+                                app.hooks_trusted = is_workspace_hooks_trusted(
+                                    Some(rt.storage.root()),
+                                    &proj_path,
+                                );
+                                app.worktrees = list_git_worktrees(&proj_path);
+                                app.project = proj;
+                            }
+                        }
                         app.load_chat_history(rt, &c.id);
                         app.set_notice(format!("Resumed: {}", c.topic));
                     }
@@ -4253,7 +4517,11 @@ async fn handle_key(
                 }
                 _ => {}
             }
-            app.overlay = Overlay::ResumePicker { selected, query };
+            app.overlay = Overlay::ResumePicker {
+                selected,
+                query,
+                all_projects,
+            };
             return;
         }
         Overlay::SlashCommands { selected } => match key.code {
@@ -4699,6 +4967,16 @@ async fn dispatch_user_prompt(
     app.status_notice = None;
     app.status_notice_at = None;
 
+    if let Err(e) = app.ensure_chat_persisted(rt) {
+        app.is_running = false;
+        app.run_started_at = None;
+        app.items.push(TranscriptItem::System {
+            text: format!("Failed to create chat: {e}"),
+            is_error: true,
+        });
+        return;
+    }
+
     let req = SendMessageRequest {
         chat_id: app.chat.id.clone(),
         content: text,
@@ -4740,6 +5018,26 @@ async fn dispatch_user_prompt(
     }
 }
 
+/// In-memory unsaved draft chat used on startup, `/new`, and workspace switch
+/// so opening the CLI without sending a message never leaves an empty `.jsonl`
+/// file on disk. Persisted lazily by `App::ensure_chat_persisted` on first send.
+fn draft_chat_summary(project_id: &str, agent_id: Option<String>) -> ChatSummary {
+    let now = chrono::Utc::now().to_rfc3339();
+    ChatSummary {
+        id: String::new(),
+        project_id: project_id.to_string(),
+        topic: "New chat".to_string(),
+        agent_id,
+        starred: false,
+        created_at: now.clone(),
+        updated_at: now,
+        last_message_at: None,
+        run: None,
+        parent_chat_id: None,
+        match_snippet: None,
+    }
+}
+
 fn is_default_chat_topic(topic: &str) -> bool {
     matches!(
         topic.trim(),
@@ -4756,6 +5054,10 @@ fn rename_chat_topic(
     let clean = new_topic.trim();
     if clean.is_empty() {
         return Err("Title cannot be empty".to_string());
+    }
+    if chat_id.is_empty() {
+        app.chat.topic = clean.to_string();
+        return Ok(());
     }
     let mut summary = if app.chat.id == chat_id {
         app.chat.clone()
@@ -4975,6 +5277,10 @@ async fn execute_slash_command(
                 app.set_notice("Stop active run first");
                 return;
             }
+            if app.chat.id.is_empty() {
+                app.set_notice("Nothing to undo yet");
+                return;
+            }
             let repo = std::path::Path::new(&app.project.path);
             match ajelix_desktop_lib::checkpoints::list_checkpoints(repo, &app.chat.id).await {
                 Ok(list) if !list.is_empty() => {
@@ -5097,6 +5403,10 @@ async fn execute_slash_command(
                 app.set_notice("Compaction already in progress…");
                 return;
             }
+            if app.chat.id.is_empty() {
+                app.set_notice("Nothing to compact yet");
+                return;
+            }
             let Some(tx) = app.compact_tx.clone() else {
                 return;
             };
@@ -5141,27 +5451,24 @@ async fn execute_slash_command(
                 app.set_notice("Wait for active operation to finish");
                 return;
             }
-            if let Ok(new_chat) = rt
-                .storage
-                .create_chat(&app.project.id, app.active_agent_id.clone())
-            {
-                app.chat = new_chat;
-                app.chat_model_override = None;
-                app.active_model = app.resolve_model_for_agent(app.active_agent_id.as_deref());
-                app.refresh_context_window();
-                app.items.clear();
-                app.pending_content.clear();
-                app.todos.clear();
-                app.context_tokens = 0;
-                app.scroll_from_bottom = 0;
-                app.set_notice("New conversation");
-            }
+            app.chat = draft_chat_summary(&app.project.id, app.active_agent_id.clone());
+            app.chat_model_override = None;
+            app.active_model = app.resolve_model_for_agent(app.active_agent_id.as_deref());
+            app.refresh_context_window();
+            app.items.clear();
+            app.pending_content.clear();
+            app.todos.clear();
+            app.context_tokens = 0;
+            app.scroll_from_bottom = 0;
+            app.transcript_rev = app.transcript_rev.wrapping_add(1);
+            app.set_notice("New conversation");
         }
         "/resume" | "/search" => {
-            app.recent_chats = rt.search_chats(&app.project.id, arg);
+            app.recent_chats = rt.search_chats_fast(&app.project.id, arg);
             app.overlay = Overlay::ResumePicker {
                 selected: 0,
                 query: arg.to_string(),
+                all_projects: false,
             };
         }
         "/tools" => {
@@ -5257,6 +5564,7 @@ async fn execute_slash_command(
             app.items.clear();
             app.pending_content.clear();
             app.scroll_from_bottom = 0;
+            app.transcript_rev = app.transcript_rev.wrapping_add(1);
         }
         "/help" => {
             app.items.push(TranscriptItem::System {
