@@ -302,6 +302,15 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/quit", "Quit"),
 ];
 
+#[derive(Clone, Debug)]
+pub struct RetryStatus {
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub delay_ms: u64,
+    pub reason: String,
+    pub started_at: Instant,
+}
+
 pub struct App {
     pub project: Project,
     pub git_branch: Option<String>,
@@ -349,6 +358,7 @@ pub struct App {
 
     pub is_running: bool,
     pub run_started_at: Option<Instant>,
+    pub retry_status: Option<RetryStatus>,
     pub is_compacting: bool,
     pub compact_started_at: Option<Instant>,
     pub compact_before_tokens: u64,
@@ -717,6 +727,7 @@ impl App {
     fn load_chat_history(&mut self, rt: &CliRuntime, chat_id: &str) {
         self.items.clear();
         self.pending_content.clear();
+        self.retry_status = None;
         self.context_tokens = 0;
         self.transcript_rev = self.transcript_rev.wrapping_add(1);
         let tasks_path = rt
@@ -922,11 +933,13 @@ impl App {
                 let data: Value = serde_json::from_str(&run_ev.data).unwrap_or(Value::Null);
                 match run_ev.event.as_str() {
                     "content" => {
+                        self.retry_status = None;
                         if let Some(delta) = data.get("content").and_then(Value::as_str) {
                             self.pending_content.push_str(delta);
                         }
                     }
                     "reasoning" => {
+                        self.retry_status = None;
                         if let Some(delta) = data.get("reasoning").and_then(Value::as_str) {
                             if let Some(TranscriptItem::Assistant { reasoning, .. }) =
                                 self.items.last_mut()
@@ -941,6 +954,7 @@ impl App {
                         }
                     }
                     "tool_start" => {
+                        self.retry_status = None;
                         self.drain_smooth_stream(true);
                         let call_id = data
                             .get("toolCallId")
@@ -1116,6 +1130,7 @@ impl App {
                         }
                     }
                     "error" => {
+                        self.retry_status = None;
                         self.drain_smooth_stream(true);
                         for it in self.items.iter_mut() {
                             if let TranscriptItem::Tool {
@@ -1146,6 +1161,7 @@ impl App {
                         });
                     }
                     "cancelled" => {
+                        self.retry_status = None;
                         self.drain_smooth_stream(true);
                         for it in self.items.iter_mut() {
                             if let TranscriptItem::Tool {
@@ -1185,7 +1201,41 @@ impl App {
                         }
                     }
                     "retrying" => {
-                        self.set_notice("Network hiccup — retrying stream…");
+                        let attempt = data
+                            .get("attempt")
+                            .or_else(|| data.pointer("/metadata/attempt"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1) as u32;
+                        let max_attempts = data
+                            .get("maxAttempts")
+                            .or_else(|| data.pointer("/metadata/maxAttempts"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32;
+                        let delay_ms = data
+                            .get("delayMs")
+                            .or_else(|| data.pointer("/metadata/delayMs"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let reason = data
+                            .get("reason")
+                            .or_else(|| data.pointer("/metadata/reason"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let label = if max_attempts > 0 {
+                            format!("Retrying {attempt}/{max_attempts}…")
+                        } else {
+                            format!("Retrying attempt {attempt}…")
+                        };
+                        self.retry_status = Some(RetryStatus {
+                            attempt,
+                            max_attempts,
+                            delay_ms,
+                            reason,
+                            started_at: Instant::now(),
+                        });
+                        self.set_notice(label);
                     }
                     "checkpoint" => {
                         let phase = data
@@ -1242,6 +1292,7 @@ impl App {
                     .unwrap_or(0.0);
                 self.is_running = false;
                 self.run_started_at = None;
+                self.retry_status = None;
                 self.is_compacting = false;
                 self.compact_started_at = None;
                 self.pending_approval = None;
@@ -1435,6 +1486,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         history_idx: None,
         is_running: false,
         run_started_at: None,
+        retry_status: None,
         is_compacting: false,
         compact_started_at: None,
         compact_before_tokens: 0,
@@ -4961,6 +5013,7 @@ async fn dispatch_user_prompt(
     app.scroll_from_bottom = 0;
     app.is_running = true;
     app.run_started_at = Some(Instant::now());
+    app.retry_status = None;
     app.turn_tool_count = 0;
     app.turn_added = 0;
     app.turn_removed = 0;

@@ -322,6 +322,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         });
         let phase_label = if app.is_compacting {
             "Compacting context".to_string()
+        } else if let Some(retry) = &app.retry_status {
+            format_retry_phase(retry, false)
         } else if let Some(t) = active_tool {
             format!("Running {t}")
         } else if is_writing_phase(app) {
@@ -526,6 +528,8 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 "Compacting context".to_string()
             }
+        } else if let Some(retry) = &app.retry_status {
+            format_retry_phase(retry, true)
         } else if let Some(tool) = active_tool {
             format!("Running {tool}")
         } else if is_writing_phase(app) {
@@ -2227,6 +2231,37 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
             .min(prompt_col[1].y + prompt_col[1].height.saturating_sub(1));
         f.set_cursor_position((cx, cy));
     }
+}
+
+/// Formats an active model/network retry into a live status label, e.g.
+/// `Retrying 1/12 in 3s · 503 Service Unavailable`.
+fn format_retry_phase(retry: &super::RetryStatus, include_reason: bool) -> String {
+    let count = if retry.max_attempts > 0 {
+        format!("Retrying {}/{}", retry.attempt, retry.max_attempts)
+    } else {
+        format!("Retrying #{}", retry.attempt)
+    };
+    let elapsed_ms = retry.started_at.elapsed().as_millis() as u64;
+    let rem_ms = retry.delay_ms.saturating_sub(elapsed_ms);
+    let with_countdown = if rem_ms >= 500 {
+        let secs = rem_ms.div_ceil(1000);
+        format!("{count} in {secs}s")
+    } else {
+        count
+    };
+    if include_reason && !retry.reason.is_empty() {
+        let one_line = retry
+            .reason
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !one_line.is_empty() {
+            let (clipped, _) = clip_str_to_width(one_line, 56);
+            return format!("{with_countdown} · {clipped}");
+        }
+    }
+    with_countdown
 }
 
 /// True once the current assistant step has started emitting prose (either still
