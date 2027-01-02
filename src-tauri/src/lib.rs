@@ -158,6 +158,8 @@ pub fn run() {
             commands::chats_list_all,
             commands::chat_create,
             commands::chat_get,
+            commands::chat_get_export,
+            commands::save_markdown_dialog,
             commands::chat_rename,
             commands::chat_star,
             commands::chat_delete,

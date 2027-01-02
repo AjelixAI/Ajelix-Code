@@ -630,6 +630,14 @@ async function dispatch(path, init = {}) {
     if (method === 'DELETE') failure('The workspace cannot be deleted.', 400);
   }
 
+  if (pathname === '/api/export/markdown' && method === 'POST') {
+    const savedPath = await command('save_markdown_dialog', {
+      defaultName: body?.filename || 'chat.md',
+      content: typeof body?.content === 'string' ? body.content : '',
+    });
+    return response({ savedPath: savedPath || null, cancelled: !savedPath });
+  }
+
   // Chats and run operations.
   if (pathname === '/api/bootstrap') return response(await command('app_bootstrap'));
   // Sidebar tree: every session across every project, one call.
@@ -652,6 +660,10 @@ async function dispatch(path, init = {}) {
       return response(await command('tasks_list', { chatId: id }));
     }
     if (method === 'GET') {
+      if (query.get('all') === '1') {
+        const history = await command('chat_get_export', { chatId: id });
+        return response({ ...mapHistory(history), hasMore: false });
+      }
       const [history, todos] = await Promise.all([
         command('chat_get', { chatId: id }),
         command('tasks_list', { chatId: id }),

@@ -478,6 +478,50 @@ pub async fn chat_get(
 }
 
 #[tauri::command]
+pub async fn chat_get_export(
+    chat_id: String,
+    state: State<'_, HostedState>,
+) -> CommandResult<ChatHistory> {
+    let state = state.inner().clone();
+    blocking(move || state.storage.load_chat(&chat_id)).await
+}
+
+/// Native Save-As dialog + UTF-8 file write for Markdown exports.
+/// Keeping the dialog and the write in one command ensures JS can never name
+/// an arbitrary filesystem path — only the destination the user picks.
+#[tauri::command]
+pub async fn save_markdown_dialog(
+    default_name: String,
+    content: String,
+    app: tauri::AppHandle,
+) -> CommandResult<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    blocking(move || {
+        let safe_name = if default_name.trim().is_empty() {
+            "chat.md".to_string()
+        } else {
+            default_name
+        };
+        let picked = app
+            .dialog()
+            .file()
+            .set_file_name(&safe_name)
+            .add_filter("Markdown", &["md"])
+            .blocking_save_file();
+        let Some(file_path) = picked else {
+            return Ok(None);
+        };
+        let path = file_path
+            .into_path()
+            .map_err(|e| crate::error::error(format!("invalid save path: {e}")))?;
+        std::fs::write(&path, content.as_bytes())
+            .map_err(|e| crate::error::error(format!("could not write {}: {e}", path.display())))?;
+        Ok(Some(path.display().to_string()))
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn chat_rename(
     chat_id: String,
     topic: String,

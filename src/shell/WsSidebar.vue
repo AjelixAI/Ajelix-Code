@@ -28,6 +28,12 @@ import { useToast } from '../ui/toast.js';
 import UiSpinner from '../components/UiSpinner.vue';
 import { api as apiFetch, ApiUnauthorized, chooseProjectFolder } from '../utils/api.js';
 import * as history from '../utils/history.js';
+import {
+  sanitizeExportFilename,
+  fetchAllChatMessages,
+  formatChatMarkdown,
+  downloadMarkdownBlob,
+} from '../utils/exportMarkdown.js';
 import { WsMenu, WsMenuItem, WsMenuDivider, WsDialog, WsInput, WsButton, WsIcon, WsContextMenu } from '../ui/index.js';
 
 const open = defineModel('open', { type: Boolean, default: false });
@@ -516,40 +522,38 @@ async function remove(c) {
   });
 }
 
-// Export: pull full history and synthesize a .md transcript client-side.
-// Same fail-soft contract as other sidebar ops — toast on failure, no state.
+// Export: pull full history (all turns) and write a .md transcript.
+// On native desktop, open the OS Save As dialog via Rust so WebView2 never
+// silently drops large blob downloads. In browser mode, defer blob revocation.
+const exportingChats = new Set();
 async function exportMarkdown(c) {
   rowMenuOpen.value = false;
+  if (!c) return;
   const id = chatIdOf(c);
+  if (!id || exportingChats.has(id)) return;
+  exportingChats.add(id);
   try {
-    const data = await apiFetch('/api/chats/' + id);
-    const turns = history.loadHistoryRows(data.messages || [])
-      .filter(t => t.role === 'user' || t.role === 'assistant' || t.role === 'system');
+    const rawMessages = await fetchAllChatMessages(id, apiFetch);
+    const turns = history.loadHistoryRows(rawMessages);
     const title = chatTitle(c);
-    const lines = ['# ' + title, ''];
-    for (const t of turns) {
-      const who = t.role === 'user' ? 'You' : 'AjelixCode';
-      const body = typeof t.content === 'string' ? t.content
-        : Array.isArray(t.content) ? t.content.filter(p => p.type === 'text').map(p => p.text).join('\n')
-        : '';
-      const reasoning = typeof t.reasoning === 'string' ? t.reasoning.trim() : '';
-      lines.push('**' + who + '**:', '');
-      if (t.role === 'assistant' && reasoning) {
-        lines.push('<details>', '<summary>Reasoning</summary>', '', reasoning, '', '</details>', '');
+    const markdown = formatChatMarkdown(title, turns, 'AjelixCode');
+    const filename = sanitizeExportFilename(title);
+    if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+      const res = await apiFetch('/api/export/markdown', {
+        method: 'POST',
+        body: { filename, content: markdown },
+      });
+      if (res && !res.cancelled) {
+        toast.add({ severity: 'success', summary: 'Exported as Markdown', detail: res.savedPath || filename, life: 3500 });
       }
-      lines.push(body.trim() || (reasoning ? '' : '_(empty)_'), '');
+    } else {
+      downloadMarkdownBlob(filename, markdown);
+      toast.add({ severity: 'success', summary: 'Exported as Markdown', detail: filename, life: 3000 });
     }
-    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = title.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').toLowerCase() + '.md';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
   } catch (e) {
     if (!(e instanceof ApiUnauthorized)) toast.add({ severity: 'error', summary: 'Export failed', detail: 'Could not export the chat. Please try again.', life: 3500 });
+  } finally {
+    exportingChats.delete(id);
   }
 }
 
