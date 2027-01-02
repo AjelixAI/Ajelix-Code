@@ -72,6 +72,7 @@ const BILLING_SUMMARY_URL: &str = "https://console.api.ajelix.com/cloud/v1/billi
 pub const USER_AGENT: &str = concat!("ajelix-code/", env!("CARGO_PKG_VERSION"));
 const KEYRING_SERVICE: &str = "com.ajelix.desktop";
 const KEYRING_REFRESH_USER: &str = "oidc-refresh-token";
+const KEYRING_ACCESS_USER: &str = "oidc-access-token";
 const ACCOUNT_FILE: &str = "account.json";
 /// Zero-config environment variable for authenticating Ajelix Cloud in CI/CD,
 /// containers, and headless SSH sessions without interactive OIDC sign-in.
@@ -786,6 +787,7 @@ impl AuthManager {
         }
 
         let mut cache = self.cache.lock().await;
+        let _ = write_shared_access_token(&cached_token).await;
         cache.access_token = Some(cached_token);
         cache.account = Some(account.clone());
         Ok(account)
@@ -820,6 +822,7 @@ impl AuthManager {
         // Attempt both removals even if one fails, and clear memory first so no
         // subsequent API call can reuse the old access token.
         self.clear_cache().await;
+        let _ = delete_shared_access_token().await;
         let keyring_result = delete_refresh_token().await;
         let storage_result = remove_account(&self.data_dir).await;
         keyring_result?;
@@ -1130,50 +1133,101 @@ impl AuthManager {
 
     /// Called with `refresh_lock` held.
     async fn refresh_access_token(&self) -> Result<String> {
-        let refresh_token = read_refresh_token()
-            .await?
-            .ok_or_else(|| AuthError::new(AuthErrorKind::NotSignedIn, "not signed in"))?;
+        // Serialize token refreshes across concurrent CLI and Desktop processes
+        // sharing the same rolling refresh token on this machine.
+        let _xproc_guard = acquire_cross_process_refresh_lock(&self.data_dir).await;
+
+        // First check if another CLI/Desktop process already refreshed and stored
+        // a still-usable access token. If so, reuse it with zero network call and
+        // zero refresh-token rotation!
+        if let Some(shared) = read_shared_access_token().await {
+            if token_is_usable(shared.expires_at) {
+                let value = shared.value.clone();
+                self.cache.lock().await.access_token = Some(shared);
+                return Ok(value);
+            }
+        }
+
         let discovery = self.discovery().await?;
         let endpoint = discovery.endpoint(
             &discovery.token_endpoint,
             "invalid token endpoint in OIDC discovery",
         )?;
-        let response = send(
-            self.client()?.post(endpoint).form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", CLIENT_ID),
-                ("refresh_token", refresh_token.as_str()),
-            ]),
-            "access-token refresh failed",
-        )
-        .await?;
 
-        let token_response = match token_response(response, true).await {
-            Ok(token_response) => token_response,
-            Err(error) if error.kind() == AuthErrorKind::RefreshRevoked => {
-                self.clear_cache().await;
-                let _ = delete_refresh_token().await;
-                let _ = remove_account(&self.data_dir).await;
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        };
-        let access_token = require_access_token(&token_response)?.to_owned();
-        let expires_at = token_expiry(token_response.expires_in)?;
+        let mut refresh_token = read_refresh_token()
+            .await?
+            .ok_or_else(|| AuthError::new(AuthErrorKind::NotSignedIn, "not signed in"))?;
 
-        // RFC 6749 permits omitting refresh_token when it is unchanged. Persist
-        // a supplied rotation before exposing the new access token to callers.
-        if let Some(rotated) = nonempty(token_response.refresh_token) {
-            if rotated != refresh_token {
-                write_refresh_token(&rotated).await?;
+        for attempt in 0..2 {
+            let response = send(
+                self.client()?.post(endpoint.clone()).form(&[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", CLIENT_ID),
+                    ("refresh_token", refresh_token.as_str()),
+                ]),
+                "access-token refresh failed",
+            )
+            .await?;
+
+            match token_response(response, true).await {
+                Ok(token_response) => {
+                    let access_token = require_access_token(&token_response)?.to_owned();
+                    let expires_at = token_expiry(token_response.expires_in)?;
+
+                    // RFC 6749 permits omitting refresh_token when it is unchanged. Persist
+                    // a supplied rotation before exposing the new access token to callers.
+                    if let Some(rotated) = nonempty(token_response.refresh_token) {
+                        if rotated != refresh_token {
+                            write_refresh_token(&rotated).await?;
+                        }
+                    }
+
+                    let cached = CachedAccessToken {
+                        value: access_token.clone(),
+                        expires_at,
+                    };
+                    let _ = write_shared_access_token(&cached).await;
+                    self.cache.lock().await.access_token = Some(cached);
+                    return Ok(access_token);
+                }
+                Err(error) if error.kind() == AuthErrorKind::RefreshRevoked => {
+                    // Before wiping local credentials, check whether another process
+                    // rotated the refresh token (or wrote a fresh access token) while
+                    // we were in flight.
+                    if attempt == 0 {
+                        if let Some(shared) = read_shared_access_token().await {
+                            if token_is_usable(shared.expires_at) {
+                                let value = shared.value.clone();
+                                self.cache.lock().await.access_token = Some(shared);
+                                return Ok(value);
+                            }
+                        }
+                        if let Ok(Some(latest)) = read_refresh_token().await {
+                            if latest != refresh_token {
+                                refresh_token = latest;
+                                continue;
+                            }
+                        }
+                    }
+                    self.clear_cache().await;
+                    // Only delete the stored token if it is still the revoked one.
+                    if read_refresh_token().await.ok().flatten().as_deref()
+                        == Some(refresh_token.as_str())
+                    {
+                        let _ = delete_shared_access_token().await;
+                        let _ = delete_refresh_token().await;
+                        let _ = remove_account(&self.data_dir).await;
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
             }
         }
 
-        self.cache.lock().await.access_token = Some(CachedAccessToken {
-            value: access_token.clone(),
-            expires_at,
-        });
-        Ok(access_token)
+        Err(AuthError::new(
+            AuthErrorKind::RefreshRevoked,
+            "sign-in expired or was revoked; sign in again",
+        ))
     }
 
     async fn account_metadata(&self) -> Result<Option<Account>> {
@@ -1671,6 +1725,111 @@ impl CallbackParameters {
         }
         Ok(Self { state, code, error })
     }
+}
+
+struct CrossProcessRefreshLock {
+    path: PathBuf,
+}
+
+impl Drop for CrossProcessRefreshLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Best-effort cross-process lockfile so concurrent CLI and Desktop instances
+/// serialize rolling refresh-token exchanges instead of revoking each other.
+async fn acquire_cross_process_refresh_lock(data_dir: &Path) -> Option<CrossProcessRefreshLock> {
+    const LOCK_FILE: &str = "auth-refresh.lock";
+    const STALE_AFTER: Duration = Duration::from_secs(20);
+    const MAX_WAIT: Duration = Duration::from_secs(12);
+
+    let lock_path = data_dir.join(LOCK_FILE);
+    let _ = std::fs::create_dir_all(data_dir);
+    let deadline = Instant::now() + MAX_WAIT;
+
+    loop {
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let _ = std::io::Write::write_all(
+                    &mut file,
+                    format!("{}\n", std::process::id()).as_bytes(),
+                );
+                return Some(CrossProcessRefreshLock { path: lock_path });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = std::fs::metadata(&lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().unwrap_or_default() >= STALE_AFTER {
+                            let _ = std::fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+async fn read_shared_access_token() -> Option<CachedAccessToken> {
+    let raw = task::spawn_blocking(|| {
+        crate::secrets::KeyringSecrets
+            .get_optional(KEYRING_ACCESS_USER)
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()??;
+    let (exp_str, token) = raw.split_once(':')?;
+    let exp_secs: u64 = exp_str.parse().ok()?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let remaining = exp_secs.checked_sub(now_secs)?;
+    let value = nonempty(Some(token.to_owned()))?;
+    Some(CachedAccessToken {
+        value,
+        expires_at: Instant::now() + Duration::from_secs(remaining),
+    })
+}
+
+async fn write_shared_access_token(cached: &CachedAccessToken) -> Result<()> {
+    let remaining = cached
+        .expires_at
+        .saturating_duration_since(Instant::now())
+        .as_secs();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let exp_secs = now_secs.saturating_add(remaining);
+    let payload = format!("{exp_secs}:{}", cached.value);
+    task::spawn_blocking(move || {
+        use crate::secrets::SecretStore;
+        let _ = crate::secrets::KeyringSecrets.set(KEYRING_ACCESS_USER, &payload);
+    })
+    .await
+    .map_err(|_| AuthError::new(AuthErrorKind::Keyring, "credential task failed"))?;
+    Ok(())
+}
+
+async fn delete_shared_access_token() -> Result<()> {
+    let _ = task::spawn_blocking(|| {
+        use crate::secrets::SecretStore;
+        let _ = crate::secrets::KeyringSecrets.delete(KEYRING_ACCESS_USER);
+    })
+    .await;
+    Ok(())
 }
 
 async fn read_refresh_token() -> Result<Option<String>> {
