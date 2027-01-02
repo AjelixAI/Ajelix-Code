@@ -99,9 +99,9 @@ const grouped = computed(() => {
     const last = out[out.length - 1];
     if (item.kind === 'step') {
       if (last && last.kind === 'steps') last.tools.push(item.tool);
-      else out.push({ kind: 'steps', tools: [item.tool] });
+      else out.push({ kind: 'steps', tools: [item.tool], key: item.key });
     } else {
-      out.push({ kind: 'prose', text: item.text });
+      out.push({ kind: 'prose', text: item.text, key: item.key });
     }
   }
   return out;
@@ -112,18 +112,23 @@ defineExpose({ timeline });
 
 <template>
   <div v-if="timeline" class="steps">
-    <template v-for="(group, gi) in grouped" :key="gi">
+    <template v-for="(group, gi) in grouped" :key="group.key">
       <!-- Prose stays OPEN body text, unboxed: that is how every other turn
            renders it, and boxing it would make a turn with steps look like a
-           different product. -->
-      <div v-if="group.kind === 'prose'" class="steps-prose">
+           different product. Memoized so settled prose segments skip re-diffing
+           while tokens stream at the tail. -->
+      <div v-if="group.kind === 'prose'"
+           v-memo="[group.text, streaming && gi === grouped.length - 1]"
+           class="steps-prose">
         <ProseBody :markdown="group.text" :live="streaming && gi === grouped.length - 1" />
       </div>
       <!-- A RUN of consecutive steps is ONE card, the same surface/border/radius
            as the grouped tool card it replaces — but with every row visible, so
            the order survives. -->
       <div v-else class="steps-card">
-        <ToolStep v-for="t in group.tools" :key="t.id" :tool="t" :streaming="streaming" />
+        <ToolStep v-for="t in group.tools" :key="t.id"
+                  v-memo="[t.status, t.result, t.arguments, t.finishedAt]"
+                  :tool="t" :streaming="streaming" />
       </div>
     </template>
   </div>

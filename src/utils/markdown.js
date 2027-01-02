@@ -68,8 +68,41 @@ export function artifactMetaOf(a) {
 //   defuseFilenameAutolinks bare "x.md" → `x.md` ('.md' is a real TLD)
 //   wrapWorkspacePaths     paths → <file-pill> / clean names
 //   hoistArtifacts         large html/svg/mermaid fences → artifact chips
+const FOR_DISPLAY_CACHE_MAX = 256;
+const forDisplayCache = new Map();
+
+function hasUnclosedFence(raw) {
+  if (!raw.includes('```')) return false;
+  let count = 0;
+  const re = /(?:^|\n) {0,3}```/g;
+  while (re.exec(raw) !== null) count++;
+  return (count & 1) === 1;
+}
+
 export function forDisplay(raw) {
-  return hoistArtifacts(wrapWorkspacePaths(defuseFilenameAutolinks(demoteLatexFences(raw || '')), true));
+  const input = raw || '';
+  if (!input) return { text: '', keys: [] };
+  // Cache settled markdown outputs (balanced fences, <= 64 KiB) so switching
+  // chats, expanding history windows, and scrolling never re-run the regex
+  // transform pipeline. Unclosed live fences still run fresh so live artifact
+  // chips update smoothly.
+  const cacheable = input.length <= 65536 && !hasUnclosedFence(input);
+  if (cacheable) {
+    const hit = forDisplayCache.get(input);
+    if (hit !== undefined) {
+      forDisplayCache.delete(input);
+      forDisplayCache.set(input, hit);
+      return hit;
+    }
+  }
+  const out = hoistArtifacts(wrapWorkspacePaths(defuseFilenameAutolinks(demoteLatexFences(input)), true));
+  if (cacheable) {
+    if (forDisplayCache.size >= FOR_DISPLAY_CACHE_MAX) {
+      forDisplayCache.delete(forDisplayCache.keys().next().value);
+    }
+    forDisplayCache.set(input, out);
+  }
+  return out;
 }
 
 // Fenced ```latex blocks: models often emit math this way, but a code fence

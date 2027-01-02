@@ -19,27 +19,16 @@
   affordance. Delegation (useProseDelegation) attaches on the prose
   container HERE.
 -->
-<script setup>
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { Markdown } from 'vue-stream-markdown';
-import { smComponents as components, smHardenOptions as hardenOptions, smExtensions as extensions, smUiComponents } from '../utils/smConfig.js';
-import { forDisplay } from '../utils/markdown.js';
-import { useProseDelegation } from '../composables/useProseDelegation.js';
+<script>
+// Single module-level ref-counted scroll/resize listener shared across ALL
+// mounted ProseBody instances. Previously each ProseBody attached its own
+// capture-phase `window` scroll listener (200-600 listeners in a long chat),
+// making every scroll event in the entire app — including the Explorer sidebar
+// — schedule hundreds of rAF DOM queries.
+let activeProseHosts = 0;
+let dismissRaf = null;
 
-const { onProseClick, onChipKeydown } = useProseDelegation();
-
-// Stranded teleported overlays: the table-view dropdown (CSV/TSV/Markdown)
-// teleports to <body> with absolute page coordinates and can fail to dismiss
-// when a scroll/re-render races its outside-click close — leaving it stranded
-// mid-page over the table. The host can't reach the library's open-state, but
-// the overlay is a plain DOM node (body > [data-stream-markdown="tooltip"]).
-// On scroll/resize, remove overlays that no longer intersect any live table
-// area — exactly the "dismiss it" the library would have done.
 function dismissStrandedSmTooltips() {
-  // Fires per scroll EVENT — and while a stream follows, the pin generates
-  // ~60 scroll events/s. Coalesce to one body query + rect pass per frame:
-  // the overlay check is only needed once the user actually scrolled, and
-  // a rAF tick is far more granular than any dismiss decision requires.
   if (dismissRaf != null) return;
   dismissRaf = requestAnimationFrame(() => {
     dismissRaf = null;
@@ -53,7 +42,34 @@ function dismissStrandedSmTooltips() {
     }
   });
 }
-let dismissRaf = null;
+
+function retainTooltipCleanup() {
+  if (++activeProseHosts === 1) {
+    window.addEventListener('scroll', dismissStrandedSmTooltips, { capture: true, passive: true });
+    window.addEventListener('resize', dismissStrandedSmTooltips, { passive: true });
+  }
+}
+
+function releaseTooltipCleanup() {
+  if (activeProseHosts > 0 && --activeProseHosts === 0) {
+    window.removeEventListener('scroll', dismissStrandedSmTooltips, { capture: true });
+    window.removeEventListener('resize', dismissStrandedSmTooltips);
+    if (dismissRaf != null) {
+      cancelAnimationFrame(dismissRaf);
+      dismissRaf = null;
+    }
+  }
+}
+</script>
+
+<script setup>
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { Markdown } from 'vue-stream-markdown';
+import { smComponents as components, smHardenOptions as hardenOptions, smExtensions as extensions, smUiComponents } from '../utils/smConfig.js';
+import { forDisplay } from '../utils/markdown.js';
+import { useProseDelegation } from '../composables/useProseDelegation.js';
+
+const { onProseClick, onChipKeydown } = useProseDelegation();
 
 // Hoist artifact-fence pairs into the shared store (utils/markdown.js) and
 // wrap workspace paths into <file-pill> tags BEFORE the parser sees the
@@ -102,15 +118,13 @@ watch(() => props.markdown, (src) => {
     runTransform();
   }
 }, { immediate: true });
-onBeforeUnmount(() => { if (transformRaf != null) cancelAnimationFrame(transformRaf); if (dismissRaf != null) cancelAnimationFrame(dismissRaf); });
+onBeforeUnmount(() => {
+  if (transformRaf != null) cancelAnimationFrame(transformRaf);
+  releaseTooltipCleanup();
+});
 
 onMounted(() => {
-  window.addEventListener('scroll', dismissStrandedSmTooltips, { capture: true, passive: true });
-  window.addEventListener('resize', dismissStrandedSmTooltips);
-});
-onBeforeUnmount(() => {
-  window.removeEventListener('scroll', dismissStrandedSmTooltips, { capture: true });
-  window.removeEventListener('resize', dismissStrandedSmTooltips);
+  retainTooltipCleanup();
 });
 </script>
 
@@ -118,7 +132,11 @@ onBeforeUnmount(() => {
   <!-- .prose keeps ajelix.css's global markdown rules (lists, inline code,
        code cards); scoped overrides below retune typography to tokens. -->
   <div class="prose prose-body" @click="onProseClick" @keydown="onChipKeydown">
-    <Markdown :content="hoistRef.text" :mode="'static'" :extensions="extensions" :components="components" :harden-options="hardenOptions" :ui-components="smUiComponents" class="sm-host" data-streaming-host />
+    <!-- mode: the LIVE row uses the library's incremental parser ('streaming'),
+         which extends the document model per chunk instead of re-parsing the
+         whole growing document O(N^2) on every update. Settled rows stay
+         'static' so they parse once with no trailing caret. -->
+    <Markdown :content="hoistRef.text" :mode="props.live ? 'streaming' : 'static'" :enable-animate="false" :extensions="extensions" :components="components" :harden-options="hardenOptions" :ui-components="smUiComponents" class="sm-host" data-streaming-host />
   </div>
 </template>
 

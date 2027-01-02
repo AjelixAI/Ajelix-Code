@@ -54,9 +54,10 @@ const duration = computed(() => {
 const preview = computed(() => {
   const r = props.tool.result;
   if (r == null || props.tool.status !== 'completed') return '';
-  // First non-empty line, and skip a bare "exit_code: N" preamble so a bash
-  // row shows something meaningful rather than the envelope.
-  const lines = String(r).split('\n').map((l) => l.trim()).filter(Boolean);
+  // Inspect only the leading slice instead of splitting an entire 32 KB tool
+  // output into thousands of strings just to show one truncated line.
+  const head = String(r).slice(0, 512);
+  const lines = head.split('\n').map((l) => l.trim()).filter(Boolean);
   const first = lines.find((l) => !/^exit_code:\s*-?\d+$/i.test(l)) || lines[0] || '';
   return first.length > 120 ? first.slice(0, 120) + '…' : first;
 });

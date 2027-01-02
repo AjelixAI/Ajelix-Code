@@ -60,12 +60,12 @@ const displayRows = computed(() => {
 });
 
 // ── Live DOM sliding window ──
-// Keeps at most `windowSize` (default 40) most-recent turns mounted in the DOM
+// Keeps at most `windowSize` (default 20) most-recent turns mounted in the DOM
 // even during multi-day continuous sessions. Scrolling near the top expands the
-// window smoothly (+30 rows at a time, preserving scroll position) before paging
+// window smoothly (+12 rows at a time, preserving scroll position) before paging
 // older server history.
-const INITIAL_WINDOW = 40;
-const WINDOW_STEP = 30;
+const INITIAL_WINDOW = 20;
+const WINDOW_STEP = 12;
 const windowSize = ref(INITIAL_WINDOW);
 const hiddenRowCount = computed(() => Math.max(0, displayRows.value.length - windowSize.value));
 const visibleRows = computed(() => {
@@ -77,9 +77,14 @@ async function revealEarlierRows() {
   if (hiddenRowCount.value <= 0) return false;
   const c = scroller.value;
   const prevHeight = c ? c.scrollHeight : 0;
+  if (c) c.style.overflowAnchor = 'none';
   windowSize.value += WINDOW_STEP;
   await nextTick();
-  if (c) c.scrollTop += (c.scrollHeight - prevHeight);
+  if (c) {
+    c.scrollTop += (c.scrollHeight - prevHeight);
+    lastScrollTop = c.scrollTop;
+    c.style.overflowAnchor = '';
+  }
   return true;
 }
 
@@ -94,16 +99,36 @@ async function revealEarlierRows() {
 const stick = ref(true);
 const AT_BOTTOM_PX = 30;
 let lastScrollTop = 0;
+let userReleasedAt = 0;
+let programmaticScrollUntil = 0;
+function markUserReleased() {
+  stick.value = false;
+  userReleasedAt = performance.now();
+}
+function pinScrollTopToBottom(c) {
+  programmaticScrollUntil = performance.now() + 120;
+  c.scrollTop = c.scrollHeight - c.clientHeight;
+  lastScrollTop = c.scrollTop;
+}
 function onScroll() {
   const c = scroller.value;
   if (!c) return;
+  const now = performance.now();
   const dist = c.scrollHeight - c.scrollTop - c.clientHeight;
-  const movedUp = c.scrollTop < lastScrollTop - 4;
+  const movedUp = c.scrollTop < lastScrollTop - 1;
+  const movedDown = c.scrollTop > lastScrollTop + 1;
   lastScrollTop = c.scrollTop;
-  // Direction, not distance, is intent: a small upward nudge inside the
-  // 30px band must release, and scrolling back down to the bottom re-arms.
-  if (movedUp) stick.value = false;
-  else if (dist <= AT_BOTTOM_PX) {
+  // Direction, not distance, is intent: any upward nudge releases immediately,
+  // and programmatic pin scroll events or post-release inertia must NEVER
+  // silently re-arm `stick` and yank the user back to the bottom.
+  if (movedUp) {
+    markUserReleased();
+  } else if (
+    movedDown &&
+    dist <= AT_BOTTOM_PX &&
+    now > programmaticScrollUntil &&
+    now - userReleasedAt > 300
+  ) {
     stick.value = true;
     // Reclaim expanded older rows once the user returns to the bottom so DOM
     // stays bounded even after scrolling far up into multi-day history.
@@ -111,14 +136,13 @@ function onScroll() {
       windowSize.value = INITIAL_WINDOW;
       nextTick(() => {
         if (stick.value && scroller.value) {
-          scroller.value.scrollTop = scroller.value.scrollHeight;
+          pinScrollTopToBottom(scroller.value);
         }
       });
     }
   }
-  // Older-history preload: approaching the top pages in ancestors before the
-  // browser hits the boundary (800px cushion = faster than scroll-jump).
-  if (c.scrollTop < 800) preloadOlder();
+  // Older-history preload: only when the user actually scrolled up near the top.
+  if (!stick.value && c.scrollTop < 400) preloadOlder();
 }
 function onScrollerPointerDown(e) {
   const c = scroller.value;
@@ -127,7 +151,7 @@ function onScrollerPointerDown(e) {
   // immediately disengages auto-pin so it never fights the user mid-stream.
   const rect = c.getBoundingClientRect();
   if (e.clientX >= rect.right - 20) {
-    stick.value = false;
+    markUserReleased();
   }
 }
 // ── user-intent detection (input events, immune to programmatic scrolls) ──
@@ -141,7 +165,7 @@ function onUserIntent(e) {
     : e.type === 'touchmove' ? undefined   // direction unknown; only release when moving up — handled by delta sampling below
     : ['ArrowUp', 'PageUp', 'Home'].includes(e.key);
   if (up) {
-    stick.value = false;
+    markUserReleased();
   } else if (e.type === 'wheel' && e.deltaY > 0 || e.type === 'keydown' && ['ArrowDown', 'PageDown', 'End'].includes(e.key)) {
     // scrolling down: re-arm only once actually at the bottom
     if (c.scrollHeight - c.scrollTop - c.clientHeight <= AT_BOTTOM_PX) stick.value = true;
@@ -152,7 +176,7 @@ function onUserIntent(e) {
     // fired when scrolling TOWARD the bottom (drag up), which is a no-op
     // release, and left the true gesture unhandled: the per-frame pin
     // overwrote the up-scroll every frame → yank-back to the live row.
-    if (touchStartTop != null && c.scrollTop < touchStartTop - 4) stick.value = false;
+    if (touchStartTop != null && c.scrollTop < touchStartTop - 4) markUserReleased();
     else if (touchStartTop != null && c.scrollTop > touchStartTop + 4) {
       // dragged toward the bottom: re-arm once actually there
       if (c.scrollHeight - c.scrollTop - c.clientHeight <= AT_BOTTOM_PX) stick.value = true;
@@ -202,10 +226,7 @@ function onTableTouchMove(e) {
 function scrollToBottom() {
   const c = scroller.value;
   if (!c || !stick.value) return;
-  c.scrollTop = c.scrollHeight;
-  // the pin only runs when the user is already at the bottom
-  // (stick gate is bottom-relative now); token growth extends downward, so
-  // the view stays anchored instead of the pre-fix tug-of-war mid-scroll.
+  pinScrollTopToBottom(c);
 }
 // Manual jump (FAB): force the pin back on — the next scroll event keeps it
 // consistent — then scroll immediately, bypassing the stick gate.
@@ -214,12 +235,12 @@ function jumpToBottom() {
   if (windowSize.value > INITIAL_WINDOW) {
     windowSize.value = INITIAL_WINDOW;
     nextTick(() => {
-      if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight;
+      if (scroller.value) pinScrollTopToBottom(scroller.value);
     });
     return;
   }
   const c = scroller.value;
-  if (c) c.scrollTop = c.scrollHeight;
+  if (c) pinScrollTopToBottom(c);
 }
 
 // ── Live activity dock (visible ONLY when streaming + scrolled away) ──
@@ -393,10 +414,15 @@ async function preloadOlder() {
   preloading = true;
   const c = scroller.value;
   const prevHeight = c ? c.scrollHeight : 0;
+  if (c) c.style.overflowAnchor = 'none';
   await chat.loadOlder();
   windowSize.value += WINDOW_STEP;
   await nextTick();
-  if (c) c.scrollTop += (c.scrollHeight - prevHeight);
+  if (c) {
+    c.scrollTop += (c.scrollHeight - prevHeight);
+    lastScrollTop = c.scrollTop;
+    c.style.overflowAnchor = '';
+  }
   preloading = false;
 }
 // ── Follow content growth ──
@@ -418,7 +444,7 @@ function onContentResize() {
   if (!stick.value) return;
   if (typeof requestAnimationFrame === 'undefined') {
     const c = scroller.value;
-    if (c) c.scrollTop = c.scrollHeight - c.clientHeight;
+    if (c) pinScrollTopToBottom(c);
     return;
   }
   if (resizeRaf) return;
@@ -426,7 +452,7 @@ function onContentResize() {
     resizeRaf = 0;
     if (!stick.value) return;
     const c = scroller.value;
-    if (c) c.scrollTop = c.scrollHeight - c.clientHeight;
+    if (c) pinScrollTopToBottom(c);
   });
 }
 onMounted(() => {
@@ -658,10 +684,13 @@ onMounted(() => nextTick(scrollToBottom));
 </template>
 
 <style>
-  /* Prevent Chromium/WebView2 native scroll-anchoring from double-adjusting
-     scrollTop alongside our manual height-delta compensation on prepend. */
+  /* Keep native Chromium/WebView2 scroll-anchoring enabled so scrolling up past
+     `content-visibility: auto` history rows stays visually anchored when unmeasured
+     turns expand from their intrinsic estimate to their real height. Explicit
+     prepend operations temporarily suppress overflow-anchor while compensating
+     scrollTop manually. */
   .chat-scroller {
-    overflow-anchor: none;
+    overflow-anchor: auto;
   }
 
   /* ── Row rhythm ────────────────────────────────────────────────────────────

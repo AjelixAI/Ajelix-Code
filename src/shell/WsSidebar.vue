@@ -801,7 +801,7 @@ onMounted(async () => {
       </button>
       <!-- CHATS group: neutral tiles — hierarchy vs the project tile via
            color, not size; badges mirror the expanded rows -->
-      <div class="sb-rail-chats" role="list" aria-label="Chats">
+      <div v-if="!open" class="sb-rail-chats" role="list" aria-label="Chats">
         <button v-for="c in railChats" :key="chatIdOf(c)" type="button"
                 class="sb-tile sb-tile--chat ws-press"
                 :class="{ 'is-active': isActive(c) }"
@@ -943,7 +943,7 @@ onMounted(async () => {
                         :size="14" class="folder-icon" />
                 <span class="aj-tree-name" :class="{ 'is-missing': node.project.missing }"
                       :title="node.project.path ? displayPath(node.project.path) : node.project.name">{{ node.project.name }}</span>
-                <span v-if="node.chats.filter(isRunning).length" class="sb-tree-live">
+                <span v-if="node.chats.some(isRunning)" class="sb-tree-live">
                   <UiSpinner :size="11" />
                 </span>
                 <button v-if="!node.project.missing" type="button" class="aj-tree-kebab sb-tree-kebab"
@@ -1153,7 +1153,7 @@ onMounted(async () => {
                    stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5l4.5 4.5L6 12.5" /></svg>
               <WsIcon :name="isProjectCollapsed(node.project.id) ? 'folder' : 'folder-open'" :size="14" class="folder-icon" />
               <span class="aj-tree-name" :class="{ 'is-missing': node.project.missing }">{{ node.project.name }}</span>
-              <span v-if="node.chats.filter(isRunning).length" class="sb-tree-live"><UiSpinner :size="11" /></span>
+              <span v-if="node.chats.some(isRunning)" class="sb-tree-live"><UiSpinner :size="11" /></span>
               <button v-if="!node.project.missing" type="button" class="aj-tree-kebab"
                       :aria-label="'New session in ' + node.project.name" @click.stop="newSessionIn(node.project)">
                 <WsIcon name="plus" :size="14" />

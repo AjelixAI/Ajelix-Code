@@ -1,7 +1,7 @@
 // utils/smConfig.js — shared vue-stream-markdown configuration.
 // ONE place owns the security posture for every markdown surface (chat rows,
 // preview dock, skill dialogs): model-prose is UNTRUSTED input.
-import { h } from 'vue';
+import { h, markRaw } from 'vue';
 import ArtifactChip from '../components/ArtifactChip.vue';
 import FilePill from '../components/FilePill.vue';
 import SmAlertDialog from '../components/SmAlertDialog.vue';
@@ -11,18 +11,18 @@ import SmAlertDialog from '../components/SmAlertDialog.vue';
 // they would render as real elements (script/iframe emitted verbatim —
 // verified by test). Nulling documents intent and survives library default
 // changes.
-const NULL_COMPONENT = { render: () => null };
+const NULL_COMPONENT = markRaw({ render: () => null });
 
 // Designed replacements for the library's builtin shadcn-styled UI surfaces.
 // Alert = the link-visit confirm ("Open external link?") — swapped for our
 // PrimeVue Dialog so every markdown surface renders it in the app's design.
-export const smUiComponents = {
-  Alert: SmAlertDialog,
-};
+export const smUiComponents = markRaw({
+  Alert: markRaw(SmAlertDialog),
+});
 
-export const smComponents = {
-  artifact: ArtifactChip,
-  'file-pill': FilePill,
+export const smComponents = markRaw({
+  artifact: markRaw(ArtifactChip),
+  'file-pill': markRaw(FilePill),
   script: NULL_COMPONENT, iframe: NULL_COMPONENT, object: NULL_COMPONENT,
   embed: NULL_COMPONENT, style: NULL_COMPONENT, form: NULL_COMPONENT,
   button: NULL_COMPONENT,
@@ -32,7 +32,7 @@ export const smComponents = {
   // This component renders real checkboxes only; every other model-prose
   // input (type=image remote fetches, form-action phish, color/date probes)
   // renders nothing. on* handlers are already stripped by the security plugin.
-  input: { render: () => null, props: { type: { type: String, default: 'text' }, checked: { type: Boolean, default: false }, disabled: { type: Boolean, default: true } }, setup: (p) => () => p.type === 'checkbox' ? h('input', { type: 'checkbox', checked: p.checked, disabled: true }) : null },
+  input: markRaw({ render: () => null, props: { type: { type: String, default: 'text' }, checked: { type: Boolean, default: false }, disabled: { type: Boolean, default: true } }, setup: (p) => () => p.type === 'checkbox' ? h('input', { type: 'checkbox', checked: p.checked, disabled: true }) : null }),
   // Model-prose tags the first pass missed — each renders as a REAL element
   // from untrusted output (verified by jsdom mount probes):
   //   link  → `<link rel=stylesheet href=https://evil/x.css>` loads a remote
@@ -48,22 +48,22 @@ export const smComponents = {
   // bodies (chat sends, uploads). Protocol validation passes https, so
   // only this map stops it.
   base: NULL_COMPONENT, head: NULL_COMPONENT,
-};
+});
 
 // Protocol allowlist (parity with the retired DOMPurify posture: the '*'
 // default would pass javascript: URIs). data:image stays allowed — the chat
 // renders model-generated data-URI previews.
-export const smHardenOptions = {
+export const smHardenOptions = markRaw({
   allowedProtocols: ['http', 'https', 'mailto'],
   allowDataImages: true,
-};
+});
 
 // Extensions built once (Shiki/KaTeX factory lifecycles are per-instance).
 import { code } from '@stream-markdown/code';
 import { math } from '@stream-markdown/math';
 import { mermaid } from '@stream-markdown/mermaid';
 
-export const smExtensions = {
+export const smExtensions = markRaw({
   code: code({ theme: ['github-light', 'github-dark'] }),
   math: math(),
   // Mermaid is a FIRST-CLASS extension of the markdown renderer, not something
@@ -75,4 +75,4 @@ export const smExtensions = {
   // initialize()) while expecting mermaid.js. Registering the extension is the
   // whole fix: the library renders the diagram as it parses.
   mermaid: mermaid(),
-};
+});

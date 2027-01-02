@@ -335,11 +335,25 @@ export const useChatStore = defineStore('chat', () => {
   // timescale, and this costs one IPC call instead of a second event stream.
   const liveAgents = ref([]);
   let agentPollTimer = null;
+  function sameLiveAgents(prev, next) {
+    if (prev.length !== next.length) return false;
+    for (let i = 0; i < prev.length; i++) {
+      const a = prev[i];
+      const b = next[i];
+      if (a?.chatId !== b?.chatId || a?.name !== b?.name || a?.status !== b?.status || a?.parentChatId !== b?.parentChatId) {
+        return false;
+      }
+    }
+    return true;
+  }
   async function refreshLiveAgents() {
     try {
-      liveAgents.value = await liveAgentsCommand();
+      const next = await liveAgentsCommand();
+      if (!sameLiveAgents(liveAgents.value, next || [])) {
+        liveAgents.value = next || [];
+      }
     } catch {
-      liveAgents.value = [];
+      if (liveAgents.value.length) liveAgents.value = [];
     }
   }
   /**
@@ -493,6 +507,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function activateSession(id) {
+    flushPendingTokens(id);
     const s = sessions.get(id) || createSession(id);
     sessions.set(id, s);   // register — background SSE wiring looks sessions up by id
     // Session refs → public refs: the active session IS the public refs' data.
@@ -516,6 +531,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function stashActiveSession(id) {
+    flushPendingTokens(id);
     const s = sessions.get(id) || createSession(id);
     sessions.set(id, s);   // register — background SSE wiring looks sessions up by id
     // Public refs → session refs: hand the live state over. The refs PERSIST
@@ -585,6 +601,71 @@ export const useChatStore = defineStore('chat', () => {
   // chat's session draft (public refs when it's the active one). This is the
   // core of parallel runs: a background chat's stream never touches the
   // active session's state.
+  // Frame-coalesced token batching for high-speed streaming (150+ tok/s):
+  // accumulates `content` and `reasoning` deltas per chat and flushes once per
+  // animation frame (~60fps) instead of triggering Vue's dependency graph on
+  // every 2-byte chunk. Structural events (`tool_*`, `message_*`, `done`, etc.)
+  // flush pending tokens synchronously first so ordering is strictly preserved.
+  const pendingTokenBatches = new Map(); // chatId -> { content: '', reasoning: '', raf: 0 }
+  function applyTokenDelta(sessionChatId, content, reasoning) {
+    if (!content && !reasoning) return;
+    const isActive = sessionChatId === chatId.value;
+    const draft = isActive ? streamDraft : sessions.get(sessionChatId)?.draft;
+    if (!draft) return;
+    if (!draft.currentPlaceholder.value) stream.startStreamPlaceholder(draft);
+    const ph = draft.currentPlaceholder.value;
+    if (ph) {
+      if (ph.awaitingNextTurn) ph.awaitingNextTurn = false;
+      if (ph.isRetrying) ph.isRetrying = false;
+      if (content && ph.generatingTool) {
+        delete ph.generatingTool;
+        delete ph.generatingFileName;
+      }
+    }
+    if (content) draft.streamContent.value += content;
+    if (reasoning) draft.streamReasoning.value += reasoning;
+  }
+  function flushPendingTokens(sessionChatId) {
+    const batch = pendingTokenBatches.get(sessionChatId);
+    if (!batch) return;
+    if (batch.raf && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(batch.raf);
+      batch.raf = 0;
+    }
+    const { content, reasoning } = batch;
+    batch.content = '';
+    batch.reasoning = '';
+    pendingTokenBatches.delete(sessionChatId);
+    applyTokenDelta(sessionChatId, content, reasoning);
+  }
+  function queueTokenDelta(sessionChatId, kind, text) {
+    if (!text) return;
+    const isActive = sessionChatId === chatId.value;
+    const draft = isActive ? streamDraft : sessions.get(sessionChatId)?.draft;
+    const canCoalesce = typeof requestAnimationFrame !== 'undefined'
+      && (typeof import.meta === 'undefined' || import.meta.env?.MODE !== 'test');
+    let batch = pendingTokenBatches.get(sessionChatId);
+    // First token on an empty buffer paints immediately (0ms added to TTFT);
+    // subsequent tokens arriving within the same 16ms frame coalesce into 1 rAF.
+    const isFirstChunk = !batch && draft && (
+      (kind === 'content' && !draft.streamContent.value) ||
+      (kind === 'reasoning' && !draft.streamReasoning.value)
+    );
+    if (!canCoalesce || isFirstChunk) {
+      applyTokenDelta(sessionChatId, kind === 'content' ? text : '', kind === 'reasoning' ? text : '');
+      return;
+    }
+    if (!batch) {
+      batch = { content: '', reasoning: '', raf: 0 };
+      pendingTokenBatches.set(sessionChatId, batch);
+    }
+    if (kind === 'content') batch.content += text;
+    else batch.reasoning += text;
+    if (!batch.raf) {
+      batch.raf = requestAnimationFrame(() => flushPendingTokens(sessionChatId));
+    }
+  }
+
   function handleSSEEventFor(sessionChatId, eventType, raw, src, event) {
     const sourceSession = sessions.get(sessionChatId);
     if (!sourceSession || sourceSession.eventSource !== src) return;
@@ -611,6 +692,15 @@ export const useChatStore = defineStore('chat', () => {
       draft = session.draft;
     }
     if (!acceptEventSequence(sourceSession, event?.lastEventId)) return;
+    if (eventType === 'content' || eventType === 'reasoning') {
+      resetStallClockFor(sessionChatId, draft, true);
+      const deltaText = eventType === 'content' ? payload?.content : payload?.reasoning;
+      if (deltaText) queueTokenDelta(sessionChatId, eventType, deltaText);
+      return;
+    }
+    // Any structural event flushes queued token deltas first so timestamps
+    // and tool-call insertion offsets (`imageInsertAfter`) stay exact.
+    flushPendingTokens(sessionChatId);
     if (eventType === 'cancelled') sourceSession.terminalHint = 'Cancelled';
     else if (eventType === 'error' || eventType === 'run_timeout') sourceSession.terminalHint = 'Failed';
     if (eventType === 'turn_complete' && payload) {
@@ -626,7 +716,7 @@ export const useChatStore = defineStore('chat', () => {
         };
       }
     }
-    resetStallClockFor(sessionChatId, draft);
+    resetStallClockFor(sessionChatId, draft, false);
     // Pure state machine (utils/stream.js) — the [DONE] marker routes to
     // transport teardown; every other event mutates THAT session's draft.
     const outcome = stream.handleStreamEvent(draft, eventType, raw, {
@@ -777,6 +867,7 @@ export const useChatStore = defineStore('chat', () => {
   // Finalize ANY session: the active one through the public refs, a
   // background one through its own refs — one code path, no state fork.
   function finalizeStreamFor(targetChatId, sessionOrNull) {
+    flushPendingTokens(targetChatId);
     const isActive = targetChatId === chatId.value;
     // The active draft IS the public-refs draft; background sessions carry
     // their own draft + refs.
@@ -1198,8 +1289,12 @@ export const useChatStore = defineStore('chat', () => {
   // session (resetStallClockFor with a session draft).
   const hasRunningTool = (ph) => !!ph?.tools?.some(t => t.status === 'executing');
   let stallTimer = null;
-  function resetStallClock() {
+  let lastStallResetAt = 0;
+  function resetStallClock(throttled = false) {
     if (!activeEventSource()) { clearTimeout(stallTimer); stallTimer = null; return; }
+    const now = Date.now();
+    if (throttled && stallTimer && now - lastStallResetAt < 1000) return;
+    lastStallResetAt = now;
     clearTimeout(stallTimer);
     if (!currentPlaceholder.value) return;
     if (currentPlaceholder.value.isStalled) currentPlaceholder.value.isStalled = false;
@@ -1208,12 +1303,15 @@ export const useChatStore = defineStore('chat', () => {
       if (ph && isStreaming.value && !hasRunningTool(ph)) ph.isStalled = true;
     }, 12000);
   }
-  function resetStallClockFor(sessionChatId, draft) {
+  function resetStallClockFor(sessionChatId, draft, throttled = false) {
     const s = sessions.get(sessionChatId);
     const isOwnActive = sessionChatId === chatId.value;
     if (!isOwnActive) {
       // background session: its own timer
       if (s) {
+        const now = Date.now();
+        if (throttled && s.stallTimer && now - (s.lastStallResetAt || 0) < 1000) return;
+        s.lastStallResetAt = now;
         if (s.stallTimer) clearTimeout(s.stallTimer);
         const ph = draft.currentPlaceholder.value;
         if (ph && ph.isStalled) ph.isStalled = false;
@@ -1224,7 +1322,7 @@ export const useChatStore = defineStore('chat', () => {
       }
       return;
     }
-    resetStallClock();
+    resetStallClock(throttled);
   }
 
   // The ACTIVE chat's EventSource (transport bookkeeping for the stall

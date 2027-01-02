@@ -19,7 +19,10 @@ class FakeResizeObserver {
   observe(el) { observed.push({ el, cb: this.cb }); }
   disconnect() { observed = observed.filter(o => o.cb !== this.cb); }
 }
-function grow() { for (const o of observed) o.cb([], o); }
+async function grow() {
+  for (const o of observed) o.cb([], o);
+  await new Promise(r => requestAnimationFrame(r));
+}
 
 beforeEach(() => {
   setActivePinia(createPinia());
@@ -60,6 +63,8 @@ describe('streaming scroll release', () => {
     expect(wrapper.vm.$.setupState.stick).toBe(false);
     scroller.element.scrollTop = 1595; // still 5px from bottom
     await scroller.trigger('scroll');
+    expect(wrapper.vm.$.setupState.stick).toBe(false);
+    await grow(); // subsequent growth must NOT yank back to bottom
     await new Promise(r => setTimeout(r, 50));
 
     expect(scroller.element.scrollTop).toBe(1595);
@@ -76,7 +81,7 @@ describe('streaming scroll release', () => {
     await scroller.trigger('wheel', { deltaY: 120 });
     expect(wrapper.vm.$.setupState.stick).toBe(true);
 
-    grow();   // next content growth pins to the bottom
+    await grow();   // next content growth pins to the bottom
     expect(scroller.element.scrollTop).toBe(1600);
     wrapper.unmount();
   });
@@ -141,18 +146,18 @@ describe('streaming scroll release', () => {
 
     // Hydration arrives seconds later. Any single growth pins; nothing expires.
     height = 9000;
-    grow();
+    await grow();
     expect(scroller.element.scrollTop).toBe(8600);
 
     height = 15000;
-    grow();
+    await grow();
     expect(scroller.element.scrollTop).toBe(14600);
 
     // Once the user scrolls away, growth must NOT yank them back.
     scroller.element.scrollTop = 500;
     await scroller.trigger('wheel', { deltaY: -120 });
     height = 20000;
-    grow();
+    await grow();
     expect(scroller.element.scrollTop).toBe(500);
 
     wrapper.unmount();
