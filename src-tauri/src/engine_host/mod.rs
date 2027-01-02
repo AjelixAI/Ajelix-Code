@@ -2748,14 +2748,13 @@ impl MessageStore for LocalMessageStore {
         limit: Option<usize>,
         _cancellation: CancellationToken,
     ) -> ajelix_agent::Result<Vec<AgentMessage>> {
-        let history = self
+        let (summary, raw_messages) = self
             .storage
-            .load_chat(&chat_id.to_string())
+            .load_chat_messages(&chat_id.to_string())
             .map_err(engine_error)?;
-        let mut messages = history
-            .messages
+        let mut messages = raw_messages
             .iter()
-            .map(|message| chat_to_agent(&self.workspace, &history.summary.project_id, message))
+            .map(|message| chat_to_agent(&self.workspace, &summary.project_id, message))
             .collect::<Vec<_>>();
         if let Some(limit) = limit {
             messages = messages.split_off(messages.len().saturating_sub(limit));
@@ -3099,6 +3098,62 @@ mod tail_recall_tests {
         assert_eq!(hits.len(), 1);
         assert!(hits[0].contains("id=m1"));
         assert!(hits[0].contains("reset_pcie_slot_3"));
+    }
+
+    #[tokio::test]
+    async fn local_message_store_replays_persisted_watermark_while_load_chat_hides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::new(dir.path().to_path_buf()).unwrap());
+        let project = crate::models::Project {
+            id: Uuid::new_v4().to_string(),
+            name: "demo".to_owned(),
+            path: dir.path().to_string_lossy().to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            extra: Default::default(),
+        };
+        storage.save_project(&project).unwrap();
+        let chat = storage.create_chat(&project.id, None).unwrap();
+        let chat_id = Uuid::parse_str(&chat.id).unwrap();
+        let workspace = Arc::new(FileTree::new(storage.clone()));
+        let store = LocalMessageStore {
+            storage: storage.clone(),
+            workspace,
+        };
+        let cancel = CancellationToken::new();
+
+        let u1 = AgentMessage::user("hello");
+        let mut t1 = AgentMessage::new("tool", "big output ".repeat(500));
+        t1.name = Some("bash".to_owned());
+        let mut wm = AgentMessage::new(ajelix_agent::message::COMPACTION_WATERMARK_ROLE, "");
+        wm.compaction_meta = Some(ajelix_agent::message::CompactionMeta {
+            pruned_tool_ids: vec![t1.id],
+            ..Default::default()
+        });
+        let u2 = AgentMessage::user("next");
+
+        store
+            .save_messages("u", chat_id, vec![u1, t1.clone(), wm, u2], cancel.clone())
+            .await
+            .unwrap();
+
+        // Model history MUST see the persisted watermark and archive t1!
+        let model_msgs = store
+            .get_history_for_model("u", chat_id, cancel)
+            .await
+            .unwrap();
+        assert_eq!(model_msgs.len(), 3);
+        assert!(model_msgs[1]
+            .content_as_display_text()
+            .unwrap()
+            .starts_with("[Archived tool output"));
+
+        // UI history (load_chat) MUST hide the watermark row!
+        let ui_chat = storage.load_chat(&chat.id).unwrap();
+        assert!(ui_chat
+            .messages
+            .iter()
+            .all(|m| m.role != ajelix_agent::message::COMPACTION_WATERMARK_ROLE));
     }
 }
 

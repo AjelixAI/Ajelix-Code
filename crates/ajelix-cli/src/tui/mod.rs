@@ -740,7 +740,8 @@ impl App {
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<TodoItem>>(&raw).ok())
             .unwrap_or_default();
-        if let Ok((summary, messages)) = rt.storage.load_chat_messages(chat_id) {
+        if let Ok((summary, mut messages)) = rt.storage.load_chat_messages(chat_id) {
+            messages.retain(|m| m.role != ajelix_agent::message::COMPACTION_WATERMARK_ROLE);
             self.chat = summary;
             if let Some(aid) = self.chat.agent_id.clone() {
                 if let Some(found) = self.agents.iter().find(|a| a.id == aid) {
