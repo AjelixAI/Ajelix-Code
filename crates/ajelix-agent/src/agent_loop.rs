@@ -198,6 +198,12 @@ impl AgentLoop {
                             } else {
                                 false
                             };
+                            if did_compact {
+                                if let Some(set) = crate::fs_read_set::read_set_from(&context.state)
+                                {
+                                    set.clear_windows();
+                                }
+                            }
                             let after_tokens = estimate_messages_tokens(&message_list) as u64;
                             yield AgentResponseUpdate::checkpoint_phase(
                                 &agent_id,
@@ -302,6 +308,9 @@ impl AgentLoop {
                             && context_prunes < MAX_CONTEXT_PRUNES_PER_TURN
                             && prune_messages_for_overflow(&mut message_list, context_prunes)
                         {
+                            if let Some(set) = crate::fs_read_set::read_set_from(&context.state) {
+                                set.clear_windows();
+                            }
                             context_prunes += 1;
                             let reason =
                                 "Context limit reached — compacting earlier tool outputs".to_owned();
@@ -597,7 +606,7 @@ impl AgentLoop {
                                 {
                                     append_nudge_to_last(
                                         &mut message_list,
-                                        "\n\n[Harness warning: You just repeated the exact same tool call and received the identical result. Repeating the same arguments once more will stop this run. Change your arguments to fix the error, or use a different approach.]".to_owned(),
+                                        "\n\n[Harness warning: You just repeated the exact same tool call and received the identical result. Repeating the same arguments once more will stop this run. Pivot strategy now: inspect the exact error, write a small script, or use a different tool/arguments instead of retrying the same call.]".to_owned(),
                                     );
                                 }
                                 if all_errored {

@@ -73,7 +73,7 @@ impl AgentTool for FsTool {
         match self.kind {
             FsKind::Read => "Read a workspace file (UTF-8 text with optional offset/limit, images as visual attachments, or PDFs via pages/visual).",
             FsKind::Write => "Create or overwrite a UTF-8 text file (parent directories are created automatically).",
-            FsKind::Edit => "Replace one exact occurrence of oldText with newText in a workspace file.",
+            FsKind::Edit => "Replace exact text in a workspace file. Pass oldText/newText for one edit, or edits:[{oldText,newText},...] for multiple atomic edits in one call.",
             FsKind::Glob => "Find workspace files matching a glob pattern (e.g. **/*.rs).",
             FsKind::Grep => "Search workspace file contents by regex or literal query.",
             #[cfg(windows)]
@@ -101,7 +101,27 @@ impl AgentTool for FsTool {
                 json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]})
             }
             FsKind::Edit => {
-                json!({"type":"object","properties":{"path":{"type":"string"},"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["path","oldText","newText"]})
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "oldText": {"type": "string"},
+                        "newText": {"type": "string"},
+                        "edits": {
+                            "type": "array",
+                            "description": "Optional list of atomic {oldText, newText} replacements applied in one call.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "oldText": {"type": "string"},
+                                    "newText": {"type": "string"}
+                                },
+                                "required": ["oldText", "newText"]
+                            }
+                        }
+                    },
+                    "required": ["path"]
+                })
             }
             FsKind::Glob => {
                 json!({"type":"object","properties":{
@@ -228,16 +248,35 @@ impl AgentTool for FsTool {
                 };
                 // Record the full underlying bytes so a later edit can tell
                 // whether the file moved on since this read.
-                if let (Ok(content), Some(set)) = (
-                    read.as_ref(),
-                    ajelix_agent::fs_read_set::read_set_from(&context.run_context.state),
-                ) {
-                    set.note_read(path, content);
-                }
                 match read {
-                    Ok(content) => Ok(ToolResult::success(format_text_file_window(
-                        path, &content, offset, limit,
-                    ))),
+                    Ok(content) => {
+                        let total_lines = content.lines().count();
+                        let start_line = offset.unwrap_or(1).max(1);
+                        let line_limit = limit.unwrap_or(300).clamp(1, 1000);
+                        let end_line = start_line
+                            .saturating_add(line_limit.saturating_sub(1))
+                            .min(total_lines);
+                        if let Some(set) =
+                            ajelix_agent::fs_read_set::read_set_from(&context.run_context.state)
+                        {
+                            if total_lines > 40
+                                && set.check_and_consume_window(
+                                    path,
+                                    &content,
+                                    start_line,
+                                    end_line,
+                                )
+                            {
+                                return Ok(ToolResult::success(format!(
+                                    "[Unchanged since earlier read in this run: {path} lines {start_line}..{end_line} of {total_lines} are already in context above. Pass a different offset/limit to view another section, or call read_file again to force a full re-read.]"
+                                )));
+                            }
+                            set.note_read_window(path, &content, start_line, end_line);
+                        }
+                        Ok(ToolResult::success(format_text_file_window(
+                            path, &content, offset, limit,
+                        )))
+                    }
                     Err(err) => {
                         let mut msg = err.to_string();
                         if !is_absolute {
@@ -419,6 +458,99 @@ An edit must reproduce exact bytes that you have actually seen. Read the file, t
                         }
                     }
                 }
+                // Multi-hunk atomic edits (`edits: [{oldText, newText}, ...]`)
+                if let Some(edits_arr) = arguments.get("edits").and_then(Value::as_array) {
+                    if edits_arr.is_empty() {
+                        return Err(ajelix_agent::AgentError::new(
+                            ajelix_agent::ErrorKind::InvalidInput,
+                            "INVALID_ARGS: 'edits' array cannot be empty",
+                        ));
+                    }
+                    let original = self
+                        .tools
+                        .read(&self.project_id, path)
+                        .await
+                        .map_err(|e| ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, e.to_string()))?;
+                    let mut updated = original.clone();
+                    let mut total_added = 0usize;
+                    let mut total_removed = 0usize;
+                    for (idx, item) in edits_arr.iter().enumerate() {
+                        let old_hunk = item
+                            .get("oldText")
+                            .or_else(|| item.get("old_text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let new_hunk = item
+                            .get("newText")
+                            .or_else(|| item.get("new_text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if old_hunk.is_empty() {
+                            return Err(ajelix_agent::AgentError::new(
+                                ajelix_agent::ErrorKind::InvalidInput,
+                                format!("INVALID_ARGS: edits[{idx}].oldText must be non-empty"),
+                            ));
+                        }
+                        match crate::tools::apply_text_edit(&updated, old_hunk, new_hunk) {
+                            Ok(next) => {
+                                updated = next;
+                            }
+                            Err(err) => {
+                                let mut msg = format!("edits[{idx}]: {err}");
+                                if !msg.contains("matched") {
+                                    if let Some(hint) =
+                                        nearest_line_hint(path, &updated, old_hunk)
+                                    {
+                                        msg.push_str(&hint);
+                                    }
+                                }
+                                return Err(ajelix_agent::AgentError::new(
+                                    ajelix_agent::ErrorKind::Tool,
+                                    msg,
+                                ));
+                            }
+                        }
+                        let (a, r) = diff_counts(Some(old_hunk), new_hunk);
+                        total_added += a;
+                        total_removed += r;
+                    }
+                    self.tools
+                        .write(
+                            &context.chat_id.to_string(),
+                            &self.project_id,
+                            path,
+                            &updated,
+                            Some(&cancellation),
+                        )
+                        .await
+                        .map_err(|e| ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Tool, e.to_string()))?;
+                    if let Some(set) =
+                        ajelix_agent::fs_read_set::read_set_from(&context.run_context.state)
+                    {
+                        set.note_write(path, &updated);
+                    }
+                    let mut summary = format!(
+                        "Edited {path} ({} hunks, +{total_added} \u{2212}{total_removed})",
+                        edits_arr.len()
+                    );
+                    if let Some(snippet) = format_post_edit_snippet(&original, &updated) {
+                        summary.push('\n');
+                        summary.push_str(&snippet);
+                    }
+                    let mut metadata = Map::new();
+                    metadata.insert("added".into(), serde_json::json!(total_added));
+                    metadata.insert("removed".into(), serde_json::json!(total_removed));
+                    metadata.insert("created".into(), serde_json::json!(false));
+                    let mut result = ToolResult::file_operation(
+                        summary,
+                        vec![path.into()],
+                        Some(vec![path.into()]),
+                    );
+                    result.metadata = Some(metadata);
+                    return Ok(result);
+                }
+
+                let before_edit = self.tools.read(&self.project_id, path).await.ok();
                 let edited = self.tools
                     .edit(
                         &context.chat_id.to_string(),
@@ -429,23 +561,35 @@ An edit must reproduce exact bytes that you have actually seen. Read the file, t
                         Some(&cancellation),
                     )
                     .await;
-                if let (Ok(()), Some(set)) =
-                    (&edited, ajelix_agent::fs_read_set::read_set_from(&context.run_context.state))
-                {
-                    // The agent now knows this file's new contents.
-                    if let Ok(updated) = self.tools.read(&self.project_id, path).await {
-                        set.note_write(path, &updated);
-                    }
+                let after_edit = if edited.is_ok() {
+                    self.tools.read(&self.project_id, path).await.ok()
+                } else {
+                    None
+                };
+                if let (Some(updated), Some(set)) = (
+                    after_edit.as_deref(),
+                    ajelix_agent::fs_read_set::read_set_from(&context.run_context.state),
+                ) {
+                    set.note_write(path, updated);
                 }
                 match edited {
                     Ok(()) => {
                         let (added, removed) = diff_counts(Some(old), new);
+                        let mut summary = format!("Edited {path} (+{added} \u{2212}{removed})");
+                        if let (Some(before), Some(after)) =
+                            (before_edit.as_deref(), after_edit.as_deref())
+                        {
+                            if let Some(snippet) = format_post_edit_snippet(before, after) {
+                                summary.push('\n');
+                                summary.push_str(&snippet);
+                            }
+                        }
                         let mut metadata = Map::new();
                         metadata.insert("added".into(), serde_json::json!(added));
                         metadata.insert("removed".into(), serde_json::json!(removed));
                         metadata.insert("created".into(), serde_json::json!(false));
                         let mut result = ToolResult::file_operation(
-                            format!("Edited {path} (+{added} \u{2212}{removed})"),
+                            summary,
                             vec![path.into()],
                             Some(vec![path.into()]),
                         );
@@ -520,16 +664,49 @@ An edit must reproduce exact bytes that you have actually seen. Read the file, t
                     .await
                     .map(|matches| {
                         let hit_cap = matches.len() >= effective_limit;
+                        let single_file_scope = scope_path
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty() && !s.ends_with('/') && !s.ends_with('\\'))
+                            && matches
+                                .first()
+                                .is_some_and(|first| matches.iter().all(|m| m.path == first.path));
                         let mut output = if matches.is_empty() {
                             "No matches found.".into()
                         } else {
-                            matches
-                                .into_iter()
-                                .map(|m| {
-                                    format!("{}:{}:{}: {}", m.path, m.line_number, m.column, m.line)
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n")
+                            let mut grouped = String::new();
+                            let mut current_path: Option<&str> = None;
+                            let mut file_hits: usize = 0;
+                            for m in &matches {
+                                if current_path != Some(m.path.as_str()) {
+                                    if let Some(prev) = current_path {
+                                        if !single_file_scope && file_hits >= 15 {
+                                            grouped.push_str(&format!(
+                                                "  ... (capped at 15 matches in {prev}; pass path=\"{prev}\" for all)\n"
+                                            ));
+                                        }
+                                    }
+                                    if !grouped.is_empty() {
+                                        grouped.push('\n');
+                                    }
+                                    grouped.push_str(&m.path);
+                                    grouped.push_str(":\n");
+                                    current_path = Some(m.path.as_str());
+                                    file_hits = 0;
+                                }
+                                file_hits += 1;
+                                grouped.push_str(&format!(
+                                    "  {}:{}: {}\n",
+                                    m.line_number, m.column, m.line
+                                ));
+                            }
+                            if let Some(prev) = current_path {
+                                if !single_file_scope && file_hits >= 15 {
+                                    grouped.push_str(&format!(
+                                        "  ... (capped at 15 matches in {prev}; pass path=\"{prev}\" for all)\n"
+                                    ));
+                                }
+                            }
+                            grouped.trim_end().to_owned()
                         };
                         if hit_cap {
                             output.push_str(&format!(
@@ -740,8 +917,10 @@ pub(super) fn format_text_file_window(
     if is_partial {
         let next_offset = last_shown_1based + 1;
         if last_shown_1based < total_lines {
+            let outline = extract_unread_symbol_outline(&lines, last_shown_1based, 25);
             out.push_str(&format!(
-                "\n[Showing lines {start_line_1based}-{last_shown_1based} of {total_lines} ({total_bytes} bytes). Use read_file(path=\"{path}\", offset={next_offset}, limit={max_lines}) to read more, or grep to jump directly to a symbol.]"
+                "\n[Showing lines {start_line_1based}-{last_shown_1based} of {total_lines} ({total_bytes} bytes). Use read_file(path=\"{path}\", offset={next_offset}, limit={max_lines}) to read more, or grep to jump directly to a symbol.{}]",
+                outline.map(|s| format!("\nSymbols in unread tail: {s}")).unwrap_or_default()
             ));
         } else {
             out.push_str(&format!(
@@ -828,18 +1007,246 @@ fn cap_shell_stream(
 ///    treat real information as an alarm.
 /// 2. Truncation names where the rest is. A bare "truncated" is a dead end:
 ///    the answer may be in the part the model cannot see.
+/// Extract a compact outline of top-level symbols in unread lines so the model
+/// can jump straight to the right `offset` in one call instead of linear paging.
+fn extract_unread_symbol_outline(
+    lines: &[&str],
+    start_idx: usize,
+    max_symbols: usize,
+) -> Option<String> {
+    if start_idx >= lines.len() || max_symbols == 0 {
+        return None;
+    }
+    let mut found = Vec::new();
+    for (rel_idx, raw) in lines[start_idx..].iter().enumerate() {
+        let trimmed = raw.trim_start();
+        let indent = raw.len().saturating_sub(trimmed.len());
+        if indent > 8 || trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+            continue;
+        }
+        let stripped = trimmed
+            .trim_start_matches("pub(crate) ")
+            .trim_start_matches("pub(super) ")
+            .trim_start_matches("pub ")
+            .trim_start_matches("export ")
+            .trim_start_matches("default ")
+            .trim_start_matches("async ")
+            .trim_start_matches("unsafe ");
+        let sym = [
+            "fn ",
+            "struct ",
+            "enum ",
+            "trait ",
+            "impl ",
+            "class ",
+            "def ",
+            "interface ",
+            "function ",
+        ]
+        .iter()
+        .find_map(|kw| {
+            let rest = stripped.strip_prefix(kw)?;
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+                .collect();
+            if name.is_empty() {
+                None
+            } else {
+                Some(format!("{}{}(L{})", kw, name, start_idx + rel_idx + 1))
+            }
+        });
+        if let Some(entry) = sym {
+            found.push(entry);
+            if found.len() >= max_symbols {
+                break;
+            }
+        }
+    }
+    if found.is_empty() {
+        None
+    } else {
+        Some(found.join(", "))
+    }
+}
+
+/// Render a compact numbered snippet around the edited region so the model
+/// can immediately verify indentation, braces, and resulting line numbers
+/// without spending an extra `read_file` turn.
+fn format_post_edit_snippet(before: &str, after: &str) -> Option<String> {
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    if new_lines.is_empty() {
+        return None;
+    }
+    // Find first differing line from the top.
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    // Find matching suffix from the bottom without overlapping prefix.
+    let mut suffix = 0usize;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let changed_start = prefix;
+    let changed_end = new_lines.len().saturating_sub(suffix);
+    if changed_start == changed_end && old_lines.len() == new_lines.len() {
+        return None;
+    }
+    const CONTEXT: usize = 2;
+    const MAX_SNIPPET_LINES: usize = 24;
+    let view_start = changed_start.saturating_sub(CONTEXT);
+    let view_end = (changed_end + CONTEXT).min(new_lines.len());
+    let capped_end = view_end.min(view_start + MAX_SNIPPET_LINES);
+    let mut out = String::new();
+    for (idx, line) in new_lines[view_start..capped_end].iter().enumerate() {
+        let line_no = view_start + idx + 1;
+        out.push_str(&format!("{line_no:>4} | {line}\n"));
+    }
+    if capped_end < view_end {
+        out.push_str(&format!(
+            " ... ({} more edited lines omitted)\n",
+            view_end - capped_end
+        ));
+    }
+    Some(out.trim_end().to_owned())
+}
+
+/// Extract high-signal compiler/test error lines (plus immediate assertion or
+/// file:line context lines) from large failed shell outputs so verbose warnings
+/// do not bury the actual failure.
+fn extract_shell_error_digest(stdout: &str, stderr: &str) -> Option<String> {
+    if stdout.len() + stderr.len() <= 3_000 {
+        return None;
+    }
+    let mut errors = Vec::new();
+    let mut warnings = 0usize;
+    let mut follow_context = 0usize;
+    for line in stderr.lines().chain(stdout.lines()) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            follow_context = 0;
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("warning:") || low.contains(": warning ") {
+            warnings += 1;
+            follow_context = 0;
+            continue;
+        }
+        let is_error_head = trimmed.starts_with("error[")
+            || low.starts_with("error:")
+            || trimmed.contains("error TS")
+            || trimmed.contains(": error CS")
+            || trimmed.contains("FAILED")
+            || trimmed.starts_with("FAIL\t")
+            || trimmed.contains("panicked at")
+            || trimmed.starts_with("Traceback")
+            || trimmed.starts_with("AssertionError")
+            || trimmed.starts_with("E   ")
+            || low.contains("exception:");
+        let is_location_or_diff = trimmed.starts_with("--> ")
+            || trimmed.starts_with("left:")
+            || trimmed.starts_with("right:")
+            || trimmed.starts_with("assertion `");
+        if is_error_head {
+            if errors.len() < 32 {
+                errors.push(trimmed.chars().take(220).collect::<String>());
+            }
+            follow_context = 3;
+        } else if is_location_or_diff || follow_context > 0 {
+            if errors.len() < 32 {
+                errors.push(trimmed.chars().take(220).collect::<String>());
+            }
+            follow_context = follow_context.saturating_sub(1);
+        }
+    }
+    if errors.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[ERROR DIGEST — {} error lines highlighted, {} warnings in output]\n{}\n\n",
+        errors.len(),
+        warnings,
+        errors.join("\n")
+    ))
+}
+
+/// Strip ANSI/VT escape sequences (CSI color/cursor codes and OSC sequences)
+/// so shell output is clean for both error extraction and model comprehension.
+fn strip_ansi_codes(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.as_bytes().contains(&0x1b) {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                // CSI sequence: ESC [ ... final byte in 0x40..=0x7E
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            // Two-byte ESC sequence
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
 pub(super) fn format_shell_result(output: crate::process::ProcessOutput) -> ToolResult {
+    let clean_stdout = strip_ansi_codes(&output.stdout);
+    let clean_stderr = strip_ansi_codes(&output.stderr);
+    let error_digest = if !output.success && output.exit_code.is_some() {
+        extract_shell_error_digest(&clean_stdout, &clean_stderr)
+    } else {
+        None
+    };
     let (stdout_view, stdout_spill) =
-        cap_shell_stream("stdout", &output.stdout, output.stdout_spill.as_deref());
+        cap_shell_stream("stdout", &clean_stdout, output.stdout_spill.as_deref());
     let (stderr_view, stderr_spill) =
-        cap_shell_stream("stderr", &output.stderr, output.stderr_spill.as_deref());
+        cap_shell_stream("stderr", &clean_stderr, output.stderr_spill.as_deref());
 
     let mut text = if output.exit_code.is_none() && output.success {
         // Adopted into a background job — never pretend it exited 0.
         format!("status: running_in_background\nstdout:\n{stdout_view}\nstderr:\n{stderr_view}")
     } else {
         format!(
-            "exit_code: {}\nstdout:\n{}\nstderr:\n{}",
+            "{}exit_code: {}\nstdout:\n{}\nstderr:\n{}",
+            error_digest.unwrap_or_default(),
             output
                 .exit_code
                 .map(|c| c.to_string())
@@ -2148,128 +2555,6 @@ impl AgentTool for JobStartTool {
     }
 }
 
-/// Create a branch and commit the working tree.
-///
-/// The reviewable-change workflow in one tool: an agent that edits files on a
-/// branch with a real commit can be reviewed as a diff, reverted, or discarded.
-/// An agent that edits files in place cannot — the user's only recourse is to
-/// read every change and undo it by hand.
-pub(super) const GIT_CO_AUTHOR_TRAILER: &str = "Co-Authored-By: Ajelix <noreply@ajelix.com>";
-
-pub(super) fn append_co_author_trailer(message: &str, enabled: bool) -> String {
-    let trimmed = message.trim_end();
-    if !enabled
-        || trimmed.is_empty()
-        || trimmed.to_ascii_lowercase().contains("co-authored-by:")
-    {
-        return trimmed.to_owned();
-    }
-    format!("{trimmed}\n\n{GIT_CO_AUTHOR_TRAILER}")
-}
-
-pub(super) struct GitCommitTool {
-    pub(super) workspace: Arc<crate::workspace::FileTree>,
-    pub(super) project_id: String,
-    pub(super) git_co_author: bool,
-}
-
-#[async_trait]
-impl AgentTool for GitCommitTool {
-    fn name(&self) -> &str {
-        "git_commit"
-    }
-    fn description(&self) -> &str {
-        "Stage and commit workspace changes to git (optionally creating a new branch first)."
-    }
-    fn parameters_schema(&self) -> Value {
-        json!({"type":"object","properties":{"message":{"type":"string","description":"Commit message. Subject line, then a blank line and any detail."},"branch":{"type":"string","description":"Optional new branch to create and switch to before committing. Refused if it already exists."}},"required":["message"]})
-    }
-    fn is_destructive(&self) -> bool {
-        true
-    }
-    async fn execute(
-        &self,
-        arguments: Value,
-        _context: ToolExecutionContext,
-        _cancellation: CancellationToken,
-    ) -> ajelix_agent::Result<ToolResult> {
-        let raw_message = required_string(&arguments, "message")?;
-        let message = append_co_author_trailer(&raw_message, self.git_co_author);
-        let mut notes = String::new();
-        if let Some(branch) = arguments.get("branch").and_then(Value::as_str) {
-            let created = self
-                .workspace
-                .git_create_branch(&self.project_id, branch)
-                .await
-                .map_err(engine_error)?;
-            notes.push_str(&format!("on new branch {created}\n"));
-        }
-        let summary = self
-            .workspace
-            .git_commit_all(&self.project_id, &message)
-            .await
-            .map_err(engine_error)?;
-        notes.push_str(&format!("committed {summary}"));
-        Ok(ToolResult::success(notes))
-    }
-}
-
-/// Show what a reviewer would see: branch, commits over base, and the diff.
-pub(super) struct GitReviewTool {
-    pub(super) workspace: Arc<crate::workspace::FileTree>,
-    pub(super) project_id: String,
-}
-
-#[async_trait]
-impl AgentTool for GitReviewTool {
-    fn name(&self) -> &str {
-        "git_review"
-    }
-    fn description(&self) -> &str {
-        "Show commits, diffstat, and full diff on the current branch relative to a base branch (read-only)."
-    }
-    fn parameters_schema(&self) -> Value {
-        json!({"type":"object","properties":{"base":{"type":"string","description":"Base branch to compare against, e.g. main or master. Defaults to the repository's default branch if omitted."}},"required":[]})
-    }
-    async fn execute(
-        &self,
-        arguments: Value,
-        _context: ToolExecutionContext,
-        _cancellation: CancellationToken,
-    ) -> ajelix_agent::Result<ToolResult> {
-        let base = match arguments.get("base").and_then(Value::as_str) {
-            Some(base) if !base.trim().is_empty() => base.to_owned(),
-            // Ask git which branch this repo treats as its default rather than
-            // guessing "main", which is wrong on older repositories.
-            _ => {
-                let project = self
-                    .workspace
-                    .project_root(&self.project_id)
-                    .map_err(engine_error)?;
-                let detected = std::process::Command::new("git")
-                    .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-                    .current_dir(&project)
-                    .output()
-                    .ok()
-                    .and_then(|output| {
-                        String::from_utf8(output.stdout)
-                            .ok()
-                            .map(|text| text.trim().trim_start_matches("origin/").to_owned())
-                    })
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| "main".to_owned());
-                detected
-            }
-        };
-        let review = self
-            .workspace
-            .git_review(&self.project_id, &base)
-            .await
-            .map_err(engine_error)?;
-        Ok(ToolResult::success(review))
-    }
-}
-
 /// Delegate one self-contained task to a subagent with its own context.
 ///
 /// The parent waits. See `crate::subagent` for why blocking rather than a
@@ -2579,6 +2864,7 @@ impl AgentTool for SubagentTool {
 /// The safety argument is stronger: every operation is applied to an in-memory
 /// copy first and written only if the WHOLE patch succeeds. A half-applied patch
 /// leaves a tree nobody chose, which is worse than a refused patch.
+#[cfg(test)]
 pub(super) struct ApplyPatchTool {
     pub(super) tools: Arc<crate::tools::LocalTools>,
     #[allow(dead_code)]
@@ -2586,6 +2872,7 @@ pub(super) struct ApplyPatchTool {
     pub(super) project_id: String,
 }
 
+#[cfg(test)]
 #[async_trait]
 impl AgentTool for ApplyPatchTool {
     fn name(&self) -> &str {

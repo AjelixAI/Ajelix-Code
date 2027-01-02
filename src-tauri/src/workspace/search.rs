@@ -339,11 +339,16 @@ impl FileTree {
                     if remaining == 0 {
                         return ignore::WalkState::Quit;
                     }
+                    // Cap per-file hits during directory scans so a single noisy
+                    // or generated file cannot exhaust the global limit and hide
+                    // matches across the rest of the repository.
+                    const MAX_MATCHES_PER_FILE: usize = 15;
+                    let file_limit = remaining.min(MAX_MATCHES_PER_FILE);
                     let mut local_hits = Vec::new();
                     if let Some(ref regex) = re {
-                        scan_file_with_regex(&root, path, regex, remaining, &mut local_hits);
+                        scan_file_with_regex(&root, path, regex, file_limit, &mut local_hits);
                     } else {
-                        scan_file_for_query(&root, path, &finder.as_ref(), remaining, &mut local_hits);
+                        scan_file_for_query(&root, path, &finder.as_ref(), file_limit, &mut local_hits);
                     }
                     if local_hits.is_empty() {
                         return ignore::WalkState::Continue;

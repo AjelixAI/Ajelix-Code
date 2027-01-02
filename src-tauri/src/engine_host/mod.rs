@@ -15,7 +15,7 @@ use prompt::{
     build_system_prompt, compact_one_line, sanitize_tool_name, GuardedTool,
 };
 use tools::{
-    ApplyPatchTool, FsTool, McpTool, PlaybookTool, QuestionTool,
+    FsTool, McpTool, PlaybookTool, QuestionTool,
     SkillTool, SubagentTool, TodoTool, UnifiedJobTool,
 };
 
@@ -1486,11 +1486,6 @@ impl EngineHost {
             }));
             registry.register(Arc::new(QuestionTool));
         }
-        registry.register(wrap(Arc::new(ApplyPatchTool {
-            tools: local_tools.clone(),
-            workspace: self.workspace.clone(),
-            project_id: project_id.to_owned(),
-        })));
         if !as_subagent {
             registry.register(Arc::new(SubagentTool {
                 host: self.clone(),

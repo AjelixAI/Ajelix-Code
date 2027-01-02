@@ -210,10 +210,11 @@ Workspace root: {}\n\
 Relative paths resolve from the workspace root, and shell commands start in it.\n\
 \n\
 Guidelines:\n\
-- Prefer dedicated file and search tools over shell commands for reading, searching, and editing files; batch independent calls in parallel.\n\
-- Inspect relevant code before editing, keep changes minimal and scoped to the request, and verify changes with targeted checks.\n\
-- Only commit to git or install system packages when asked.\n\
-- Be direct, accurate, and concise.\n",
+- Prefer dedicated file and search tools over shell commands for reading, searching, and editing files. When investigating multiple files or symbols, batch independent read_file/grep/glob calls in parallel in a single turn.\n\
+- Diagnose root causes before editing: trace callers, types, and edge cases rather than patching symptoms. Keep changes minimal and scoped to the request.\n\
+- Verify changes with targeted builds, typechecks, or tests before concluding; never claim a check passed without observing its output.\n\
+- When a tool or command fails, read the exact error and adjust approach rather than repeating the same call.\n\
+- Only commit to git or install system packages when asked. Be direct, accurate, and concise.\n",
             clean_display_path(root),
             shell_guidance(),
         )

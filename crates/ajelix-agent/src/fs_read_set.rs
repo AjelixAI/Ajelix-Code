@@ -31,6 +31,9 @@ pub const READ_SET_KEY: &str = "FsReadSet";
 pub struct ReadSet {
     /// Project-relative path -> a cheap content fingerprint.
     entries: Arc<Mutex<HashMap<String, u64>>>,
+    /// Project-relative path -> (content_fingerprint, start_line, end_line) of
+    /// the last returned window in this run. Cleared on write or compaction.
+    windows: Arc<Mutex<HashMap<String, (u64, usize, usize)>>>,
 }
 
 impl ReadSet {
@@ -74,7 +77,61 @@ impl ReadSet {
     /// it: a write immediately followed by an edit of the same text is not a
     /// stale read.
     pub fn note_write(&self, path: &str, content: &str) {
-        self.note_read(path, content);
+        let key = Self::key(path);
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.insert(key.clone(), Self::fingerprint(content));
+        }
+        if let Ok(mut windows) = self.windows.lock() {
+            windows.remove(&key);
+        }
+    }
+
+    /// Record the exact line window returned for a read so an accidental
+    /// duplicate read of the same unchanged window can be short-circuited.
+    pub fn note_read_window(
+        &self,
+        path: &str,
+        content: &str,
+        start_line: usize,
+        end_line: usize,
+    ) {
+        let key = Self::key(path);
+        let fp = Self::fingerprint(content);
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.insert(key.clone(), fp);
+        }
+        if let Ok(mut windows) = self.windows.lock() {
+            windows.insert(key, (fp, start_line, end_line));
+        }
+    }
+
+    /// Returns `true` if this exact `(start_line, end_line)` window of `path`
+    /// was already returned unchanged in this run. Consumes the window entry on
+    /// hit so a deliberate follow-up re-read always returns the full text.
+    pub fn check_and_consume_window(
+        &self,
+        path: &str,
+        content: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> bool {
+        let key = Self::key(path);
+        let fp = Self::fingerprint(content);
+        if let Ok(mut windows) = self.windows.lock() {
+            if windows.get(&key) == Some(&(fp, start_line, end_line)) {
+                windows.remove(&key);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clear cached read windows (e.g. after context compaction) while keeping
+    /// content fingerprints for edit-safety checks.
+    pub fn clear_windows(&self) {
+        if let Ok(mut windows) = self.windows.lock() {
+            windows.clear();
+        }
     }
 
     pub fn has_read(&self, path: &str) -> bool {
@@ -95,6 +152,9 @@ impl ReadSet {
     pub fn clear(&self) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.clear();
+        }
+        if let Ok(mut windows) = self.windows.lock() {
+            windows.clear();
         }
     }
 }
@@ -170,5 +230,24 @@ mod tests {
             ReadSet::fingerprint("a b"),
             ReadSet::fingerprint("a  b")
         );
+    }
+
+    #[test]
+    fn unchanged_window_short_circuits_once_and_clears_on_change_or_compaction() {
+        let set = ReadSet::new();
+        set.note_read_window("src/lib.rs", "body v1", 1, 300);
+        // Exact repeat hits once and consumes so an explicit retry gets full text.
+        assert!(set.check_and_consume_window("src/lib.rs", "body v1", 1, 300));
+        assert!(!set.check_and_consume_window("src/lib.rs", "body v1", 1, 300));
+
+        // Different window or changed bytes never short-circuit.
+        set.note_read_window("src/lib.rs", "body v1", 1, 300);
+        assert!(!set.check_and_consume_window("src/lib.rs", "body v1", 301, 600));
+        assert!(!set.check_and_consume_window("src/lib.rs", "body v2", 1, 300));
+
+        // Compaction clears windows while preserving edit-safety fingerprints.
+        set.clear_windows();
+        assert!(!set.check_and_consume_window("src/lib.rs", "body v1", 1, 300));
+        assert_eq!(set.check("src/lib.rs", "body v1"), Some(true));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "ajelix-cli"
-version = "0.17.9"
+version = "0.18.0"
 description = "AjelixCode native terminal UI and CLI sharing the desktop agent engine"
 edition.workspace = true
 rust-version.workspace = true
