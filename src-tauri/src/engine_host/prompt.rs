@@ -172,7 +172,7 @@ pub(super) fn agent_tool_policy(
 pub(super) fn shell_guidance() -> &'static str {
     #[cfg(windows)]
     {
-        "Platform: Windows (`bash` runs `cmd.exe`; PowerShell is available via `powershell -NoProfile -Command ...`)."
+        "Platform: Windows (PowerShell)."
     }
     #[cfg(not(windows))]
     {

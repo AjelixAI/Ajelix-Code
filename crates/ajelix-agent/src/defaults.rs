@@ -91,7 +91,7 @@ pub mod tokenizer {
 }
 
 pub mod tool_output {
-    pub const DEFAULT_READ_LINES: usize = 2_000;
+    pub const DEFAULT_READ_LINES: usize = 400;
     pub const MAX_LINE_CHARS: usize = 2_000;
     pub const BINARY_SAMPLE_BYTES: usize = 8_192;
     pub const MAX_OUTPUT_BYTES: usize = 51_200;
@@ -187,6 +187,7 @@ pub mod model_context_windows {
     /// over-long request fails with a context-length 400 instead of compacting
     /// early. Change this ONE constant to match any deployment that differs.
     pub const AJELIX_AMBER: usize = 1_000_000;
+    pub const AJELIX_KIMI: usize = 1_048_576;
 
     /// The generic fallback for a model nobody has described. Deliberately
     /// CONSERVATIVE: over-estimating truncates a request mid-conversation,
@@ -211,6 +212,9 @@ pub mod model_context_windows {
         let name = model.unwrap_or_default().to_lowercase();
         if name.contains("ajelix-amber") {
             return AJELIX_AMBER;
+        }
+        if name.contains("ajelix-kimi") {
+            return AJELIX_KIMI;
         }
         GENERIC
     }

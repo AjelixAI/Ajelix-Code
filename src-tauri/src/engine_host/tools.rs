@@ -77,7 +77,7 @@ impl AgentTool for FsTool {
             FsKind::Glob => "Find workspace files matching a glob pattern (e.g. **/*.rs).",
             FsKind::Grep => "Search workspace file contents by regex or literal query.",
             #[cfg(windows)]
-            FsKind::Bash => "Execute a command in Windows cmd.exe in the workspace root (waits up to 2 minutes; longer runs continue in the background).",
+            FsKind::Bash => "Execute a PowerShell command directly in the workspace root (waits up to 2 minutes; longer runs continue in the background).",
             #[cfg(not(windows))]
             FsKind::Bash => "Execute a POSIX sh command in the workspace root (waits up to 2 minutes; longer runs continue in the background).",
         }
@@ -234,9 +234,43 @@ impl AgentTool for FsTool {
                 ) {
                     set.note_read(path, content);
                 }
-                read.map(|content| {
-                    ToolResult::success(format_text_file_window(path, &content, offset, limit))
-                })
+                match read {
+                    Ok(content) => Ok(ToolResult::success(format_text_file_window(
+                        path, &content, offset, limit,
+                    ))),
+                    Err(err) => {
+                        let mut msg = err.to_string();
+                        if !is_absolute {
+                            if let Some(stem) = std::path::Path::new(path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| s.len() >= 2)
+                            {
+                                if let Ok(matches) = self
+                                    .tools
+                                    .glob_scoped(
+                                        &self.project_id,
+                                        &format!("*{stem}*"),
+                                        None,
+                                        Some(3),
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    if !matches.is_empty() {
+                                        let suggestions: Vec<String> = matches
+                                            .into_iter()
+                                            .map(|m| format!("- {}", m.path))
+                                            .collect();
+                                        msg.push_str("\nDid you mean:\n");
+                                        msg.push_str(&suggestions.join("\n"));
+                                    }
+                                }
+                            }
+                        }
+                        Err(crate::error::error(msg))
+                    }
+                }
             }
             FsKind::Write => {
                 let path = required_string(&arguments, "path")?;
@@ -403,23 +437,31 @@ An edit must reproduce exact bytes that you have actually seen. Read the file, t
                         set.note_write(path, &updated);
                     }
                 }
-                edited.map(|_| {
-                    // `edit_file` replaces one exact occurrence, so old and new
-                    // text are the whole change: the count is exact, not an
-                    // estimate of the file's size.
-                    let (added, removed) = diff_counts(Some(old), new);
-                    let mut metadata = Map::new();
-                    metadata.insert("added".into(), serde_json::json!(added));
-                    metadata.insert("removed".into(), serde_json::json!(removed));
-                    metadata.insert("created".into(), serde_json::json!(false));
-                    let mut result = ToolResult::file_operation(
-                        format!("Edited {path} (+{added} \u{2212}{removed})"),
-                        vec![path.into()],
-                        Some(vec![path.into()]),
-                    );
-                    result.metadata = Some(metadata);
-                    result
-                })
+                match edited {
+                    Ok(()) => {
+                        let (added, removed) = diff_counts(Some(old), new);
+                        let mut metadata = Map::new();
+                        metadata.insert("added".into(), serde_json::json!(added));
+                        metadata.insert("removed".into(), serde_json::json!(removed));
+                        metadata.insert("created".into(), serde_json::json!(false));
+                        let mut result = ToolResult::file_operation(
+                            format!("Edited {path} (+{added} \u{2212}{removed})"),
+                            vec![path.into()],
+                            Some(vec![path.into()]),
+                        );
+                        result.metadata = Some(metadata);
+                        Ok(result)
+                    }
+                    Err(err) => {
+                        let mut msg = err.to_string();
+                        if let Ok(content) = self.tools.read(&self.project_id, path).await {
+                            if let Some(hint) = nearest_line_hint(path, &content, old) {
+                                msg.push_str(&hint);
+                            }
+                        }
+                        Err(crate::error::error(msg))
+                    }
+                }
             }
             FsKind::Glob => {
                 // `glob` matches FILE NAMES. It used to share the grep branch
@@ -567,6 +609,52 @@ An edit must reproduce exact bytes that you have actually seen. Read the file, t
             }
         })
     }
+}
+
+/// Find the line window in `content` closest to the first non-empty line of
+/// `needle` so an `edit_file` target mismatch self-corrects on the next turn.
+fn nearest_line_hint(path: &str, content: &str, needle: &str) -> Option<String> {
+    let probe = needle
+        .lines()
+        .map(str::trim)
+        .find(|line| line.len() >= 4)?;
+    let probe_tokens: Vec<String> = probe
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| t.len() >= 2)
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if probe_tokens.is_empty() {
+        return None;
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut best_idx: Option<usize> = None;
+    let mut best_score = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let low = line.to_ascii_lowercase();
+        let score = probe_tokens
+            .iter()
+            .filter(|tok| low.contains(tok.as_str()))
+            .count();
+        if score > best_score {
+            best_score = score;
+            best_idx = Some(idx);
+        }
+    }
+
+    let center = best_idx.filter(|_| best_score > 0)?;
+    let start = center.saturating_sub(4);
+    let end = (center + 5).min(lines.len());
+    let mut out = format!("\nNearest matching lines in {path}:\n");
+    for (idx, line) in lines[start..end].iter().enumerate() {
+        let line_no = start + idx + 1;
+        out.push_str(&format!("{line_no:>4} | {line}\n"));
+    }
+    Some(out)
 }
 
 fn image_media_type(path: &str) -> Option<&'static str> {

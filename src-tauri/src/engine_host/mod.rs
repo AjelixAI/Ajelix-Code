@@ -15,7 +15,7 @@ use prompt::{
     build_system_prompt, compact_one_line, sanitize_tool_name, GuardedTool,
 };
 use tools::{
-    ApplyPatchTool, FsTool, GitCommitTool, GitReviewTool, McpTool, PlaybookTool, QuestionTool,
+    ApplyPatchTool, FsTool, McpTool, PlaybookTool, QuestionTool,
     SkillTool, SubagentTool, TodoTool, UnifiedJobTool,
 };
 
@@ -1437,9 +1437,26 @@ impl EngineHost {
                 project_id: project_id.to_owned(),
             })));
         }
-        registry.register(Arc::new(RecallTool::new(self.storage.clone())));
+        // Register `recall` only once this chat has archived history (a
+        // compaction checkpoint), avoiding unused schema tokens on short chats.
+        let has_archived_history = self
+            .storage
+            .load_chat_messages(chat_id)
+            .ok()
+            .is_some_and(|(_, msgs)| {
+                msgs.iter().any(|m| {
+                    m.metadata
+                        .as_ref()
+                        .and_then(|v| v.get("IsCheckpoint"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                })
+            });
+        if has_archived_history {
+            registry.register(Arc::new(RecallTool::new(self.storage.clone())));
+        }
         // Register skill/playbook tools only when the workspace actually has
-        // skills or playbooks available, avoiding ~450 wasted schema tokens/turn.
+        // skills or playbooks available, avoiding wasted schema tokens/turn.
         if !build_skills_prompt_section(&self.products, definition).is_empty() {
             registry.register(Arc::new(SkillTool {
                 products: self.products.clone(),
@@ -1453,7 +1470,7 @@ impl EngineHost {
             .playbooks()
             .map(|list| !list.is_empty())
             .unwrap_or(false);
-        if !as_subagent || has_playbooks {
+        if has_playbooks {
             registry.register(Arc::new(PlaybookTool {
                 products: self.products.clone(),
                 allowed: definition.playbook_ids.clone(),
@@ -1474,20 +1491,6 @@ impl EngineHost {
             workspace: self.workspace.clone(),
             project_id: project_id.to_owned(),
         })));
-        let git_co_author = self
-            .storage
-            .load_settings()
-            .map(|s| s.git_co_author_enabled())
-            .unwrap_or(true);
-        registry.register(Arc::new(GitCommitTool {
-            workspace: self.workspace.clone(),
-            project_id: project_id.to_owned(),
-            git_co_author,
-        }));
-        registry.register(Arc::new(GitReviewTool {
-            workspace: self.workspace.clone(),
-            project_id: project_id.to_owned(),
-        }));
         if !as_subagent {
             registry.register(Arc::new(SubagentTool {
                 host: self.clone(),
@@ -1519,11 +1522,17 @@ impl EngineHost {
                 crate::capabilities::HostedCapabilityConfig::from_provider_settings(
                     &provider_settings,
                 );
-            if let Ok(tool) = crate::capabilities::GenerateImageTool::new(
-                hosted_capabilities.clone(),
-                self.workspace.clone(),
-            ) {
-                registry.register(Arc::new(tool));
+            let wants_image_tool = definition
+                .tools
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|t| t == "generate_image"));
+            if wants_image_tool {
+                if let Ok(tool) = crate::capabilities::GenerateImageTool::new(
+                    hosted_capabilities.clone(),
+                    self.workspace.clone(),
+                ) {
+                    registry.register(Arc::new(tool));
+                }
             }
             if let Ok(tool) = crate::capabilities::WebSearchTool::new(hosted_capabilities) {
                 registry.register(Arc::new(tool));
@@ -1672,7 +1681,7 @@ impl EngineHost {
             .unwrap_or(ajelix_agent::defaults::memory::COMPACTION_TRIGGER_PERCENT);
         if git_co_author && !is_plan_mode {
             prompt.push_str(
-                "\n\nWhen creating a git commit (via `git_commit` or `bash`), include the trailer:\nCo-Authored-By: Ajelix <noreply@ajelix.com>\n(unless the user asks not to).",
+                "\n\nWhen creating a git commit, include the trailer:\nCo-Authored-By: Ajelix <noreply@ajelix.com>\n(unless the user asks not to).",
             );
         }
         if is_plan_mode {

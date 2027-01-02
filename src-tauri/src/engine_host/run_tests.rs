@@ -1147,7 +1147,7 @@ use super::tools::*;
         #[cfg(windows)]
         {
             assert!(guidance.contains("Windows"), "must identify Windows");
-            assert!(guidance.contains("cmd.exe"), "must name cmd.exe");
+            assert!(guidance.contains("PowerShell"), "must name PowerShell");
         }
         #[cfg(not(windows))]
         assert!(guidance.contains("POSIX"), "must name the shell dialect");

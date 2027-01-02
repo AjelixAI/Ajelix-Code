@@ -462,15 +462,36 @@ pub(crate) fn shell_command(
 ) -> Result<Command> {
     crate::sandbox::validate_command(policy, command, cwd)?;
 
-    // The command is passed through VERBATIM. `Command::arg` would apply the
-    // MSVC/C runtime quoting rules, which `cmd.exe` does not use: a simple
-    // `echo "hello world"` arrives as `\"hello world\"` and every quoted
-    // term breaks. Measured on the shipped build, that corruption turned
-    // working commands into 23 failures out of 89 (findstr, find /i,
-    // python -c "...", cd /d "..."), which is a HARNESS defect, not a model
-    // one. `raw_arg` hands the string to the shell untouched.
+    // On Windows, execute commands directly in PowerShell via `-EncodedCommand`
+    // (UTF-16LE base64) so nested quotes, paths with spaces, and remote SSH
+    // commands arrive byte-for-byte intact without cmd.exe re-parsing.
+    // Explicit `cmd` / `cmd.exe` commands still run through `cmd /C` verbatim,
+    // and explicit `powershell -Command "..."` invocations unwrap only the
+    // outer wrapper quotes while preserving inner escaped quotes.
     #[cfg(windows)]
     {
+        let trimmed = command.trim_start();
+        let first_word = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        let first_stem = first_word
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&first_word)
+            .strip_suffix(".exe")
+            .unwrap_or(&first_word);
+
+        if first_stem == "cmd" {
+            let mut cmd = Command::new("cmd");
+            cmd.raw_arg("/C").raw_arg(command);
+            refresh_path_from_environment(&mut cmd);
+            crate::sandbox::scrub_environment(&mut cmd, policy);
+            return Ok(cmd);
+        }
+
         let invocation = classify_powershell(command);
         if let Some(PwshInvocation::Verbatim) = invocation {
             let mut cmd = Command::new("cmd");
@@ -479,24 +500,21 @@ pub(crate) fn shell_command(
             crate::sandbox::scrub_environment(&mut cmd, policy);
             return Ok(cmd);
         }
-        if let Some(PwshInvocation::Script(script)) = invocation {
-            let encoded = encode_powershell(&script);
-            let mut cmd = Command::new("powershell");
-            cmd.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-EncodedCommand",
-            ])
-            .arg(encoded);
-            refresh_path_from_environment(&mut cmd);
-            crate::sandbox::scrub_environment(&mut cmd, policy);
-            return Ok(cmd);
-        }
 
-        let mut cmd = Command::new("cmd");
-        cmd.raw_arg("/C").raw_arg(command);
+        let script = match invocation {
+            Some(PwshInvocation::Script(script)) => script,
+            _ => command.to_owned(),
+        };
+        let encoded = encode_powershell(&script);
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+        ])
+        .arg(encoded);
         refresh_path_from_environment(&mut cmd);
         crate::sandbox::scrub_environment(&mut cmd, policy);
         Ok(cmd)
@@ -607,35 +625,85 @@ pub(crate) fn strip_clixml(text: &str) -> String {
 /// asked to run the literal text `-ExecutionPolicy Bypass -File x.ps1`. A
 /// tokeniser cannot miss a flag: it sees every token, and the switch list is
 /// only consulted for the ones it recognises.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn split_command_line(command: &str) -> Vec<String> {
+    split_command_spans(command)
+        .into_iter()
+        .map(|(tok, _, _)| tok)
+        .collect()
+}
+
+/// Split a command line into `(token, start_byte, end_byte)` spans while
+/// respecting double quotes and `\"` escapes.
+#[cfg(windows)]
+fn split_command_spans(command: &str) -> Vec<(String, usize, usize)> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
-    let mut seen_content = false;
-    for ch in command.chars() {
+    let mut tok_start: Option<usize> = None;
+    let mut chars = command.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
         match ch {
+            '\\' if in_quotes => {
+                if tok_start.is_none() {
+                    tok_start = Some(idx);
+                }
+                if let Some(&(_, '"')) = chars.peek() {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    current.push('\\');
+                }
+            }
             '"' => {
+                if tok_start.is_none() {
+                    tok_start = Some(idx);
+                }
                 in_quotes = !in_quotes;
-                // A quoted run is content even when empty ("" is an argument).
-                seen_content = true;
             }
             c if c.is_whitespace() && !in_quotes => {
-                if seen_content {
-                    tokens.push(std::mem::take(&mut current));
-                    seen_content = false;
+                if let Some(start) = tok_start.take() {
+                    tokens.push((std::mem::take(&mut current), start, idx));
                 }
             }
             c => {
+                if tok_start.is_none() {
+                    tok_start = Some(idx);
+                }
                 current.push(c);
-                seen_content = true;
             }
         }
     }
-    if seen_content {
-        tokens.push(current);
+    if let Some(start) = tok_start {
+        tokens.push((current, start, command.len()));
     }
     tokens
+}
+
+/// Unwrap one layer of outer `"..."` (unescaping `\"` -> `"`) or `'...'` from
+/// a raw `-Command` payload while leaving all inner quotes and whitespace intact.
+#[cfg(windows)]
+fn unwrap_command_script(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && matches!(chars.peek(), Some('"')) {
+                chars.next();
+                out.push('"');
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].to_owned();
+    }
+    trimmed.to_owned()
 }
 
 /// Switches that consume the NEXT token as their value.
@@ -669,9 +737,13 @@ const PWSH_SELF_SWITCHES: &[&str] = &[
     "-noni",
 ];
 
-/// Flags that introduce the script text that follows.
+/// Flags that introduce inline script text that follows.
 #[cfg(windows)]
-const PWSH_SCRIPT_FLAGS: &[&str] = &["-command", "-c", "-encodedcommand"];
+const PWSH_SCRIPT_FLAGS: &[&str] = &["-command", "-c"];
+
+/// Flags whose payload must be passed through verbatim (never re-encoded).
+#[cfg(windows)]
+const PWSH_VERBATIM_FLAGS: &[&str] = &["-file", "-encodedcommand", "-enc", "-ec"];
 
 /// How a leading PowerShell invocation should be executed.
 #[cfg(windows)]
@@ -695,8 +767,8 @@ pub(crate) enum PwshInvocation {
 /// pipeline must keep its cmd semantics.
 #[cfg(windows)]
 fn classify_powershell(command: &str) -> Option<PwshInvocation> {
-    let tokens = split_command_line(command);
-    let first = tokens.first()?.to_ascii_lowercase();
+    let spans = split_command_spans(command);
+    let first = spans.first()?.0.to_ascii_lowercase();
     // `powershell.exe` and a path to it ("C:\\…\\powershell.exe") both count:
     // the executable's own file stem is what matters, not the directory.
     let program = first.rsplit(['\\', '/']).next().unwrap_or(&first);
@@ -705,19 +777,20 @@ fn classify_powershell(command: &str) -> Option<PwshInvocation> {
         return None;
     }
 
-    // Walk the switches, tracking the position after the last consumed token.
+    // Walk the switches, tracking exact byte spans so the raw script tail
+    // preserves all inner quotes, backslashes, and whitespace verbatim.
     let mut index = 1;
-    while index < tokens.len() {
-        let token = tokens[index].to_ascii_lowercase();
+    while index < spans.len() {
+        let token = spans[index].0.to_ascii_lowercase();
         if PWSH_SCRIPT_FLAGS.contains(&token.as_str()) {
-            let script = tokens[index + 1..].join(" ");
-            return if script.trim().is_empty() {
-                None
-            } else {
-                Some(PwshInvocation::Script(script))
-            };
+            let after_flag = spans[index].2;
+            let raw_tail = command.get(after_flag..).unwrap_or("").trim();
+            if raw_tail.is_empty() {
+                return None;
+            }
+            return Some(PwshInvocation::Script(unwrap_command_script(raw_tail)));
         }
-        if token == "-file" {
+        if PWSH_VERBATIM_FLAGS.contains(&token.as_str()) {
             return Some(PwshInvocation::Verbatim);
         }
         if PWSH_SWITCHES_WITH_VALUE.contains(&token.as_str()) {
@@ -734,11 +807,15 @@ fn classify_powershell(command: &str) -> Option<PwshInvocation> {
             return Some(PwshInvocation::Verbatim);
         }
         // Bare text after the program name is an implicit -Command.
-        let script = tokens[index..].join(" ");
-        return Some(PwshInvocation::Script(script));
+        let raw_tail = command.get(spans[index].1..).unwrap_or("").trim();
+        return if raw_tail.is_empty() {
+            None
+        } else {
+            Some(PwshInvocation::Script(unwrap_command_script(raw_tail)))
+        };
     }
     // `powershell` with nothing after it: interactive prompts are never what a
-    // tool call means, so fall through to cmd rather than hang.
+    // tool call means, so fall through rather than hang.
     None
 }
 
@@ -1090,7 +1167,22 @@ mod tests {
             Some(Script("Get-Date".into()))
         );
 
-        // Not PowerShell at all: leave it to cmd.
+        // Nested escaped double quotes inside -Command "..." must be preserved intact.
+        assert_eq!(
+            classify_powershell(
+                r#"powershell -NoProfile -Command "& 'C:\Program Files\PuTTY\plink.exe' -batch \"echo 'hi'\"""#
+            ),
+            Some(Script(
+                r#"& 'C:\Program Files\PuTTY\plink.exe' -batch "echo 'hi'""#.into()
+            ))
+        );
+        // -EncodedCommand must pass through Verbatim (never double-encoded).
+        assert_eq!(
+            classify_powershell("powershell -NoProfile -EncodedCommand UwB2AGUA"),
+            Some(Verbatim)
+        );
+
+        // Not PowerShell at all: leave it to direct PowerShell execution.
         assert_eq!(classify_powershell("echo hello"), None);
         assert_eq!(classify_powershell("dir /b"), None);
         // A PowerShell call that is not LEADING keeps cmd semantics.
@@ -1190,7 +1282,7 @@ mod tests {
     #[tokio::test]
     async fn truncation_keeps_the_tail_and_spills_the_whole_stream() {
         #[cfg(windows)]
-        let command = "for /L %i in (1,1,400) do @echo line-%i";
+        let command = r#"1..400 | ForEach-Object { "line-$_" }"#;
         #[cfg(not(windows))]
         let command = "awk 'BEGIN{for(i=1;i<=400;i++) print \"line-\"i}'";
 
@@ -1253,7 +1345,7 @@ mod tests {
     async fn a_detached_grandchild_does_not_report_a_timeout() {
         let started = std::time::Instant::now();
         let output = run_shell(
-            "start /b ping -n 20 127.0.0.1 > nul",
+            r#"cmd /c "start /b ping -n 20 127.0.0.1 > nul""#,
             None,
             Duration::from_secs(120),
             CancellationToken::new(),

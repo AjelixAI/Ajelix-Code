@@ -898,7 +898,7 @@ mod tests {
         // Appends ONE line to the marker file, idles ~3s, then prints `finished`.
         #[cfg(windows)]
         {
-            format!("echo ran>> {marker_file} & ping -n 4 127.0.0.1 >nul & echo finished")
+            format!("Add-Content -Path '{marker_file}' -Value 'ran'; Start-Sleep -Seconds 3; Write-Output 'finished'")
         }
         #[cfg(not(windows))]
         {
@@ -980,7 +980,7 @@ mod tests {
     fn idle_command(label: &str) -> String {
         #[cfg(windows)]
         {
-            format!("echo {label}& ping -n 20 127.0.0.1 >nul")
+            format!("Write-Output '{label}'; Start-Sleep -Seconds 20")
         }
         #[cfg(not(windows))]
         {
