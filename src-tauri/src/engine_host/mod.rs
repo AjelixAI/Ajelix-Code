@@ -2044,22 +2044,53 @@ modify files or run mutating commands.\n",
         registry: &ToolRegistry,
         definition: &AgentDefinition,
     ) -> Result<()> {
-        let selected = if definition.mcp_ids.is_empty() {
-            Vec::new()
-        } else {
-            self.products
-                .mcp()?
-                .into_iter()
-                .filter(|server| definition.mcp_ids.contains(&server.id))
-                .collect()
-        };
+        // Mirror `plugin_ids`: an empty `mcp_ids` list (including the default
+        // General agent) means unscoped — every workspace MCP server is
+        // available unless explicitly opted out via `disabled_tools`
+        // (`mcp:{id}`). When `mcp_ids` is non-empty, only those servers load.
+        let disabled: std::collections::HashSet<String> = definition
+            .disabled_tools
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .collect();
+        let unscoped = definition.mcp_ids.is_empty();
+        let selected: Vec<_> = self
+            .products
+            .mcp()?
+            .into_iter()
+            .filter(|server| {
+                if disabled.contains(&format!("mcp:{}", server.id.to_ascii_lowercase())) {
+                    return false;
+                }
+                unscoped || definition.mcp_ids.contains(&server.id)
+            })
+            .collect();
         for manifest in selected {
-            let discovered = self.mcp.test(&manifest).await.map_err(|e| {
-                error(format!(
-                    "MCP server '{}' could not be connected: {e}",
-                    manifest.name
-                ))
-            })?;
+            let discovered = match tokio::time::timeout(
+                Duration::from_secs(10),
+                self.mcp.test(&manifest),
+            )
+            .await
+            {
+                Ok(Ok(d)) => d,
+                Ok(Err(_)) | Err(_) if unscoped => {
+                    // An offline local app (e.g. Blender closed) must not
+                    // block normal chat turns when MCPs are auto-attached.
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    return Err(error(format!(
+                        "MCP server '{}' could not be connected: {e}",
+                        manifest.name
+                    )));
+                }
+                Err(_) => {
+                    return Err(error(format!(
+                        "MCP server '{}' timed out while connecting",
+                        manifest.name
+                    )));
+                }
+            };
             for tool in discovered.tools {
                 let Some(name) = tool.get("name").and_then(Value::as_str) else {
                     continue;

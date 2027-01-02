@@ -22,6 +22,7 @@ pub mod engine_host;
 pub mod error;
 pub mod image_attachments;
 pub mod mcp;
+pub mod mcp_discovery;
 pub mod models;
 #[cfg(feature = "desktop")]
 pub mod notifications;
@@ -209,6 +210,8 @@ pub fn run() {
             commands::mcp_save,
             commands::mcp_delete,
             commands::mcp_test,
+            commands::mcp_discover,
+            commands::mcp_import_discovered,
             commands::playbooks_list,
             commands::playbook_save,
             commands::playbook_delete,

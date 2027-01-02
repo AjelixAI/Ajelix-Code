@@ -232,4 +232,93 @@ describe('add server flow', () => {
     expect('galleryOpen' in vm).toBe(false);
     w.unmount();
   });
+
+  it('supports adding a local stdio MCP server (e.g. Blender) and pasting mcpServers JSON', async () => {
+    const w = mountPanel();
+    await w.vm.load();
+    const vm = w.vm.$.setupState;
+    vm.openForm('stdio');
+    vm.jsonImportText = JSON.stringify({
+      mcpServers: {
+        blender: {
+          command: 'uvx',
+          args: ['blender-mcp'],
+          env: { BLENDER_PORT: '9876' },
+        },
+      },
+    });
+    vm.applyJsonSnippet();
+    expect(vm.form.transport).toBe('stdio');
+    expect(vm.form.name).toBe('blender');
+    expect(vm.form.commandLine).toBe('uvx blender-mcp');
+    expect(vm.form.envText).toBe('BLENDER_PORT=9876');
+
+    await vm.save();
+    const put = api.mock.calls.find(([p, o]) => p === '/api/mcp/servers' && o?.method === 'PUT');
+    expect(put).toBeTruthy();
+    expect(put[1].body.servers.find(s => s.name === 'blender')).toEqual({
+      name: 'blender',
+      transport: 'stdio',
+      command: 'uvx',
+      args: ['blender-mcp'],
+      env: { BLENDER_PORT: '9876' },
+    });
+    const testCall = api.mock.calls.find(([p]) => p === '/api/mcp/test');
+    expect(testCall[1].body).toEqual({
+      name: 'blender',
+      transport: 'stdio',
+      command: 'uvx',
+      args: ['blender-mcp'],
+      env: { BLENDER_PORT: '9876' },
+    });
+    w.unmount();
+  });
+
+  it('auto-discovers local MCP servers and connects them in 1 click', async () => {
+    api.mockImplementation(async (path, opts) => {
+      if (path === '/api/mcp/servers') return SERVERS.map(s => ({ ...s }));
+      if (path === '/api/mcp/hosted') return HOSTED;
+      if (path === '/api/mcp/discover') {
+        return [
+          {
+            key: 'local-config:blender',
+            name: 'blender',
+            description: 'Found in Local config — runs `uvx blender-mcp`',
+            source: 'Local config',
+            status: 'imported',
+            transport: 'stdio',
+            command: 'uvx',
+            args: ['blender-mcp'],
+            alreadyAdded: false,
+          },
+        ];
+      }
+      if (path === '/api/mcp/discover/import' && opts?.method === 'POST') {
+        return {
+          id: 'blender-imported-id',
+          name: 'blender',
+          transport: 'stdio',
+          command: 'uvx',
+          args: ['blender-mcp'],
+          tools: [],
+        };
+      }
+      if (path === '/api/mcp/test') return { ok: true, tools: [{ name: 'get_scene_info' }] };
+      return { ok: true };
+    });
+
+    const w = mountPanel();
+    await w.vm.load();
+    const vm = w.vm.$.setupState;
+    vm.openForm();
+    await vi.waitFor(() => expect(vm.discovered.length).toBe(1));
+    expect(vm.discovered[0].name).toBe('blender');
+
+    await vm.connectDiscovered(vm.discovered[0]);
+    expect(vm.discovered[0].alreadyAdded).toBe(true);
+    const added = w.vm.servers.find(s => s.name === 'blender');
+    expect(added).toBeTruthy();
+    expect(added.tools).toEqual(['get_scene_info']);
+    w.unmount();
+  });
 });

@@ -70,7 +70,14 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if app.pending_approval.is_some() {
         3
     } else if has_active_todos {
-        1
+        let max_items = (area.height as usize / 3).clamp(1, 8);
+        if area.height < 16 {
+            1
+        } else {
+            let shown = app.todos.len().min(max_items);
+            let overflow = usize::from(app.todos.len() > max_items);
+            (1 + shown + overflow) as u16
+        }
     } else {
         0
     };
@@ -2074,9 +2081,73 @@ fn draw_todo_dock(f: &mut Frame, app: &App, area: Rect) {
         format!("  {done}/{total}"),
         Style::default().fg(MUTED),
     ));
+
+    if area.height <= 1 {
+        row_spans.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
+        row_spans.push(Span::styled(clipped, Style::default().fg(DIM)));
+        f.render_widget(Paragraph::new(Line::from(row_spans)), area);
+        return;
+    }
+
     row_spans.push(Span::styled("  ·  ", Style::default().fg(HAIRLINE)));
-    row_spans.push(Span::styled(clipped, Style::default().fg(DIM)));
-    f.render_widget(Paragraph::new(Line::from(row_spans)), area);
+    row_spans.push(Span::styled("Tasks", Style::default().fg(DIM)));
+
+    let mut lines = Vec::with_capacity(area.height as usize);
+    lines.push(Line::from(row_spans));
+
+    let item_slots = (area.height as usize).saturating_sub(1);
+    let overflow = total > item_slots;
+    let show_count = if overflow {
+        item_slots.saturating_sub(1)
+    } else {
+        total
+    };
+    let text_avail = (area.width as usize).saturating_sub(8).max(12);
+    let live_dot = breathing_dot_color(app.shader_phase);
+
+    for todo in app.todos.iter().take(show_count) {
+        let (glyph, glyph_style, text, text_style) = match todo.status.as_str() {
+            "completed" => (
+                "✓ ",
+                Style::default().fg(OK),
+                todo.content.as_str(),
+                Style::default().fg(DIM),
+            ),
+            "in_progress" => {
+                let active_txt = todo
+                    .active_form
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(todo.content.as_str());
+                (
+                    "▪ ",
+                    Style::default().fg(live_dot),
+                    active_txt,
+                    Style::default().fg(UI_TEXT),
+                )
+            }
+            _ => (
+                "▫ ",
+                Style::default().fg(COMPOSER_BORDER),
+                todo.content.as_str(),
+                Style::default().fg(MUTED),
+            ),
+        };
+        let (clipped_task, _) = clip_str_to_width(text.trim(), text_avail);
+        lines.push(Line::from(vec![
+            Span::raw("    "),
+            Span::styled(glyph, glyph_style),
+            Span::styled(clipped_task, text_style),
+        ]));
+    }
+    if overflow {
+        let hidden = total.saturating_sub(show_count);
+        lines.push(Line::from(Span::styled(
+            format!("    … +{hidden} more"),
+            Style::default().fg(DIM),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_approval(f: &mut Frame, app: &App, area: Rect) {
@@ -2674,19 +2745,33 @@ fn draw_overlay(f: &mut Frame, app: &App, transcript_area: Rect) {
             return;
         }
         Overlay::McpManager { selected } => {
-            let mut list = vec![("+ Add server…".to_string(), String::new())];
+            let mut list = vec![("+ Add custom server…".to_string(), String::new())];
             for m in &app.mcp_servers {
                 let detail = match m.transport {
                     ajelix_desktop_lib::models::McpTransport::StreamableHttp => {
                         m.url.clone().unwrap_or_default()
                     }
                     ajelix_desktop_lib::models::McpTransport::Stdio => {
-                        m.command.clone().unwrap_or_default()
+                        let cmd = m.command.clone().unwrap_or_default();
+                        if m.args.is_empty() {
+                            format!("local · {cmd}")
+                        } else {
+                            format!("local · {cmd} {}", m.args.join(" "))
+                        }
                     }
                 };
                 list.push((m.name.clone(), detail));
             }
-            (" MCP ", list, *selected)
+            for d in app.discovered_mcps.iter().filter(|d| !d.already_added) {
+                let badge = match d.status.as_str() {
+                    "running" => "running · Enter to connect".to_string(),
+                    "imported" => format!("from {} · Enter to import", d.source),
+                    "installed" => "installed · Enter to connect".to_string(),
+                    _ => format!("{} · Enter to connect", d.source.to_ascii_lowercase()),
+                };
+                list.push((format!("+ {}", d.name), badge));
+            }
+            (" MCP · Enter: connect · Del: remove ", list, *selected)
         }
         Overlay::McpAdd {
             is_http,

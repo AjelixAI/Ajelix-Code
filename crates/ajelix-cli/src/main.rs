@@ -101,6 +101,11 @@ enum Commands {
         #[command(subcommand)]
         action: ProviderAction,
     },
+    /// Connect local apps (Blender, Figma, etc.) or remote servers via MCP (shared with Desktop)
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
     /// List and run saved AjelixCode playbooks
     Playbook {
         #[command(subcommand)]
@@ -129,6 +134,48 @@ enum ServiceAction {
     Install,
     /// Stop & remove the 24/7 background playbook daemon service
     Uninstall,
+}
+
+#[derive(Subcommand, Debug)]
+enum McpAction {
+    /// List configured local (stdio) and remote (HTTP) MCP servers
+    List,
+    /// Auto-detect running/installed local apps (Blender, Figma, Playwright, Docker) and existing local MCP configs
+    Discover {
+        /// Automatically import a detected server by name or key (e.g. `ajelix mcp discover --connect blender`)
+        #[arg(long)]
+        connect: Option<String>,
+    },
+    /// Add a local stdio MCP server (`ajelix mcp add blender -- uvx blender-mcp`) or remote HTTP server (`--url`)
+    Add {
+        /// Server name (e.g. blender)
+        name: String,
+        /// Remote Streamable HTTP MCP server URL (omit for local stdio command)
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional Authorization bearer token for remote HTTP servers
+        #[arg(long)]
+        token: Option<String>,
+        /// Environment variables for local stdio servers (repeatable: -e KEY=VALUE)
+        #[arg(short = 'e', long = "env")]
+        env: Vec<String>,
+        /// Optional working directory for local stdio servers
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Local command and arguments after `--` (e.g. `-- uvx blender-mcp`)
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Test an MCP server and print its discovered tools
+    Test {
+        /// Server name or ID
+        target: String,
+    },
+    /// Remove an MCP server by name or ID
+    Remove {
+        /// Server name or ID
+        target: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -308,6 +355,7 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Some(Commands::Mcp { action }) => cmd_mcp(&rt, action).await,
         Some(Commands::Daemon { yes }) => match daemon::run_daemon(&rt, &cwd, yes).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -814,4 +862,232 @@ async fn cmd_status(rt: &CliRuntime, cwd: &std::path::Path) -> ajelix_desktop_li
     let models = rt.models().await;
     println!("Models:    {} available", models.len());
     Ok(())
+}
+
+async fn cmd_mcp(rt: &CliRuntime, action: McpAction) -> ExitCode {
+    use ajelix_desktop_lib::models::{McpManifest, McpTransport, SecretRef};
+    use ajelix_desktop_lib::secrets::{KeyringSecrets, SecretStore};
+
+    match action {
+        McpAction::List => {
+            let servers = rt.products.mcp().unwrap_or_default();
+            if servers.is_empty() {
+                println!("No MCP servers configured.");
+                println!("Add a local app:  ajelix mcp add blender -- uvx blender-mcp");
+                println!("Add a remote URL: ajelix mcp add my-server --url https://mcp.example.com/mcp");
+                return ExitCode::SUCCESS;
+            }
+            for s in servers {
+                let kind = match s.transport {
+                    McpTransport::Stdio => "local (stdio)",
+                    McpTransport::StreamableHttp => "remote (http)",
+                };
+                let target = match s.transport {
+                    McpTransport::Stdio => {
+                        let cmd = s.command.unwrap_or_default();
+                        if s.args.is_empty() {
+                            cmd
+                        } else {
+                            format!("{cmd} {}", s.args.join(" "))
+                        }
+                    }
+                    McpTransport::StreamableHttp => s.url.unwrap_or_default(),
+                };
+                println!("  {:<20} {:<15} {}", s.name, kind, target);
+            }
+            ExitCode::SUCCESS
+        }
+        McpAction::Discover { connect } => {
+            let existing = rt.products.mcp().unwrap_or_default();
+            let items = ajelix_desktop_lib::mcp_discovery::discover_local_mcps(&existing);
+            if let Some(target) = connect {
+                let Some(found) = items.iter().find(|d| {
+                    d.key.eq_ignore_ascii_case(&target) || d.name.eq_ignore_ascii_case(&target)
+                }) else {
+                    eprintln!("No detected MCP server matching '{target}'. Run `ajelix mcp discover` to list them.");
+                    return ExitCode::from(1);
+                };
+                match ajelix_desktop_lib::mcp_discovery::import_discovered_mcp(
+                    &rt.products,
+                    &KeyringSecrets,
+                    &found.key,
+                ) {
+                    Ok(saved) => {
+                        println!("Connected '{}' ({}) — ready for Desktop and CLI.", saved.name, found.source);
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to connect '{}': {e}", found.name);
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            if items.is_empty() {
+                println!("No local MCP servers detected.");
+                return ExitCode::SUCCESS;
+            }
+            println!("Detected MCP servers on this machine:");
+            for d in items {
+                let badge = if d.already_added {
+                    "added".to_string()
+                } else if d.status == "imported" {
+                    format!("from {}", d.source)
+                } else {
+                    d.status.clone()
+                };
+                println!("  {:<16} [{:<18}] {}", d.name, badge, d.description);
+            }
+            println!("\nConnect any in 1 command:  ajelix mcp discover --connect <name>");
+            ExitCode::SUCCESS
+        }
+        McpAction::Add {
+            name,
+            url,
+            token,
+            env,
+            cwd,
+            command,
+        } => {
+            let clean_name = name.trim().to_string();
+            if clean_name.is_empty() {
+                eprintln!("Error: server name cannot be empty.");
+                return ExitCode::from(1);
+            }
+            let (transport, cmd_bin, cmd_args, url_opt, headers, env_map, cwd_opt) =
+                if let Some(raw_url) = url {
+                    let mut headers = std::collections::BTreeMap::new();
+                    if let Some(tok) = token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                        let header_val = if tok.starts_with("Bearer ") || tok.starts_with("Basic ")
+                        {
+                            tok.to_string()
+                        } else {
+                            format!("Bearer {tok}")
+                        };
+                        let secret_ref = format!("mcp-header-{}", uuid::Uuid::new_v4());
+                        if let Err(e) = KeyringSecrets.set(&secret_ref, &header_val) {
+                            eprintln!("Error storing bearer token: {e}");
+                            return ExitCode::from(1);
+                        }
+                        headers.insert("Authorization".to_string(), SecretRef { secret_ref });
+                    }
+                    (
+                        McpTransport::StreamableHttp,
+                        None,
+                        Vec::new(),
+                        Some(raw_url),
+                        headers,
+                        std::collections::BTreeMap::new(),
+                        None,
+                    )
+                } else {
+                    if command.is_empty() {
+                        eprintln!("Error: provide a local command after `--` (e.g. `ajelix mcp add blender -- uvx blender-mcp`) or `--url <https://...>`.");
+                        return ExitCode::from(1);
+                    }
+                    let mut env_map = std::collections::BTreeMap::new();
+                    for item in env {
+                        let Some((k, v)) = item.split_once('=') else {
+                            eprintln!("Error: invalid --env '{item}', expected KEY=VALUE.");
+                            return ExitCode::from(1);
+                        };
+                        let key = k.trim().to_string();
+                        let val = v.trim();
+                        let secret_ref = format!("mcp-env-{}-{key}", uuid::Uuid::new_v4());
+                        if let Err(e) = KeyringSecrets.set(&secret_ref, val) {
+                            eprintln!("Error storing env var '{key}': {e}");
+                            return ExitCode::from(1);
+                        }
+                        env_map.insert(key, SecretRef { secret_ref });
+                    }
+                    let bin = command[0].clone();
+                    let args = command[1..].to_vec();
+                    (
+                        McpTransport::Stdio,
+                        Some(bin),
+                        args,
+                        None,
+                        std::collections::BTreeMap::new(),
+                        env_map,
+                        cwd,
+                    )
+                };
+
+            let manifest = McpManifest {
+                id: String::new(),
+                name: clean_name.clone(),
+                transport,
+                command: cmd_bin,
+                args: cmd_args,
+                env: env_map,
+                cwd: cwd_opt,
+                url: url_opt,
+                headers,
+                created_at: String::new(),
+                updated_at: String::new(),
+                extra: Default::default(),
+            };
+            match rt.products.save_mcp(manifest) {
+                Ok(saved) => {
+                    println!("Saved MCP server '{}' ({}).", saved.name, saved.id);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Failed to save MCP server: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        McpAction::Test { target } => {
+            let servers = rt.products.mcp().unwrap_or_default();
+            let Some(found) = servers
+                .into_iter()
+                .find(|s| s.id == target || s.name.eq_ignore_ascii_case(&target))
+            else {
+                eprintln!("MCP server '{target}' not found.");
+                return ExitCode::from(1);
+            };
+            let svc = ajelix_desktop_lib::mcp::McpService::new(std::sync::Arc::new(KeyringSecrets));
+            match svc.test(&found).await {
+                Ok(res) => {
+                    println!(
+                        "OK — '{}' responded with {} tool(s):",
+                        found.name,
+                        res.tools.len()
+                    );
+                    for tool in res.tools {
+                        let tname = tool
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?");
+                        println!("  - {tname}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Test failed for '{}': {e}", found.name);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        McpAction::Remove { target } => {
+            let servers = rt.products.mcp().unwrap_or_default();
+            let Some(found) = servers
+                .into_iter()
+                .find(|s| s.id == target || s.name.eq_ignore_ascii_case(&target))
+            else {
+                eprintln!("MCP server '{target}' not found.");
+                return ExitCode::from(1);
+            };
+            match rt.products.delete_mcp(&found.id) {
+                Ok(()) => {
+                    println!("Removed MCP server '{}'.", found.name);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Failed to remove MCP server: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+    }
 }

@@ -51,7 +51,7 @@ const filteredServers = computed(() => {
   if (!q) return named;
   return named.filter(s =>
     s.displayName.toLowerCase().includes(q) || s.name.toLowerCase().includes(q) ||
-    (s.url || '').toLowerCase().includes(q));
+    (s.url || '').toLowerCase().includes(q) || (s.command || '').toLowerCase().includes(q));
 });
 // The hosted catalog participates in search too — hiding it while a query is
 // active made hosted servers unfindable ("time" matched nothing).
@@ -251,6 +251,64 @@ function shortUrl(raw) {
   } catch { return raw; }
 }
 
+function isStdioServer(s) {
+  return s?.transport === 'stdio' || (!s?.url && Boolean(s?.command));
+}
+
+function formatCommandLine(s) {
+  if (!s?.command) return '';
+  const args = Array.isArray(s.args) ? s.args : [];
+  return [s.command, ...args].join(' ');
+}
+
+/**
+ * Splits a shell-style command string (e.g. `uvx blender-mcp` or
+ * `python "C:\My Scripts\server.py" --port 9876`) into `{ command, args }`.
+ */
+function parseCommandLine(raw) {
+  const tokens = [];
+  let cur = '';
+  let quote = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) { quote = ''; }
+      else { cur += ch; }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) { tokens.push(cur); cur = ''; }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return { command: tokens[0] || '', args: tokens.slice(1) };
+}
+
+function parseEnvLines(raw) {
+  const env = {};
+  for (const line of String(raw || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) return { error: `Invalid env line "${trimmed}" — use KEY=VALUE.` };
+    const k = trimmed.slice(0, eq).trim();
+    const v = trimmed.slice(eq + 1).trim();
+    if (!k) return { error: `Invalid env line "${trimmed}" — key is empty.` };
+    env[k] = v;
+  }
+  return { env };
+}
+
+function formatEnvLines(env) {
+  if (!env || typeof env !== 'object') return '';
+  return Object.entries(env)
+    .filter(([, v]) => typeof v === 'string')
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+}
+
 // ── Row: Test ──
 async function testServer(name) {
   const s = servers.value.find(x => x.name === name);
@@ -259,7 +317,17 @@ async function testServer(name) {
   try {
     // The stable id selects the stored row even across a rename, so the server
     // can use its bearer and persist the discovered tool definitions.
-    const body = { ...(s.id ? { id: s.id } : {}), name, url: s.url };
+    const body = isStdioServer(s)
+      ? {
+          ...(s.id ? { id: s.id } : {}),
+          name,
+          transport: 'stdio',
+          command: s.command,
+          args: Array.isArray(s.args) ? s.args : [],
+          ...(s.env && Object.keys(s.env).length ? { env: s.env } : {}),
+          ...(s.cwd ? { cwd: s.cwd } : {}),
+        }
+      : { ...(s.id ? { id: s.id } : {}), name, url: s.url };
     const r = await api('/api/mcp/test', { method: 'POST', body });
     if (r?.ok) {
       const count = r.tools?.length ?? 0;
@@ -316,6 +384,18 @@ async function remove(name) {
 const saveable = (rows) => rows
   .filter(s => !s.hosted)
   .map(s => {
+    if (isStdioServer(s)) {
+      const entry = {
+        ...(s.id ? { id: s.id } : {}),
+        name: s.name,
+        transport: 'stdio',
+        command: s.command,
+        args: Array.isArray(s.args) ? s.args : [],
+      };
+      if (s.env && Object.keys(s.env).length) entry.env = s.env;
+      if (s.cwd) entry.cwd = s.cwd;
+      return entry;
+    }
     const entry = { ...(s.id ? { id: s.id } : {}), name: s.name, url: s.url };
     if (s.bearer) entry.bearer = s.bearer;
     if (s.clearBearer) entry.clearBearer = true;
@@ -327,7 +407,21 @@ const saveable = (rows) => rows
 // characters only (no slashes → no path traversal), 1–64 chars, unique.
 const formOpen = ref(false);
 const formMode = ref('add'); // 'add' | 'edit'
-const form = ref({ name: '', url: '', bearer: '' });
+const form = ref({
+  transport: 'streamable-http', // 'streamable-http' | 'stdio'
+  name: '',
+  url: '',
+  bearer: '',
+  commandLine: '',
+  envText: '',
+  cwd: '',
+});
+const jsonImportOpen = ref(false);
+const jsonImportText = ref('');
+const discovered = ref([]);      // [{ key, name, description, source, status, alreadyAdded, ... }]
+const discoverLoading = ref(false);
+const importingKey = ref('');
+const customFormOpen = ref(false);
 const formError = ref('');
 const formBusy = ref(false);
 const formDone = ref(null);  // success feedback: { tools: [{name,…}] }
@@ -343,11 +437,27 @@ async function refreshFormTools() {
   try {
     // The stable id selects the stored row even while its name is being edited;
     // the server uses its bearer and persists the refreshed discovery cache.
-    const body = {
-      ...(original.value.id ? { id: original.value.id } : {}),
-      name: original.value.name,
-      url: form.value.url.trim(),
-    };
+    let body;
+    if (form.value.transport === 'stdio') {
+      const { command, args } = parseCommandLine(form.value.commandLine.trim());
+      const parsedEnv = parseEnvLines(form.value.envText);
+      if (parsedEnv.error) { formTools.value.error = parsedEnv.error; return; }
+      body = {
+        ...(original.value.id ? { id: original.value.id } : {}),
+        name: original.value.name,
+        transport: 'stdio',
+        command,
+        args,
+        ...(Object.keys(parsedEnv.env).length ? { env: parsedEnv.env } : {}),
+        ...(form.value.cwd.trim() ? { cwd: form.value.cwd.trim() } : {}),
+      };
+    } else {
+      body = {
+        ...(original.value.id ? { id: original.value.id } : {}),
+        name: original.value.name,
+        url: form.value.url.trim(),
+      };
+    }
     const r = await api('/api/mcp/test', { method: 'POST', body });
     if (!r?.ok) { formTools.value.error = r?.error || 'The MCP server did not respond.'; return; }
     formTools.value = { names: (r.tools ?? []).map(t => t.name), checkedAt: new Date().toISOString(), refreshing: false, error: '' };
@@ -413,22 +523,153 @@ function startAdd() {
   openForm();
 }
 
-function openForm() {
+function openForm(defaultTransport = 'streamable-http') {
   formMode.value = 'add';
   original.value = null;
-  form.value = { name: '', url: '', bearer: '' };
+  form.value = {
+    transport: defaultTransport,
+    name: '',
+    url: '',
+    bearer: '',
+    commandLine: '',
+    envText: '',
+    cwd: '',
+  };
+  jsonImportOpen.value = false;
+  jsonImportText.value = '';
+  customFormOpen.value = false;
   formError.value = '';
   formDone.value = null;
   formOpen.value = true;
+  void loadDiscovered();
+}
+
+async function loadDiscovered() {
+  discoverLoading.value = true;
+  try {
+    const rows = await api('/api/mcp/discover');
+    discovered.value = Array.isArray(rows) ? rows : [];
+  } catch {
+    discovered.value = [];
+  } finally {
+    discoverLoading.value = false;
+  }
+}
+
+async function connectDiscovered(item) {
+  if (importingKey.value || item.alreadyAdded) return;
+  importingKey.value = item.key;
+  formError.value = '';
+  try {
+    const saved = await api('/api/mcp/discover/import', {
+      method: 'POST',
+      body: { key: item.key },
+    });
+    if (saved && saved.name) {
+      servers.value = [...servers.value.filter(s => s.id !== saved.id), saved];
+      discovered.value = discovered.value.map(d =>
+        d.key === item.key ? { ...d, alreadyAdded: true } : d,
+      );
+      window.dispatchEvent(new CustomEvent('aj:mcp-changed'));
+      // Best-effort live discovery right after 1-click connect.
+      const testBody = isStdioServer(saved)
+        ? {
+            id: saved.id,
+            name: saved.name,
+            transport: 'stdio',
+            command: saved.command,
+            args: saved.args || [],
+          }
+        : { id: saved.id, name: saved.name, url: saved.url };
+      let toolCount = 0;
+      try {
+        const probe = await api('/api/mcp/test', { method: 'POST', body: testBody });
+        if (probe?.ok && Array.isArray(probe.tools)) {
+          toolCount = probe.tools.length;
+          servers.value = servers.value.map(x =>
+            x.id === saved.id
+              ? { ...x, tools: probe.tools.map(t => t.name), toolsCheckedAt: new Date().toISOString() }
+              : x,
+          );
+        }
+      } catch { /* saved successfully even if target app isn't open yet */ }
+      toast.add({
+        severity: 'success',
+        summary: `${saved.name} connected`,
+        detail: toolCount
+          ? `${toolCount} ${toolCount === 1 ? 'tool' : 'tools'} discovered — ready to use`
+          : 'Saved — open the app when ready and the agent will pick it up',
+        life: 4500,
+      });
+    }
+  } catch (e) {
+    if (!(e instanceof ApiUnauthorized)) {
+      formError.value = e instanceof ApiError ? e.message : friendlyError(e, 'Could not connect this server.');
+    }
+  } finally {
+    importingKey.value = '';
+  }
 }
 function openEdit(s) {
   formMode.value = 'edit';
   original.value = { id: s.id, name: s.name, hasBearer: !!s.hasBearer };
-  form.value = { name: s.name, url: s.url, bearer: '' };
+  const stdio = isStdioServer(s);
+  form.value = {
+    transport: stdio ? 'stdio' : 'streamable-http',
+    name: s.name,
+    url: stdio ? '' : (s.url || ''),
+    bearer: '',
+    commandLine: stdio ? formatCommandLine(s) : '',
+    envText: stdio ? formatEnvLines(s.env) : '',
+    cwd: stdio ? (s.cwd || '') : '',
+  };
+  jsonImportOpen.value = false;
+  jsonImportText.value = '';
   formError.value = '';
   formDone.value = null;
   formTools.value = { names: Array.isArray(s.tools) ? s.tools : [], checkedAt: s.toolsCheckedAt || null, refreshing: false, error: '' };
   formOpen.value = true;
+}
+
+/**
+ * Parses a pasted standard `mcpServers` JSON snippet
+ * (e.g. `{ "mcpServers": { "blender": { "command": "uvx", "args": ["blender-mcp"] } } }`)
+ * and fills the Add form automatically.
+ */
+function applyJsonSnippet() {
+  formError.value = '';
+  const raw = jsonImportText.value.trim();
+  if (!raw) { formError.value = 'Paste a JSON config block first.'; return; }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { formError.value = 'Invalid JSON — check quotes and braces.'; return; }
+  const map = parsed?.mcpServers && typeof parsed.mcpServers === 'object' ? parsed.mcpServers : parsed;
+  let serverName = '';
+  let cfg = null;
+  if (map && typeof map === 'object' && (map.command || map.url)) {
+    serverName = map.name || form.value.name || '';
+    cfg = map;
+  } else if (map && typeof map === 'object') {
+    const entries = Object.entries(map).filter(([, v]) => v && typeof v === 'object' && (v.command || v.url));
+    if (!entries.length) {
+      formError.value = 'No MCP server with "command" or "url" found in JSON.';
+      return;
+    }
+    [serverName, cfg] = entries[0];
+  }
+  if (!cfg) { formError.value = 'Could not read server config from JSON.'; return; }
+  if (serverName) form.value.name = serverName;
+  if (cfg.command) {
+    form.value.transport = 'stdio';
+    const args = Array.isArray(cfg.args) ? cfg.args.map(a => /\s/.test(a) ? `"${a}"` : a) : [];
+    form.value.commandLine = [cfg.command, ...args].join(' ');
+    form.value.envText = formatEnvLines(cfg.env);
+    form.value.cwd = cfg.cwd || '';
+  } else if (cfg.url) {
+    form.value.transport = 'streamable-http';
+    form.value.url = cfg.url;
+  }
+  jsonImportOpen.value = false;
+  jsonImportText.value = '';
 }
 
 function validateForm() {
@@ -440,6 +681,13 @@ function validateForm() {
     ? servers.value.filter(s => original.value?.id ? s.id !== original.value.id : s.name !== original.value?.name)
     : servers.value;
   if (others.some(s => s.name.toLowerCase() === name.toLowerCase())) return 'A server with this name already exists.';
+  if (form.value.transport === 'stdio') {
+    const { command } = parseCommandLine(form.value.commandLine.trim());
+    if (!command) return 'Command is required (e.g. uvx blender-mcp).';
+    const parsedEnv = parseEnvLines(form.value.envText);
+    if (parsedEnv.error) return parsedEnv.error;
+    return '';
+  }
   const url = form.value.url.trim();
   if (!url) return 'URL is required.';
   let u;
@@ -455,10 +703,30 @@ async function save() {
   formError.value = err;
   if (err) return;
   const name = form.value.name.trim();
-  const url = form.value.url.trim();
-  const token = form.value.bearer.trim();
+  const stdio = form.value.transport === 'stdio';
   const editing = formMode.value === 'edit';
-  const keepsBearer = !!token || (editing && !!original.value?.hasBearer);
+
+  let rowPayload;
+  let token = '';
+  let keepsBearer = false;
+  if (stdio) {
+    const { command, args } = parseCommandLine(form.value.commandLine.trim());
+    const { env } = parseEnvLines(form.value.envText);
+    const cwd = form.value.cwd.trim();
+    rowPayload = {
+      name,
+      transport: 'stdio',
+      command,
+      args,
+      ...(Object.keys(env).length ? { env } : {}),
+      ...(cwd ? { cwd } : {}),
+    };
+  } else {
+    const url = form.value.url.trim();
+    token = form.value.bearer.trim();
+    keepsBearer = !!token || (editing && !!original.value?.hasBearer);
+    rowPayload = { name, url };
+  }
 
   formBusy.value = true;
   formDone.value = null;
@@ -467,22 +735,22 @@ async function save() {
     let updated;
     if (editing) {
       updated = servers.value.map(s => (original.value?.id ? s.id === original.value.id : s.name === original.value.name)
-        ? { ...(s.id ? { id: s.id } : {}), name, url }
+        ? { ...(s.id ? { id: s.id } : {}), ...rowPayload }
         : s);
     } else {
-      updated = [...servers.value, { name, url }];
+      updated = [...servers.value, rowPayload];
     }
     const putServers = saveable(updated);
-    if (token) putServers.find(s => s.name === name).bearer = token;
+    if (!stdio && token) putServers.find(s => s.name === name).bearer = token;
     await api('/api/mcp/servers', { method: 'PUT', body: { servers: putServers } });
     persisted = true;
 
     const entry = updated.find(s => s.name === name);
-    if (entry) entry.hasBearer = keepsBearer;
+    if (entry && !stdio) entry.hasBearer = keepsBearer;
     servers.value = updated;
     window.dispatchEvent(new CustomEvent('aj:mcp-changed'));
 
-    const testBody = { ...(entry?.id ? { id: entry.id } : {}), name, url };
+    const testBody = { ...(entry?.id ? { id: entry.id } : {}), ...rowPayload };
     const r = await api('/api/mcp/test', { method: 'POST', body: testBody });
     if (!r?.ok) {
       formError.value = `Server saved, but the test failed: ${r?.error || 'The MCP server did not respond.'}`;
@@ -543,11 +811,13 @@ defineExpose({ load, saveable });
           <div class="ws-rc-top">
             <WsIcon name="server" :size="14" :class="s.tools?.length ? 'led-on' : 'led-off'" class="ws-rc-icon" />
             <span class="ws-rc-title ws-truncate" :title="s.displayName || s.name">{{ s.displayName || s.name }}</span>
+            <span v-if="isStdioServer(s)" class="ws-rc-tag">local</span>
             <span v-if="s.tools?.length" class="ws-rc-tag ws-rc-tag--mono">
               {{ s.tools.length === 1 ? '1 tool' : `${s.tools.length} tools` }}
             </span>
           </div>
-          <p v-if="!s.hosted && s.url" class="ws-rc-desc mcp-url ws-truncate" :title="s.url">{{ shortUrl(s.url) }}</p>
+          <p v-if="!s.hosted && isStdioServer(s) && s.command" class="ws-rc-desc mcp-url ws-truncate" :title="formatCommandLine(s)">{{ formatCommandLine(s) }}</p>
+          <p v-else-if="!s.hosted && s.url" class="ws-rc-desc mcp-url ws-truncate" :title="s.url">{{ shortUrl(s.url) }}</p>
           <div class="ws-rc-foot">
             <span class="ws-rc-meta ws-truncate" :title="s.toolsCheckedAt ? new Date(s.toolsCheckedAt).toLocaleString() : ''">
               <template v-if="s.toolsCheckedAt">Checked {{ toolsAge(s.toolsCheckedAt) }}</template>
@@ -620,28 +890,125 @@ defineExpose({ load, saveable });
     </div>
   </WsDialog>
 
-  <!-- Add / edit server: name + url + optional bearer token. "Save & test"
-       PUTs the full updated list, then discovers tools with the stored bearer. -->
-  <WsDialog :open="formOpen" :dismissible="!formBusy" width="384px"
-            @close="!formBusy && (formOpen = false)">
-    <template #title>{{ formMode === 'edit' ? 'Edit MCP server' : 'Add MCP server' }}</template>
+  <!-- Add / edit server: 1-click auto-detected local apps & existing local MCP
+       configs first, with custom URL / stdio / JSON fallback tucked cleanly below. -->
+  <WsDialog :open="formOpen" :dismissible="!formBusy && !importingKey" width="460px"
+            @close="!formBusy && !importingKey && (formOpen = false)">
+    <template #title>{{ formMode === 'edit' ? 'Edit MCP server' : 'Connect MCP server' }}</template>
     <div class="dlg-col">
+      <!-- Auto-detected local apps & already-configured AI tool MCPs (add mode) -->
+      <div v-if="formMode === 'add' && (discoverLoading || discovered.length)" class="discover-section">
+        <div class="discover-head">
+          <span class="microlabel">Detected on this PC</span>
+          <span v-if="discoverLoading" class="lbl-soft">Scanning…</span>
+        </div>
+        <ul v-if="discovered.length" class="discover-list">
+          <li v-for="item in discovered" :key="item.key" class="discover-row">
+            <div class="discover-info">
+              <div class="discover-top">
+                <span class="discover-dot" :class="`dot--${item.status}`" />
+                <span class="discover-name">{{ item.name }}</span>
+                <span class="ws-rc-tag">
+                  {{ item.status === 'running' ? 'Running' : item.status === 'imported' ? `From ${item.source}` : item.status === 'installed' ? 'Installed' : item.source }}
+                </span>
+              </div>
+              <p class="discover-desc">{{ item.description }}</p>
+            </div>
+            <WsButton v-if="!item.alreadyAdded" type="button"
+                      :variant="item.status === 'running' || item.status === 'imported' ? 'primary' : 'secondary'"
+                      size="sm" :disabled="!!importingKey || formBusy"
+                      @click="connectDiscovered(item)">
+              {{ importingKey === item.key ? 'Connecting…' : (item.status === 'imported' ? 'Import' : 'Connect') }}
+            </WsButton>
+            <span v-else class="discover-added">Added</span>
+          </li>
+        </ul>
+      </div>
+
+      <button v-if="formMode === 'add' && discovered.length && !customFormOpen"
+              type="button" class="src-card" :disabled="formBusy || !!importingKey"
+              @click="customFormOpen = true">
+        <WsIcon name="plus" :size="14" />
+        Configure custom server (URL, command, or JSON)
+      </button>
+
+      <template v-if="formMode === 'edit' || customFormOpen || !discovered.length">
+      <div class="transport-row">
+        <div class="segmented" role="tablist" aria-label="MCP transport">
+          <button type="button" role="tab" :aria-selected="form.transport === 'streamable-http'"
+                  class="seg-btn" :class="{ active: form.transport === 'streamable-http' }"
+                  :disabled="formBusy" @click="form.transport = 'streamable-http'; formError = ''">
+            Remote URL
+          </button>
+          <button type="button" role="tab" :aria-selected="form.transport === 'stdio'"
+                  class="seg-btn" :class="{ active: form.transport === 'stdio' }"
+                  :disabled="formBusy" @click="form.transport = 'stdio'; formError = ''">
+            Local app (stdio)
+          </button>
+        </div>
+        <button v-if="formMode === 'add'" type="button" class="connect-link"
+                :disabled="formBusy" @click="jsonImportOpen = !jsonImportOpen; formError = ''">
+          {{ jsonImportOpen ? 'Hide JSON' : 'Paste JSON' }}
+        </button>
+      </div>
+
+      <div v-if="jsonImportOpen" class="field">
+        <label class="microlabel" for="mcp-json-import">Paste mcpServers JSON</label>
+        <textarea id="mcp-json-import" v-model="jsonImportText" rows="4" class="pw-input mcp-textarea"
+                  placeholder='{"mcpServers":{"blender":{"command":"uvx","args":["blender-mcp"]}}}'
+                  :disabled="formBusy" />
+        <div>
+          <WsButton type="button" variant="secondary" size="sm" :disabled="formBusy" @click="applyJsonSnippet">
+            Apply JSON
+          </WsButton>
+        </div>
+      </div>
+
       <div class="field">
         <label class="microlabel" for="mcp-form-name">Name</label>
-        <WsInput id="mcp-form-name" v-model="form.name" placeholder="e.g. context7" aria-label="Server name"
+        <WsInput id="mcp-form-name" v-model="form.name"
+                 :placeholder="form.transport === 'stdio' ? 'e.g. blender' : 'e.g. my-server'"
+                 aria-label="Server name"
                  :disabled="formBusy" @keyup.enter="formDone ? closeForm() : save()" />
       </div>
-      <div class="field">
-        <label class="microlabel" for="mcp-form-url">URL</label>
-        <WsInput id="mcp-form-url" v-model="form.url" placeholder="https://example.com/mcp" aria-label="Server URL"
-                 :disabled="formBusy" @keyup.enter="formDone ? closeForm() : save()" />
-      </div>
-      <div class="field">
-        <label class="microlabel" for="mcp-form-bearer">Bearer token <span class="lbl-soft">(optional)</span></label>
-        <input id="mcp-form-bearer" v-model="form.bearer" type="password" autocomplete="off" class="pw-input"
-               :placeholder="formMode === 'edit' && original?.hasBearer ? 'Stored — leave blank to keep' : 'Only if the server requires auth'"
-               aria-label="Bearer token" :disabled="formBusy" @keyup.enter="formDone ? closeForm() : save()" />
-      </div>
+
+      <template v-if="form.transport === 'stdio'">
+        <div class="field">
+          <label class="microlabel" for="mcp-form-cmd">Command</label>
+          <WsInput id="mcp-form-cmd" v-model="form.commandLine"
+                   placeholder="e.g. uvx blender-mcp"
+                   aria-label="Command"
+                   :disabled="formBusy" @keyup.enter="formDone ? closeForm() : save()" />
+        </div>
+        <div class="field">
+          <label class="microlabel" for="mcp-form-env">Environment variables <span class="lbl-soft">(optional, KEY=VALUE per line)</span></label>
+          <textarea id="mcp-form-env" v-model="form.envText" rows="2" class="pw-input mcp-textarea"
+                    placeholder="BLENDER_HOST=localhost&#10;BLENDER_PORT=9876"
+                    aria-label="Environment variables" :disabled="formBusy" />
+        </div>
+        <div class="field">
+          <label class="microlabel" for="mcp-form-cwd">Working directory <span class="lbl-soft">(optional)</span></label>
+          <WsInput id="mcp-form-cwd" v-model="form.cwd"
+                   placeholder="Defaults to workspace folder"
+                   aria-label="Working directory"
+                   :disabled="formBusy" @keyup.enter="formDone ? closeForm() : save()" />
+        </div>
+      </template>
+
+      <template v-else>
+        <div class="field">
+          <label class="microlabel" for="mcp-form-url">URL</label>
+          <WsInput id="mcp-form-url" v-model="form.url" placeholder="https://example.com/mcp" aria-label="Server URL"
+                   :disabled="formBusy" @keyup.enter="formDone ? closeForm() : save()" />
+        </div>
+        <div class="field">
+          <label class="microlabel" for="mcp-form-bearer">Bearer token <span class="lbl-soft">(optional)</span></label>
+          <input id="mcp-form-bearer" v-model="form.bearer" type="password" autocomplete="off" class="pw-input"
+                 :placeholder="formMode === 'edit' && original?.hasBearer ? 'Stored — leave blank to keep' : 'Only if the server requires auth'"
+                 aria-label="Bearer token" :disabled="formBusy" @keyup.enter="formDone ? closeForm() : save()" />
+        </div>
+      </template>
+      </template>
       <!-- Discovered tools (edit mode): persisted cache + refresh probe -->
       <div v-if="formMode === 'edit'" class="tools-box">
         <div class="tools-head">
@@ -674,11 +1041,15 @@ defineExpose({ load, saveable });
       <WsButton v-if="formMode === 'edit'" variant="danger" size="lg" :disabled="formBusy"
                 @click="remove(original.name); closeForm()">Remove</WsButton>
       <span class="footer-spacer" />
-      <WsButton variant="secondary" size="lg" :disabled="formBusy" @click="closeForm">Cancel</WsButton>
-      <WsButton v-if="!formDone" variant="primary" size="lg" :disabled="formBusy" @click="save">
-        {{ formBusy ? 'Saving…' : 'Save & test' }}
+      <WsButton variant="secondary" size="lg" :disabled="formBusy || !!importingKey" @click="closeForm">
+        {{ formMode === 'add' && discovered.length && !customFormOpen ? 'Close' : 'Cancel' }}
       </WsButton>
-      <WsButton v-else variant="primary" size="lg" @click="closeForm">Done</WsButton>
+      <template v-if="formMode === 'edit' || customFormOpen || !discovered.length">
+        <WsButton v-if="!formDone" variant="primary" size="lg" :disabled="formBusy" @click="save">
+          {{ formBusy ? 'Saving…' : 'Save & test' }}
+        </WsButton>
+        <WsButton v-else variant="primary" size="lg" @click="closeForm">Done</WsButton>
+      </template>
     </template>
   </WsDialog>
 </template>
@@ -778,4 +1149,41 @@ defineExpose({ load, saveable });
 .done-tag { background: var(--ws-surface); }
 .footer-spacer { flex: 1; }
 .dialog-sub { display: block; margin-top: 1px; font-size: var(--ws-fs-11); font-weight: 400; color: var(--ws-muted); }
+.transport-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.segmented {
+  display: inline-flex; padding: 2px; gap: 2px;
+  border: 1px solid var(--ws-border); border-radius: var(--ws-radius-md);
+  background: var(--ws-surface-50);
+}
+.seg-btn {
+  padding: 4px 10px; border: 0; border-radius: var(--ws-radius-sm); cursor: pointer;
+  background: none; color: var(--ws-muted);
+  font-size: var(--ws-fs-12); font-weight: 500; font-family: var(--ws-font-ui);
+  transition: background var(--ws-dur-fast) ease, color var(--ws-dur-fast) ease;
+}
+.seg-btn.active { background: var(--ws-surface); color: var(--ws-ink); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.seg-btn:disabled { opacity: .5; cursor: not-allowed; }
+.mcp-textarea { font-family: var(--ws-font-mono); font-size: var(--ws-fs-12); resize: vertical; line-height: 1.45; }
+.discover-section { display: flex; flex-direction: column; gap: 6px; }
+.discover-head { display: flex; align-items: center; justify-content: space-between; }
+.discover-list {
+  list-style: none; margin: 0; padding: 0;
+  display: flex; flex-direction: column; gap: 6px;
+  max-height: 240px; overflow-y: auto;
+}
+.discover-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 10px; border: 1px solid var(--ws-border); border-radius: var(--ws-radius-md);
+  background: var(--ws-surface);
+}
+.discover-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.discover-top { display: flex; align-items: center; gap: 6px; }
+.discover-name { font-size: var(--ws-fs-13); font-weight: 600; color: var(--ws-ink); }
+.discover-desc { margin: 0; font-size: var(--ws-fs-11); color: var(--ws-muted); line-height: 1.35; }
+.discover-added { font-size: var(--ws-fs-11); font-weight: 600; color: var(--ws-muted); padding: 0 4px; }
+.discover-dot { width: 7px; height: 7px; border-radius: 999px; flex: none; }
+.dot--running { background: var(--ws-success, #22c55e); }
+.dot--imported { background: var(--ws-primary); }
+.dot--installed { background: var(--ws-primary); opacity: .7; }
+.dot--available { background: var(--ws-muted); opacity: .45; }
 </style>

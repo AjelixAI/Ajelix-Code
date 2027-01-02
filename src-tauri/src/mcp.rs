@@ -347,9 +347,8 @@ impl StdioClient {
             environment.insert(name.clone(), resolve(reference, secrets)?);
         }
 
-        let mut command = Command::new(command_path);
+        let mut command = build_stdio_command(command_path, &manifest.args);
         command
-            .args(&manifest.args)
             .envs(&environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -432,6 +431,52 @@ impl Drop for StdioClient {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
     }
+}
+
+/// Builds a `tokio::process::Command` for a stdio MCP server.
+///
+/// On Windows, `Command::new("npx")` fails with `ENOENT` because `npx` is a
+/// `.cmd` batch shim (`npx.cmd`), not an `.exe`. When `program` resolves to a
+/// `.cmd` / `.bat` script on `PATH` (or ends with `.cmd`/`.bat`), invoke it
+/// through `cmd.exe /C` so every Node/npx/pnpm/yarn MCP server works out of
+/// the box on Windows.
+fn build_stdio_command(program: &str, args: &[String]) -> Command {
+    #[cfg(windows)]
+    {
+        if let Some(script_path) = resolve_windows_batch_shim(program) {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.arg("/C").arg(script_path).args(args);
+            return cmd;
+        }
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd
+}
+
+#[cfg(windows)]
+fn resolve_windows_batch_shim(program: &str) -> Option<std::path::PathBuf> {
+    let lower = program.to_ascii_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        return Some(std::path::PathBuf::from(program));
+    }
+    if lower.ends_with(".exe") {
+        return None;
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        // Prefer a real .exe if present in the same directory.
+        if dir.join(format!("{program}.exe")).is_file() {
+            return None;
+        }
+        for ext in ["cmd", "bat"] {
+            let candidate = dir.join(format!("{program}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 async fn read_bounded_line<R>(

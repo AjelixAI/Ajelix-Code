@@ -252,10 +252,16 @@ const generalAgent = () => agentBody({
 });
 
 function mcpBody(server) {
+  const isStdio = server.transport === 'stdio' || (!server.url && Boolean(server.command));
   return {
     id: server.id,
     name: server.name,
-    url: server.url || server.command || '',
+    transport: isStdio ? 'stdio' : 'streamable-http',
+    url: isStdio ? '' : (server.url || ''),
+    command: isStdio ? (server.command || '') : '',
+    args: Array.isArray(server.args) ? server.args : [],
+    env: server.env && typeof server.env === 'object' ? server.env : {},
+    cwd: server.cwd || '',
     hasBearer: Boolean(server.headers?.Authorization || Object.keys(server.headers || {}).length || Object.keys(server.env || {}).length),
     tools: server.tools || [],
     toolsCheckedAt: server.toolsCheckedAt || null,
@@ -263,18 +269,30 @@ function mcpBody(server) {
 }
 
 function mcpManifest(body) {
-  const url = body.url || body.command || '';
-  const http = /^https?:\/\//i.test(url);
+  const explicitStdio = body.transport === 'stdio';
+  const rawUrl = (body.url || '').trim();
+  const rawCommand = (body.command || '').trim();
+  const http = !explicitStdio && /^https?:\/\//i.test(rawUrl);
+  const rawEnv = body.env && typeof body.env === 'object' ? body.env : {};
+  const envRefs = {};
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (v && typeof v === 'object' && typeof v.secretRef === 'string') {
+      envRefs[k] = { secretRef: v.secretRef };
+    }
+  }
+  const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : null;
   return {
     id: body.id || crypto.randomUUID(),
-    name: body.name || url,
+    name: body.name || rawUrl || rawCommand,
     transport: http ? 'streamable-http' : 'stdio',
-    command: http ? null : url,
-    args: body.args || [],
-    env: body.env || {},
-    cwd: body.cwd || null,
-    url: http ? url : null,
-    headers: body.bearer ? { Authorization: { secretRef: body.secretRef || `mcp/${body.id || 'server'}/bearer` } } : (body.headers || {}),
+    command: http ? null : (rawCommand || rawUrl),
+    args: http ? [] : (Array.isArray(body.args) ? body.args : []),
+    env: http ? {} : envRefs,
+    cwd: http ? null : cwd,
+    url: http ? rawUrl : null,
+    headers: http
+      ? (body.bearer ? { Authorization: { secretRef: body.secretRef || `mcp/${body.id || 'server'}/bearer` } } : (body.headers || {}))
+      : {},
     tools: body.tools || [],
     toolsCheckedAt: body.toolsCheckedAt || null,
     createdAt: body.createdAt || '',
@@ -283,7 +301,19 @@ function mcpManifest(body) {
   };
 }
 
+function extractPlainEnvValues(body) {
+  if (!body?.env || typeof body.env !== 'object') return undefined;
+  const out = {};
+  for (const [k, v] of Object.entries(body.env)) {
+    if (typeof v === 'string') out[k] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 function mcpTestBody(body, manifests) {
+  if (body.transport === 'stdio' || body.command) {
+    return mcpManifest(body);
+  }
   if (body.id) {
     const existing = manifests.find(server => server.id === body.id);
     if (existing) return existing;
@@ -1052,7 +1082,8 @@ async function dispatch(path, init = {}) {
     const keptIds = new Set();
     for (const item of items) {
       const manifest = mcpManifest(item);
-      const result = await command('mcp_save', { manifest });
+      const envValues = extractPlainEnvValues(item);
+      const result = await command('mcp_save', envValues ? { manifest, envValues } : { manifest });
       keptIds.add(result.id || manifest.id);
       saved.push(mcpBody(result));
     }
@@ -1077,7 +1108,8 @@ async function dispatch(path, init = {}) {
   if (pathname === '/api/mcp/test' && method === 'POST') {
     try {
       const manifest = mcpTestBody(body, await command('mcp_list'));
-      const result = await command('mcp_test', { manifest });
+      const envValues = extractPlainEnvValues(body);
+      const result = await command('mcp_test', envValues ? { manifest, envValues } : { manifest });
       return response({ ok: true, tools: result.tools, serverInfo: result.serverInfo, capabilities: result.capabilities });
     } catch (error) {
       return response({ ok: false, error: error?.message || String(error) });
@@ -1085,6 +1117,12 @@ async function dispatch(path, init = {}) {
   }
   if (pathname === '/api/mcp/hosted' && method === 'GET') return response([]);
   if (pathname === '/api/mcp/hosted' && method === 'POST') return response(mcpBody(await command('mcp_save', { manifest: mcpManifest(body) })));
+  if (pathname === '/api/mcp/discover' && method === 'GET') {
+    return response(await command('mcp_discover'));
+  }
+  if (pathname === '/api/mcp/discover/import' && method === 'POST') {
+    return response(mcpBody(await command('mcp_import_discovered', { key: body.key })));
+  }
 
   // Prompt library stays local (per-user JSON in the desktop profile).
   if (pathname === '/api/prompt-library' || pathname === '/api/prompt-library/') {

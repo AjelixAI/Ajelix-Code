@@ -1628,10 +1628,28 @@ pub async fn mcp_list(state: State<'_, HostedState>) -> CommandResult<Vec<McpMan
 
 #[tauri::command]
 pub async fn mcp_save(
-    manifest: McpManifest,
+    mut manifest: McpManifest,
+    env_values: Option<std::collections::BTreeMap<String, String>>,
     app: AppHandle,
     state: State<'_, HostedState>,
 ) -> CommandResult<McpManifest> {
+    if let Some(values) = env_values {
+        use crate::secrets::SecretStore;
+        let id_tag = if manifest.id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            manifest.id.clone()
+        };
+        for (k, v) in values {
+            let secret_ref = format!("mcp-env-{id_tag}-{k}");
+            crate::secrets::KeyringSecrets
+                .set(&secret_ref, &v)
+                .map_err(|e| e.to_string())?;
+            manifest
+                .env
+                .insert(k, crate::models::SecretRef { secret_ref });
+        }
+    }
     let state = state.inner().clone();
     let saved = blocking(move || state.products.save_mcp(manifest)).await?;
     product_changed(&app, "mcp", Some(&saved.id));
@@ -1653,10 +1671,59 @@ pub async fn mcp_delete(
 
 #[tauri::command]
 pub async fn mcp_test(
-    manifest: McpManifest,
+    mut manifest: McpManifest,
+    env_values: Option<std::collections::BTreeMap<String, String>>,
     state: State<'_, HostedState>,
 ) -> CommandResult<crate::mcp::McpTestResult> {
+    if let Some(values) = env_values {
+        use crate::secrets::SecretStore;
+        let id_tag = if manifest.id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            manifest.id.clone()
+        };
+        for (k, v) in values {
+            let secret_ref = format!("mcp-env-{id_tag}-{k}");
+            crate::secrets::KeyringSecrets
+                .set(&secret_ref, &v)
+                .map_err(|e| e.to_string())?;
+            manifest
+                .env
+                .insert(k, crate::models::SecretRef { secret_ref });
+        }
+    }
     state.mcp.test(&manifest).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn mcp_discover(
+    state: State<'_, HostedState>,
+) -> CommandResult<Vec<crate::mcp_discovery::DiscoveredMcpServer>> {
+    let state = state.inner().clone();
+    blocking(move || {
+        let existing = state.products.mcp().unwrap_or_default();
+        Ok(crate::mcp_discovery::discover_local_mcps(&existing))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn mcp_import_discovered(
+    key: String,
+    app: AppHandle,
+    state: State<'_, HostedState>,
+) -> CommandResult<McpManifest> {
+    let state = state.inner().clone();
+    let saved = blocking(move || {
+        crate::mcp_discovery::import_discovered_mcp(
+            &state.products,
+            &crate::secrets::KeyringSecrets,
+            &key,
+        )
+    })
+    .await?;
+    product_changed(&app, "mcp", Some(&saved.id));
+    Ok(saved)
 }
 
 #[tauri::command]

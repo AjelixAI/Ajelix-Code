@@ -322,6 +322,7 @@ pub struct App {
     pub playbook_runs: Vec<PlaybookRunRecord>,
     pub skills: Vec<Skill>,
     pub mcp_servers: Vec<McpManifest>,
+    pub discovered_mcps: Vec<ajelix_desktop_lib::mcp_discovery::DiscoveredMcpServer>,
     pub plugins: Vec<InstalledPlugin>,
     pub plugin_catalog: Vec<CatalogPlugin>,
     pub hooks_config: HooksConfig,
@@ -1453,6 +1454,7 @@ pub async fn run_tui(rt: CliRuntime, opts: TuiOptions) -> Result<()> {
         playbook_runs: Vec::new(),
         skills,
         mcp_servers,
+        discovered_mcps: Vec::new(),
         plugins,
         plugin_catalog: Vec::new(),
         hooks_config,
@@ -3818,7 +3820,14 @@ async fn handle_key(
             return;
         }
         Overlay::McpManager { selected } => {
-            let count = app.mcp_servers.len() + 1; // 0 = "+ Add MCP server…"
+            let unadded: Vec<_> = app
+                .discovered_mcps
+                .iter()
+                .filter(|d| !d.already_added)
+                .cloned()
+                .collect();
+            let configured_len = app.mcp_servers.len();
+            let count = 1 + configured_len + unadded.len();
             match key.code {
                 KeyCode::Esc => app.overlay = Overlay::None,
                 KeyCode::Up => {
@@ -3842,13 +3851,39 @@ async fn handle_key(
                             target: "https://".to_string(),
                             auth_token: String::new(),
                         };
+                    } else if selected > configured_len {
+                        let d_idx = selected - 1 - configured_len;
+                        if let Some(d) = unadded.get(d_idx) {
+                            match ajelix_desktop_lib::mcp_discovery::import_discovered_mcp(
+                                &rt.products,
+                                &KeyringSecrets,
+                                &d.key,
+                            ) {
+                                Ok(saved) => {
+                                    app.mcp_servers = rt.products.mcp().unwrap_or_default();
+                                    app.discovered_mcps =
+                                        ajelix_desktop_lib::mcp_discovery::discover_local_mcps(
+                                            &app.mcp_servers,
+                                        );
+                                    app.set_notice(format!("Connected MCP server {}", saved.name));
+                                    app.overlay = Overlay::McpManager {
+                                        selected: app.mcp_servers.len(),
+                                    };
+                                }
+                                Err(e) => app.set_notice(format!("Connect failed: {e}")),
+                            }
+                        }
                     }
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
-                    if selected > 0 {
+                    if selected > 0 && selected <= configured_len {
                         if let Some(m) = app.mcp_servers.get(selected - 1).cloned() {
                             if rt.products.delete_mcp(&m.id).is_ok() {
                                 app.mcp_servers = rt.products.mcp().unwrap_or_default();
+                                app.discovered_mcps =
+                                    ajelix_desktop_lib::mcp_discovery::discover_local_mcps(
+                                        &app.mcp_servers,
+                                    );
                                 let next_sel = selected.min(app.mcp_servers.len());
                                 app.overlay = Overlay::McpManager { selected: next_sel };
                                 app.set_notice(format!("Removed MCP server {}", m.name));
@@ -5273,6 +5308,8 @@ async fn execute_slash_command(
         }
         "/mcp" => {
             app.mcp_servers = rt.products.mcp().unwrap_or_default();
+            app.discovered_mcps =
+                ajelix_desktop_lib::mcp_discovery::discover_local_mcps(&app.mcp_servers);
             app.overlay = Overlay::McpManager { selected: 0 };
         }
         "/plugin" | "/plugins" => {
