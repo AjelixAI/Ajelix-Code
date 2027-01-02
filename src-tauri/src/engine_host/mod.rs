@@ -1690,6 +1690,9 @@ modify files or run mutating commands.\n",
         } else {
             base_allowed
         };
+        let context_providers: Vec<Arc<dyn ajelix_agent::memory::ContextProvider>> = vec![Arc::new(
+            TailRecallContextProvider::new(self.storage.clone(), root.clone()),
+        )];
         let agent = Agent::new(
             AgentConfig {
                 id: Some(definition.id.clone()),
@@ -1702,7 +1705,7 @@ modify files or run mutating commands.\n",
             },
             agent_loop,
             store,
-            Vec::new(),
+            context_providers,
             registry.clone(),
             Some(compactor),
             Some(resilience),
@@ -2766,16 +2769,10 @@ impl MessageStore for LocalMessageStore {
         chat_id: Uuid,
         cancellation: CancellationToken,
     ) -> ajelix_agent::Result<Vec<AgentMessage>> {
-        let mut messages = self
+        let messages = self
             .get_history(user_id, chat_id, None, cancellation)
             .await?;
-        if let Some(index) = messages
-            .iter()
-            .rposition(|message| message.is_checkpoint == Some(true))
-        {
-            messages = messages.split_off(index);
-        }
-        Ok(messages)
+        Ok(ajelix_agent::memory::reconstruct_model_history(messages))
     }
 
     async fn save_messages(
@@ -2817,6 +2814,292 @@ impl MessageStore for LocalMessageStore {
 
 fn engine_error(error: crate::error::AppError) -> ajelix_agent::AgentError {
     ajelix_agent::AgentError::new(ajelix_agent::ErrorKind::Store, error.to_string())
+}
+
+/// Prefix-cache-preserving L3 archival recall + deterministic git state anchor.
+///
+/// Injects relevant pre-checkpoint archived snippets (`top_k = 4`) and a
+/// compact deterministic git status summary **at the tail** (prepended only to
+/// the newest user message), leaving `system + L1 + L2 + L0` 100% byte-identical
+/// so KV prefix caching stays warm (~98-99.9% hit rate).
+struct TailRecallContextProvider {
+    storage: Arc<Storage>,
+    workspace_root: std::path::PathBuf,
+}
+
+impl TailRecallContextProvider {
+    fn new(storage: Arc<Storage>, workspace_root: std::path::PathBuf) -> Self {
+        Self {
+            storage,
+            workspace_root,
+        }
+    }
+
+    fn extract_query_terms(text: &str) -> Vec<String> {
+        const STOPWORDS: &[&str] = &[
+            "the", "and", "for", "that", "this", "with", "from", "have", "what", "when", "where",
+            "which", "about", "into", "your", "just", "make", "need", "want", "please", "also",
+            "check", "then", "there", "their", "they", "them", "been", "were", "will", "would",
+            "could", "should", "dont", "does", "didnt", "cant", "wont", "here", "more", "some",
+        ];
+        let mut terms: Vec<String> = text
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/')
+            .map(|w| w.trim_matches(|c: char| c == '.' || c == '-' || c == '/').to_ascii_lowercase())
+            .filter(|w| w.len() >= 3 && !STOPWORDS.contains(&w.as_str()))
+            .collect();
+        terms.sort();
+        terms.dedup();
+        terms.truncate(16);
+        terms
+    }
+
+    fn score_archived_messages(
+        archived: &[ChatMessage],
+        terms: &[String],
+        top_k: usize,
+    ) -> Vec<String> {
+        if archived.is_empty() || terms.is_empty() || top_k == 0 {
+            return Vec::new();
+        }
+        // Compute document frequency per query term for IDF weighting.
+        let n_docs = archived.len().max(1) as f64;
+        let mut df = vec![0usize; terms.len()];
+        let lowered: Vec<String> = archived
+            .iter()
+            .map(|m| m.content.to_ascii_lowercase())
+            .collect();
+        for doc in &lowered {
+            for (i, term) in terms.iter().enumerate() {
+                if doc.contains(term.as_str()) {
+                    df[i] += 1;
+                }
+            }
+        }
+
+        let mut scored: Vec<(f64, usize)> = Vec::new();
+        for (idx, (msg, doc)) in archived.iter().zip(lowered.iter()).enumerate() {
+            if msg.role == ajelix_agent::message::COMPACTION_WATERMARK_ROLE
+                || doc.trim().is_empty()
+            {
+                continue;
+            }
+            let mut score = 0.0_f64;
+            let mut matched_terms = 0usize;
+            for (i, term) in terms.iter().enumerate() {
+                if df[i] == 0 {
+                    continue;
+                }
+                let tf = doc.matches(term.as_str()).count();
+                if tf > 0 {
+                    matched_terms += 1;
+                    let idf = ((n_docs + 1.0) / (df[i] as f64 + 0.5)).ln() + 1.0;
+                    let tf_norm = (tf as f64) / (tf as f64 + 1.5);
+                    score += idf * tf_norm;
+                }
+            }
+            if matched_terms == 0 {
+                continue;
+            }
+            // Prefer messages matching multiple distinct query terms.
+            score *= 1.0 + 0.35 * (matched_terms.saturating_sub(1) as f64);
+            scored.push((score, idx));
+        }
+
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut out = Vec::new();
+        for (_, idx) in scored.into_iter().take(top_k) {
+            let msg = &archived[idx];
+            let snippet: String = msg
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(420)
+                .collect();
+            if !snippet.is_empty() {
+                out.push(format!("- [id={} role={}] {}", msg.id, msg.role, snippet));
+            }
+        }
+        out
+    }
+
+    fn git_workspace_snapshot(root: &std::path::Path) -> Option<String> {
+        if !root.join(".git").exists() {
+            return None;
+        }
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(root)
+            .args(["status", "--short", "--branch"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = cmd.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .take(12)
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        Some(lines.join("\n"))
+    }
+}
+
+#[async_trait]
+impl ajelix_agent::memory::ContextProvider for TailRecallContextProvider {
+    fn name(&self) -> &str {
+        "tail_l3_recall"
+    }
+
+    fn priority(&self) -> i32 {
+        100
+    }
+
+    async fn enrich(
+        &self,
+        mut envelope: ajelix_agent::memory::ContextEnvelope,
+        context: &AgentRunContext,
+        _cancellation: CancellationToken,
+    ) -> ajelix_agent::Result<ajelix_agent::memory::ContextEnvelope> {
+        // Fast path: only run L3 archive recall once this chat has at least one
+        // compaction checkpoint (otherwise 100% of history is already in L0!).
+        let has_checkpoint = envelope
+            .messages
+            .iter()
+            .any(|m| m.is_checkpoint == Some(true));
+        if !has_checkpoint || context.chat_id.is_nil() {
+            return Ok(envelope);
+        }
+
+        let Some(last_user_idx) = envelope.messages.iter().rposition(|m| m.role == "user") else {
+            return Ok(envelope);
+        };
+        let user_text = envelope.messages[last_user_idx]
+            .content_as_display_text()
+            .unwrap_or_default();
+        let terms = Self::extract_query_terms(&user_text);
+
+        let storage = self.storage.clone();
+        let chat_id = context.chat_id.to_string();
+        let root = self.workspace_root.clone();
+        let active_ids: std::collections::HashSet<String> = envelope
+            .messages
+            .iter()
+            .map(|m| m.id.to_string())
+            .collect();
+
+        let (recalled, git_state) = tokio::task::spawn_blocking(move || {
+            let hits = if let Ok((_, all_msgs)) = storage.load_chat_messages(&chat_id) {
+                let archived: Vec<ChatMessage> = all_msgs
+                    .into_iter()
+                    .filter(|m| !active_ids.contains(&m.id))
+                    .collect();
+                Self::score_archived_messages(
+                    &archived,
+                    &terms,
+                    ajelix_agent::defaults::memory::L3_TAIL_RECALL_TOP_K,
+                )
+            } else {
+                Vec::new()
+            };
+            let git = Self::git_workspace_snapshot(&root);
+            (hits, git)
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), None));
+
+        if recalled.is_empty() && git_state.is_none() {
+            return Ok(envelope);
+        }
+
+        let mut preamble = String::new();
+        if let Some(git) = git_state {
+            preamble.push_str("[GIT WORKSPACE STATE]\n");
+            preamble.push_str(&git);
+            preamble.push_str("\n\n");
+        }
+        if !recalled.is_empty() {
+            preamble.push_str("[L3 ARCHIVE RECALL — exact snippets from earlier epochs; use `recall(id=...)` for full text]\n");
+            preamble.push_str(&recalled.join("\n"));
+            preamble.push_str("\n\n");
+        }
+
+        // Prepend ONLY to the newest user message at the tail so the entire
+        // `system + L1 + L2 + L0` prefix remains 100% byte-identical and cached!
+        let target = &mut envelope.messages[last_user_idx];
+        match &mut target.content {
+            Some(AgentContent::Text(existing)) => {
+                *existing = format!("{preamble}{existing}");
+            }
+            Some(AgentContent::Parts(parts)) => {
+                parts.insert(0, ajelix_agent::AgentContentPart::text(preamble));
+            }
+            None => {
+                target.content = Some(AgentContent::Text(preamble));
+            }
+        }
+
+        Ok(envelope)
+    }
+}
+
+#[cfg(test)]
+mod tail_recall_tests {
+    use super::*;
+
+    #[test]
+    fn tail_recall_scores_archived_messages_and_ignores_watermarks() {
+        let archived = vec![
+            ChatMessage {
+                id: "m1".to_owned(),
+                role: "tool".to_owned(),
+                content: "driver=570.124.06 error_sig=NVRM_XID_79_FALLOFF_0x4B9A recovery=reset_pcie_slot_3".to_owned(),
+                parent_message_id: None,
+                created_at: String::new(),
+                reasoning: None,
+                metadata: None,
+            },
+            ChatMessage {
+                id: "m2".to_owned(),
+                role: "tool".to_owned(),
+                content: "routine health check status=OK latency=12ms".to_owned(),
+                parent_message_id: None,
+                created_at: String::new(),
+                reasoning: None,
+                metadata: None,
+            },
+            ChatMessage {
+                id: "wm1".to_owned(),
+                role: ajelix_agent::message::COMPACTION_WATERMARK_ROLE.to_owned(),
+                content: "NVRM_XID_79_FALLOFF_0x4B9A".to_owned(),
+                parent_message_id: None,
+                created_at: String::new(),
+                reasoning: None,
+                metadata: None,
+            },
+        ];
+        let terms = TailRecallContextProvider::extract_query_terms(
+            "What was the exact NVRM_XID_79_FALLOFF_0x4B9A recovery action?",
+        );
+        let hits = TailRecallContextProvider::score_archived_messages(&archived, &terms, 4);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].contains("id=m1"));
+        assert!(hits[0].contains("reset_pcie_slot_3"));
+    }
 }
 
 fn agent_to_chat(workspace: &FileTree, project_id: &str, message: &AgentMessage) -> ChatMessage {

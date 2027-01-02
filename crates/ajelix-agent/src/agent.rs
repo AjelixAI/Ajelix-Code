@@ -5,7 +5,7 @@ use crate::context::{state_keys, AgentRunContext, AgentRunOptions};
 use crate::defaults;
 use crate::error::Result;
 use crate::memory::{
-    compaction_trigger_tokens_at, count_tool_schema_tokens, dedupe_system_messages,
+    count_tool_schema_tokens, dedupe_system_messages, effective_compaction_trigger,
     input_budget_tokens, preprocess_messages, trim_to_input_budget_with_schemas, BranchResolver,
     ContextCompactor, ContextEnvelope, ContextProvider, MessageStore,
 };
@@ -207,7 +207,7 @@ impl Agent {
         let schema_tokens = count_tool_schema_tokens(&schemas, &self.tokenizer);
         let input_budget = input_budget_tokens(&context, schema_tokens);
         let token_count = self.tokenizer.count_messages(&envelope.messages) as u64;
-        if token_count >= compaction_trigger_tokens_at(input_budget, context.auto_compaction_percent) {
+        if token_count >= effective_compaction_trigger(input_budget, context.auto_compaction_percent) {
             if let Some(compactor) = &self.compactor {
                 if let Some(tx) = progress_tx {
                     let _ = tx.send(AgentResponseUpdate::checkpoint_phase(

@@ -1388,8 +1388,11 @@ pub fn apply_prompt_cache_hints(
         .unwrap_or(&context.model)
         .to_ascii_lowercase();
 
-    if (model.contains("gpt-")
-        || model.contains("codex")
+    if (model.contains("ajelix")
+        || model.contains("amber")
+        || model.contains("kimi")
+        || model.contains("deepseek")
+        || model.contains("gpt-")
         || model.starts_with("o1")
         || model.starts_with("o3")
         || model.starts_with("o4")

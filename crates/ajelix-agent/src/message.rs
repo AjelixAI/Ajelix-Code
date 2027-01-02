@@ -115,6 +115,38 @@ pub struct AgentImageUrlData {
     pub detail: Option<String>,
 }
 
+/// Durable metadata attached to compaction checkpoints and Tier-1 epoch
+/// watermarks so model history reconstruction is deterministic, prefix-cache
+/// stable, and never drops the protected recent tail across turns.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CompactionMeta {
+    /// For Tier-2 checkpoints: UUID of the first protected-tail message kept
+    /// verbatim after the checkpoint. History reconstruction places the
+    /// checkpoint before this message so recent turns are never lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_tail_start_id: Option<Uuid>,
+    /// For persisted Tier-1 epoch watermarks: tool message IDs archived to
+    /// compact stubs (full outputs remain intact on disk for `recall`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_tool_ids: Vec<Uuid>,
+    /// Assistant message IDs from completed earlier turns whose reasoning
+    /// trace was cleared at a persisted Tier-1 epoch boundary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleared_reasoning_ids: Vec<Uuid>,
+    /// Hierarchical L2 LSM epoch pyramid (`levels[0]` = recent epoch deltas,
+    /// `levels[1]` = 12-epoch super-epochs, `levels[2]` = chapters, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lsm_levels: Vec<Vec<String>>,
+    /// Monotonic compaction epoch number (1, 2, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_number: Option<u32>,
+}
+
+/// Internal sentinel role for persisted Tier-1 compaction watermarks.
+/// Ignored by provider serialization and UI transcript rendering; consumed
+/// by `reconstruct_model_history` so Tier-1 pruning is prefix-cache stable.
+pub const COMPACTION_WATERMARK_ROLE: &str = "compaction_watermark";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentMessage {
     #[serde(default = "Uuid::new_v4")]
@@ -144,6 +176,8 @@ pub struct AgentMessage {
     pub is_checkpoint: Option<bool>,
     #[serde(rename = "Model", skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_meta: Option<CompactionMeta>,
 }
 
 impl AgentMessage {
@@ -163,6 +197,7 @@ impl AgentMessage {
             reasoning_content: None,
             is_checkpoint: None,
             model: None,
+            compaction_meta: None,
         }
     }
 

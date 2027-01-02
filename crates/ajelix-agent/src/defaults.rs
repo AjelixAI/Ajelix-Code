@@ -61,6 +61,25 @@ pub mod memory {
     pub const COMPACTION_TRIGGER_PERCENT: usize = 90;
     pub const COMPACTION_TRIGGER_MIN_PERCENT: usize = 50;
     pub const COMPACTION_TRIGGER_MAX_PERCENT: usize = 95;
+    /// Tier-1 epoch pruning only skips Tier-2 summarization when it lowers
+    /// active context to or below this percentage of the trigger AND below
+    /// `TIER1_MAX_POST_PRUNE_TOKENS`, preventing huge post-prune cold prefills
+    /// on 1M-window models while still allowing full 90% verbatim runway.
+    pub const TIER1_HYSTERESIS_TARGET_PERCENT: usize = 45;
+    pub const TIER1_MAX_POST_PRUNE_TOKENS: usize = 160_000;
+    /// Recent tool/reasoning tail protected verbatim during Tier-1 pruning.
+    pub const TIER1_TAIL_PROTECT_TOKENS: usize = 24_000;
+    /// Recent verbatim tail protected during Tier-2 checkpoint compaction.
+    pub const TIER2_TAIL_PROTECT_TOKENS: usize = 48_000;
+    /// Branching factor for the hierarchical LSM epoch pyramid (L2).
+    /// With fanout=12, even 5,000 epochs (~1B raw tokens) fold into <= 4 levels.
+    pub const LSM_FANOUT: usize = 12;
+    /// Character budget (~8k tokens) for L1 Active Truth State.
+    pub const L1_ACTIVE_TRUTH_BUDGET_CHARS: usize = 32_000;
+    /// Character budget (~10k tokens) for L2 LSM Epoch Pyramid.
+    pub const L2_LSM_PYRAMID_BUDGET_CHARS: usize = 40_000;
+    /// Number of top L3 archived snippets injected at the tail of new user turns.
+    pub const L3_TAIL_RECALL_TOP_K: usize = 4;
     pub const PROTECTED_RECENT_MESSAGES: usize = 4;
     pub const RESERVED_TOKENS: usize = 16_384;
     pub const COMPACTION_TIMEOUT_MS: u64 = 60_000;

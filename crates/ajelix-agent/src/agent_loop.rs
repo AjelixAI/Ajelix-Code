@@ -168,12 +168,12 @@ impl AgentLoop {
                     let cooldown_ok = last_compacted_iteration
                         .is_none_or(|prev| state.iteration.saturating_sub(prev) >= MID_LOOP_COMPACT_COOLDOWN_TURNS);
                     if cooldown_ok && context.max_context_tokens > 0 {
-                        let trigger_pct = context.auto_compaction_percent.clamp(
-                            defaults::memory::COMPACTION_TRIGGER_MIN_PERCENT,
-                            defaults::memory::COMPACTION_TRIGGER_MAX_PERCENT,
-                        );
+                        let trigger_tokens = crate::memory::effective_compaction_trigger(
+                            context.max_context_tokens as u64,
+                            context.auto_compaction_percent,
+                        ) as usize;
                         let approx_tokens = estimate_messages_tokens(&message_list) as u64;
-                        if approx_tokens as usize > (context.max_context_tokens * trigger_pct) / 100 {
+                        if approx_tokens as usize > trigger_tokens {
                             yield AgentResponseUpdate::checkpoint_phase(
                                 &agent_id,
                                 "start",

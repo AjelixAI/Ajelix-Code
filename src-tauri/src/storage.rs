@@ -704,7 +704,11 @@ impl Storage {
                 .map_err(|e| error(format!("invalid chat history line {}: {e}", index + 1)))?;
             match record {
                 ChatRecord::Chat { .. } => {}
-                ChatRecord::Message { message } => messages.push(message),
+                ChatRecord::Message { message } => {
+                    if message.role != ajelix_agent::message::COMPACTION_WATERMARK_ROLE {
+                        messages.push(message);
+                    }
+                }
                 ChatRecord::Update { value, .. } => updates.push(value),
             }
         }
