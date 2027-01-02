@@ -172,51 +172,18 @@ OUTPUT THE CHANGES:"#;
 pub mod model_context_windows {
     use super::provider::MAX_CONTEXT_TOKENS;
 
-    /// Ajelix Amber's window: **1,000,000 tokens**, per the deployment owner.
-    ///
-    /// The preflight notes in `01-model/` describe a 524,288 native window and a
-    /// sample `--max-model-len 524288`, which is a SERVING default rather than
-    /// the model's ceiling. The served window is what matters here, and the
-    /// owner states 1M.
-    ///
-    /// Without this the agent fell through to the 128k generic default and
-    /// compacted at ~82k — under a tenth of the real window, so a
-    /// barely-started chat got summarised.
-    ///
-    /// Risk, stated: if a deployment is actually capped lower than this, an
-    /// over-long request fails with a context-length 400 instead of compacting
-    /// early. Change this ONE constant to match any deployment that differs.
-    pub const AJELIX_AMBER: usize = 1_000_000;
-    pub const AJELIX_KIMI: usize = 1_048_576;
-
-    /// The generic fallback for a model nobody has described. Deliberately
-    /// CONSERVATIVE: over-estimating truncates a request mid-conversation,
-    /// while under-estimating only compacts early.
+    /// Conservative fallback when a provider's `/v1/models` response and user
+    /// provider settings do not specify a context window.
     pub const GENERIC: usize = MAX_CONTEXT_TOKENS;
 
-    /// Window for a model id, by longest-prefix match.
     pub fn resolve(model: Option<&str>) -> usize {
         resolve_with(model, None)
     }
 
-    /// The window for a model: what the GATEWAY reported, else the table.
-    ///
-    /// The reported value wins because it is the deployment's own answer —
-    /// redeploying with a different `max-model-len` needs no client change. The
-    /// table is the fallback for a gateway that does not publish one, which is
-    /// the case today.
-    pub fn resolve_with(model: Option<&str>, reported: Option<usize>) -> usize {
-        if let Some(size) = reported.filter(|size| *size > 0) {
-            return size;
-        }
-        let name = model.unwrap_or_default().to_lowercase();
-        if name.contains("ajelix-amber") {
-            return AJELIX_AMBER;
-        }
-        if name.contains("ajelix-kimi") {
-            return AJELIX_KIMI;
-        }
-        GENERIC
+    /// Context window for a model: uses the provider-reported or configured
+    /// window when available, otherwise falls back to `GENERIC`.
+    pub fn resolve_with(_model: Option<&str>, reported: Option<usize>) -> usize {
+        reported.filter(|size| *size > 0).unwrap_or(GENERIC)
     }
 }
 
